@@ -5,16 +5,45 @@
 
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH='' cd -- "$TESTS_DIR/.." && pwd)
-TEST_BASE="/private/var/folders/35/28mhgl0j3wj7j9gt2v51d6xw0000gn/T/opencode"
+if [ -n "${PSIPHON_TEST_BASE:-}" ]; then
+    TEST_BASE=${PSIPHON_TEST_BASE%/}
+elif [ -n "${TMPDIR:-}" ]; then
+    TEST_BASE=${TMPDIR%/}/psiphon-keenetic-tests
+else
+    TEST_BASE=/tmp/psiphon-keenetic-tests
+fi
+[ -n "$TEST_BASE" ] || TEST_BASE=/tmp/psiphon-keenetic-tests
 BASE_PATH="$PATH"
 
 mkdir -p "$TEST_BASE" 2>/dev/null || true
 
-if [ -x /bin/dash ]; then
-    TEST_SHELL_BIN=/bin/dash
-else
-    TEST_SHELL_BIN=/bin/sh
-fi
+resolve_test_shell() {
+    if [ -n "${TEST_SHELL:-}" ]; then
+        _rts=$(command -v "$TEST_SHELL" 2>/dev/null || true)
+        if [ -n "$_rts" ] && [ -x "$_rts" ]; then
+            printf '%s\n' "$_rts"
+            return 0
+        fi
+    fi
+    _rts_comm=$(ps -o comm= -p "$$" 2>/dev/null | tr -d ' \t\r\n')
+    _rts_base=${_rts_comm##*/}
+    case "$_rts_base" in
+        dash|ash|sh)
+            _rts=$(command -v "$_rts_base" 2>/dev/null || true)
+            if [ -n "$_rts" ] && [ -x "$_rts" ]; then
+                printf '%s\n' "$_rts"
+                return 0
+            fi
+            ;;
+    esac
+    _rts=$(command -v sh 2>/dev/null || true)
+    if [ -n "$_rts" ] && [ -x "$_rts" ]; then
+        printf '%s\n' "$_rts"
+    else
+        printf '%s\n' "/bin/sh"
+    fi
+}
+TEST_SHELL_BIN=$(resolve_test_shell)
 
 TEST_PASS=0
 TEST_FAIL=0

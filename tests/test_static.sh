@@ -9,37 +9,33 @@
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 
-PROD_FILES="bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
+PROD_FILES="install.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
 
-if [ -x /bin/dash ]; then
-    SYNTAX_SH=/bin/dash
-    pass "dash available for syntax checks (/bin/dash)"
-elif command -v dash >/dev/null 2>&1; then
-    SYNTAX_SH=dash
-    pass "dash available for syntax checks ($(command -v dash))"
-else
-    SYNTAX_SH="sh"
-    fail "dash not available; cannot run dash -n checks"
-fi
+SYNTAX_SH="$TEST_SHELL_BIN"
+pass "syntax check shell available ($SYNTAX_SH)"
 
 # ---------------------------------------------------------------------------
-# dash -n on production scripts and tests/fixtures
+# POSIX shell -n syntax checks on production scripts and tests/fixtures
 # ---------------------------------------------------------------------------
-printf '\n--- dash -n syntax checks ---\n'
+printf '\n--- shell -n syntax checks ($SYNTAX_SH) ---\n'
 create_root
 for _f in $PROD_FILES; do
+    if [ ! -f "$REPO_DIR/$_f" ]; then
+        fail "$SYNTAX_SH -n $_f (missing file)"
+        continue
+    fi
     if "$SYNTAX_SH" -n "$REPO_DIR/$_f" > "$ROOT/syntax.out" 2>&1; then
-        pass "dash -n $_f"
+        pass "$SYNTAX_SH -n $_f"
     else
-        fail "dash -n $_f: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
+        fail "$SYNTAX_SH -n $_f: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
     fi
 done
 for _f in "$TESTS_DIR"/*.sh; do
     _base=$(basename "$_f")
     if "$SYNTAX_SH" -n "$_f" > "$ROOT/syntax.out" 2>&1; then
-        pass "dash -n tests/$_base"
+        pass "$SYNTAX_SH -n tests/$_base"
     else
-        fail "dash -n tests/$_base: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
+        fail "$SYNTAX_SH -n tests/$_base: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
     fi
 done
 

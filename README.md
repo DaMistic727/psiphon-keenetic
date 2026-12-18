@@ -1,38 +1,70 @@
-# psiphon-keenetic — Phase 2 (watchdog)
+# psiphon-keenetic — Phase 3 (установщик, релизы, жизненный цикл CLI)
 
-Нативная адаптация логики `Chara-Freedom/vps-psiphon` для Keenetic / Netcraze с Entware: без Docker и systemd, с запуском `psiphon-tunnel-core` из `/opt`, локальным SOCKS5 только на `127.0.0.1`, watchdog-проверками и автоматической ротацией при проблемном туннеле. Маршрутизация `ndm` не изменяется.
+Нативная адаптация логики `Chara-Freedom/vps-psiphon` для Keenetic / Netcraze с Entware: без Docker и systemd, с запуском `psiphon-tunnel-core` из `/opt`, локальным SOCKS5 только на `127.0.0.1`, watchdog-проверками, автоматической ротацией при проблемном туннеле, установщиком релизов и командами `update` / `uninstall` / `region` / `doctor`. Маршрутизация `ndm` не изменяется, скрипты не вызывают `iptables`, `nft` или `ip rule`.
 
-В Phase 1 реализованы:
+## Что реализовано
+
+Phase 1:
 
 - GitHub Actions workflow кросс-компиляции `psiphon-tunnel-core` под `aarch64`, `armv7`, `mipsel`, `mips` с QEMU-проверкой;
 - `psiphon-run`: рендер конфига из шаблона и запуск клиента с `GOMEMLIMIT` / `GOGC=50`;
 - `psiphon-supervisor`: перезапуск клиента с backoff и обработка ротации через `/tmp/psiphon/run/rotate.request` + `SIGUSR1`;
 - `/opt/etc/init.d/S99psiphon` и минимальный CLI `/opt/bin/psiphon`.
 
-В Phase 2 добавлены:
+Phase 2:
 
 - `psiphon-watchdog`: one-shot проверка туннеля (WAN gate, listener, liveness через SOCKS, exit IP/страна, опциональные google/speed-проверки, ротация не более одного раза за вызов);
 - `psiphon-watchdogd`: планировщик с daemon-lock, embargo после неудачной ротации, почасовым лимитом ротаций и режимом `--once` для cron;
 - ротация логов `client.log`, `supervisor.log`, `watchdog.log` на месте (`.log.1` + truncate);
 - расширенные CLI (`logs`, `check`, `watchdog`), init-скрипт (подкоманды watchdog, остановка демона раньше supervisor) и `status`.
 
-Установщик, `update`/`uninstall`, TUN и пул туннелей в эту фазу не входят.
+Phase 3:
+
+- `install.sh` (POSIX sh, запускается через `curl ... | sh` и как `sh install.sh`): preflight-проверки, определение архитектуры, скачивание и проверка SHA256, версионированная установка в `/opt/lib/psiphon/<version>`, абсолютные симлинки, интерактивные вопросы через `/dev/tty`, обновление/переустановка с откатом;
+- релизные артефакты на тег `v<version>` или вручную через `workflow_dispatch`: четыре архива `psiphon-keenetic-<version>-<arch>.tar.gz`, `install.sh`, `VERSION`, `SHA256SUMS`;
+- команды CLI `update`, `uninstall`, `region`, `doctor`, проверка root для изменяющих команд;
+- единый набор тестов `tests/run-all.sh` (Phase 1+2+3) и прогон под BusyBox ash в Alpine в CI.
+
+TUN/packet path, пул туннелей, несколько инстансов, `curl-impersonate` и проверки Gemini/YouTube captcha в эту фазу не входят.
 
 ## Состав репозитория
 
-| Файл в репозитории | Куда устанавливается |
+| Файл в репозитории | Куда устанавливается / назначение |
 |---|---|
-| `.github/workflows/build-psiphon.yml` | GitHub Actions |
-| `sbin/psiphon-run` | `/opt/sbin/psiphon-run` |
-| `sbin/psiphon-supervisor` | `/opt/sbin/psiphon-supervisor` |
-| `sbin/psiphon-watchdog` | `/opt/sbin/psiphon-watchdog` |
-| `sbin/psiphon-watchdogd` | `/opt/sbin/psiphon-watchdogd` |
-| `etc/init.d/S99psiphon` | `/opt/etc/init.d/S99psiphon` |
-| `bin/psiphon` | `/opt/bin/psiphon` |
-| `etc/psiphon/settings.conf` | `/opt/etc/psiphon/settings.conf` |
-| `etc/psiphon/psiphon.config.in` | `/opt/etc/psiphon/psiphon.config.in` |
-| бинарник из artifact workflow | `/opt/sbin/psiphon-tunnel-core` |
+| `install.sh` | установщик/обновлятор (также релизный asset `install.sh`) |
+| `VERSION` | версия пакета (одна строка, например `0.1.0`) |
+| `LICENSE` | GPLv3 |
+| `.github/workflows/build-psiphon.yml` | GitHub Actions: сборка, упаковка, тесты, релиз |
+| `sbin/psiphon-run` | `/opt/sbin/psiphon-run` -> `/opt/lib/psiphon/<version>/sbin/psiphon-run` |
+| `sbin/psiphon-supervisor` | `/opt/sbin/psiphon-supervisor` -> `/opt/lib/psiphon/<version>/sbin/psiphon-supervisor` |
+| `sbin/psiphon-watchdog` | `/opt/sbin/psiphon-watchdog` -> `/opt/lib/psiphon/<version>/sbin/psiphon-watchdog` |
+| `sbin/psiphon-watchdogd` | `/opt/sbin/psiphon-watchdogd` -> `/opt/lib/psiphon/<version>/sbin/psiphon-watchdogd` |
+| `sbin/psiphon-tunnel-core` (из релизного архива) | `/opt/sbin/psiphon-tunnel-core` -> `/opt/lib/psiphon/<version>/sbin/psiphon-tunnel-core` |
+| `etc/init.d/S99psiphon` | `/opt/etc/init.d/S99psiphon` -> `/opt/lib/psiphon/<version>/etc/init.d/S99psiphon` |
+| `bin/psiphon` | `/opt/bin/psiphon` -> `/opt/lib/psiphon/<version>/bin/psiphon` |
+| `etc/psiphon/settings.conf` | шаблон для `/opt/etc/psiphon/settings.conf` (реальный файл пользователя, `0600`) |
+| `etc/psiphon/psiphon.config.in` | `/opt/etc/psiphon/psiphon.config.in` -> `/opt/lib/psiphon/<version>/etc/psiphon/psiphon.config.in` |
 | `tests/` | локальные POSIX-тесты (не устанавливаются) |
+
+### Установленное размещение
+
+```text
+/opt/lib/psiphon/<version>/                       точное содержимое релизного архива
+/opt/lib/psiphon/current                          обычный файл с активной версией, 0644
+/opt/bin/psiphon              -> /opt/lib/psiphon/<version>/bin/psiphon
+/opt/sbin/psiphon-run         -> /opt/lib/psiphon/<version>/sbin/psiphon-run
+/opt/sbin/psiphon-supervisor  -> /opt/lib/psiphon/<version>/sbin/psiphon-supervisor
+/opt/sbin/psiphon-watchdog    -> /opt/lib/psiphon/<version>/sbin/psiphon-watchdog
+/opt/sbin/psiphon-watchdogd   -> /opt/lib/psiphon/<version>/sbin/psiphon-watchdogd
+/opt/sbin/psiphon-tunnel-core -> /opt/lib/psiphon/<version>/sbin/psiphon-tunnel-core
+/opt/etc/init.d/S99psiphon   -> /opt/lib/psiphon/<version>/etc/init.d/S99psiphon
+/opt/etc/psiphon/psiphon.config.in -> /opt/lib/psiphon/<version>/etc/psiphon/psiphon.config.in
+/opt/etc/psiphon/settings.conf                    реальный файл настроек (0600), сохраняется при обновлении
+/opt/etc/psiphon/psiphon.config                   генерируется psiphon-run при старте
+/opt/var/lib/psiphon/data/                        datastore Psiphon (0700), сохраняется при обновлении
+```
+
+Ссылки — абсолютные симлинки на каталог активной версии (не wrapper-скрипты), поэтому командные строки процессов сохраняют шаблоны `/opt/sbin/psiphon-*`. Файл `current` — единственный источник истины об установленной версии; указатель и ссылки переключаются вместе при остановленном сервисе. После успешной установки/обновления остаётся только каталог активной версии. Временные каталоги установщика живут в `/tmp/psiphon-install.<pid>`, staging для распаковки — в `/opt/lib/psiphon/.staging.<pid>` (на той же ФС) и удаляются при выходе.
 
 Рабочие пути на роутере:
 
@@ -42,50 +74,179 @@
 - состояние watchdog: `/tmp/psiphon/state/watchdog.state` (результат core-проверки) и `/tmp/psiphon/state/watchdogd.state` (планировщик/backoff/час);
 - логи: `/tmp/psiphon/log/client.log`, `supervisor.log`, `watchdog.log` и их предыдущие хвосты `*.log.1`.
 
-## GitHub Actions: сборка бинарников
+## Установка (`install.sh`)
+
+Одна команда для репозитория по умолчанию `DaMistic727/psiphon-keenetic`:
+
+```sh
+curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/install.sh | sh
+```
+
+С флагами (аргументы передаются после `sh -s --`):
+
+```sh
+curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/install.sh \
+  | sh -s -- --region DE --socks-port 10810 --no-watchdog
+```
+
+Также работает скачанный файл: `sh install.sh [флаги]`. При запуске через pipe stdin занят текстом скрипта, поэтому все интерактивные вопросы читаются напрямую из `/dev/tty`, а `curl`/`tar` не читают stdin.
+
+Репозиторий и URL релиза можно переопределить без правки файлов:
+
+```sh
+PSIPHON_REPO="owner/repo" \
+PSIPHON_RELEASE_BASE_URL="https://github.com/owner/repo/releases" \
+  sh install.sh --version 0.2.0
+```
+
+`PSIPHON_RELEASE_BASE_URL` по умолчанию равен `https://github.com/$PSIPHON_REPO/releases` (или `DEFAULT_REPO`, если `PSIPHON_REPO` не задан). Если публикуете проект под другим owner/repo, поправьте `DEFAULT_REPO="DaMistic727/psiphon-keenetic"` в `install.sh` и `bin/psiphon` либо задавайте env-переменные. URL-схема релиза: `${BASE}/latest/download/VERSION` и `${BASE}/download/v<version>/<asset>`.
+
+### Флаги
+
+| Флаг | Значение |
+|---|---|
+| `--region CC\|auto` | желаемый регион выхода: две ASCII-буквы (регистр не важен, нормализуется в верхний) или `auto`/пусто -> `""` |
+| `--socks-port N` | локальный SOCKS5-порт, по умолчанию `10810` (1..65535, без ведущих нулей) |
+| `--http-port N` | включает локальный HTTP-прокси на порту `N` (по умолчанию выключен; должен отличаться от SOCKS-порта) |
+| `--no-watchdog` | записывает `WATCHDOG_ENABLED=0` |
+| `--version X` | целевая версия пакета (ведущая `v` отбрасывается; по умолчанию берётся `latest/download/VERSION`) |
+| `--update` | внутренний режим обновления: требует существующей установки, никогда не задаёт вопросы и не меняет настройки; `--region`/`--socks-port`/`--http-port`/`--no-watchdog` с ним отклоняются (rc 2) |
+| `--force` | при совпадении версии переустановить/обновить всё равно (иначе `already up to date (<ver>)`, rc 0) |
+| `--help` | справка, rc 0 |
+
+Неизвестный флаг, отсутствующий аргумент или неверное значение (порт, регион, версия, одинаковые SOCKS/HTTP-порты) -> ошибка использования rc 2 до любых изменений.
+
+### Preflight и проверки
+
+- root (`id -u` = 0) обязателен, кроме тестового `PSIPHON_ROOT`;
+- `/opt` (`$PREFIX`) должен существовать и быть записываемым;
+- `opkg` должен находиться в `PATH` или `/opt/bin/opkg`;
+- `curl` и CA bundle (`/opt/etc/ssl/certs/ca-certificates.crt` или `/etc/ssl/certs/ca-certificates.crt`): при отсутствии выполняется попытка `opkg update` и `opkg install curl ca-certificates`, затем повторная проверка; если всё ещё нет — rc 1;
+- свободное место: `df -Pk /opt` >= 51200 КБ (50 МиБ), иначе rc 1;
+- архитектура: сначала `opkg print-architecture` (`*aarch64*`/`*arm64*`, `*armv7*`, `*mipsel*`/`*mipsle*`, `*mips*` кроме `mipsel`/`mips64`), затем fallback `uname -m`; для неоднозначного `mips` байт 5 ELF-заголовка `opkg` (`od -An -tu1 -j5 -N1`) определяет `mipsel` (1) или `mips` (2); неподдерживаемая архитектура -> понятная ошибка rc 1;
+- для свежей установки без существующего указателя `current` проверяется, что порты SOCKS (и HTTP, если включён) не заняты LISTEN-сокетом (`0A`) в `PSIPHON_NET_TCP_FILE`/`PSIPHON_NET_TCP6_FILE`; занятый порт -> rc 1 до изменений; если ни один proc-файл не читается — предупреждение и продолжение;
+- скачивание в `/tmp/psiphon-install.<pid>`: `SHA256SUMS`, архив `psiphon-keenetic-<version>-<arch>.tar.gz` и `VERSION` (только при определении latest); SHA256 проверяется через `sha256sum`, `shasum -a 256` или `openssl dgst -sha256`; несовпадение/отсутствие строки -> rc 1 без изменений;
+- распаковка в `/opt/lib/psiphon/.staging.<pid>` и валидация: один верхний каталог `psiphon-keenetic-<version>-<arch>/`, наличие всех обязательных файлов, executable-биты у `bin/psiphon`, `sbin/*`, `etc/init.d/S99psiphon`, `manifest` с `FORMAT_VERSION=1`, `PACKAGE_VERSION=<version>`, `ARCH=<arch>`;
+- новая бинарка не выполняется до активации (кросс-архитектурные пакеты устанавливаются/тестируются без запуска).
+
+### Интерактивные вопросы и значения по умолчанию
+
+Вопросы задаются **только** при свежей установке без существующего `settings.conf`, без `--update`, если `PSIPHON_NONINTERACTIVE != 1` и `/dev/tty` доступен для чтения и записи. Флаги для соответствующего пункта пропускают вопрос. Неверные ответы переспрашиваются. При неинтерактивном запуске (pipe без tty, `PSIPHON_NONINTERACTIVE=1`) используются значения по умолчанию/флаги:
+
+| Параметр | По умолчанию | Вопрос |
+|---|---|---|
+| регион | `auto` -> `EGRESS_REGION=""` | `Exit region (two letters or 'auto') [auto]: ` |
+| SOCKS-порт | `10810` | `SOCKS5 port [10810]: ` |
+| HTTP-прокси | выключен (`HTTP_ENABLED=0`, `HTTP_PORT=8080`) | `HTTP proxy port (empty = disabled) []: ` |
+| watchdog | включён (`WATCHDOG_ENABLED=1`) | `Enable watchdog? [Y/n]: ` |
+
+Настройки пишутся в `/opt/etc/psiphon/settings.conf` (реальный файл, `0600`) через безопасное DATA-ONLY переписывание ключей (awk, временный файл в том же каталоге + `mv`; файл никогда не исполняется как shell). Свежая установка копирует шаблон `settings.conf` из архива и применяет `EGRESS_REGION="CC"`/`""`, `SOCKS_PORT`, `HTTP_ENABLED`, `HTTP_PORT`, `WATCHDOG_ENABLED`. Каталог данных `/opt/var/lib/psiphon/data` создаётся с режимом `0700`.
+
+### Свежая установка, переустановка, обновление и откат
+
+- Существующая установка определяется по валидному `/opt/lib/psiphon/current` и наличию `/opt/lib/psiphon/<version>/manifest`. `--update` без неё -> rc 1.
+- Если целевая версия совпадает с установленной и нет `--force`: печатается `already up to date (<ver>)`, rc 0, ничего не меняется.
+- **Обновление (`--update`)**: существующие `settings.conf` и `data/` сохраняются байт-в-байт; настройки не переписываются. Старый сервис останавливается через существующий `/opt/etc/init.d/S99psiphon stop`.
+- **Переустановка без `--update`** (в т.ч. с `--force`): существующие настройки сохраняются; применяются только явно переданные флаги (`--region`, `--socks-port`, `--http-port` -> `HTTP_ENABLED=1` + `HTTP_PORT`, `--no-watchdog`); без флагов файл не меняется. Если существующий `settings.conf` уже включает HTTP, он сохраняется.
+- Активация: при совпадении версии старый каталог версии переносится в `/opt/lib/psiphon/.old.<pid>`, staged-каталог переименовывается в `/opt/lib/psiphon/<version>`, атомарно (temp+mv) пишутся `current` (`0644`) и все стабильные симлинки.
+- Запуск через стабильный `/opt/etc/init.d/S99psiphon start`; затем проверка жизнеспособности: через 1 с до 5 попыток (с интервалом 1 с) проверяются числовые PID supervisor и клиента, их живость, командные строки с `$PREFIX/sbin/psiphon-supervisor` и `$PREFIX/sbin/psiphon-tunnel-core`/`psiphon-run`, а также `supervisor.state` со `state=running` и пустым `last_exit`. Связность туннеля/SOCKS-listener здесь не требуются; бинарник, который падает/уходит в backoff, проверку не проходит.
+- При неудаче запуска/проверки: новый сервис останавливается, новый каталог версии удаляется, при наличии восстанавливается `.old.<pid>`, `current` и все ссылки переписываются на `OLD_VER`, прежние настройки (для переустановки с флагами — из снимка) восстанавливаются, старый сервис запускается и проверяется. Печатается `update failed; rolled back to <old>` (или `update failed; rollback failed`) и возвращается rc 1.
+- При успехе удаляются `.old.<pid>`, staging/временные файлы и все прочие каталоги версий в `/opt/lib/psiphon`; печатается `installed psiphon-keenetic <ver> (<arch>)` для свежей установки или `updated psiphon-keenetic <old> -> <ver>` при замене существующей.
+- При неудаче свежей установки удаляются созданные этим запуском каталог версии, ссылки, `current`, настройки, данные и runtime; уже существовавшие до запуска файлы/каталоги не трогаются.
+
+## CLI: новые команды
+
+```text
+psiphon update [--force] [--version X]
+psiphon uninstall [--yes] [--keep-config]
+psiphon region <CC|auto>
+psiphon doctor
+```
+
+Изменяющие команды (`start`, `stop`, `rotate`, `check`, `watchdog on|off|once`, `update`, `uninstall`, `region`) требуют root (`id -u` = 0), если `PSIPHON_ROOT` пуст (в тестовом корне проверка пропускается). `status`, `logs`, `watchdog status`, `doctor` доступны без root.
+
+### `psiphon update [--force] [--version X]`
+
+- Читает установленную версию из `/opt/lib/psiphon/current`. Целевая версия — `--version X` (ведущая `v` отбрасывается) либо `latest/download/VERSION`; при совпадении с установленной и без `--force` печатает `already up to date (<ver>)`, rc 0, не скачивая установщик.
+- Скачивает в `/tmp/psiphon-update.<pid>` файлы `install.sh` и `SHA256SUMS` из `/download/v<target>/`, проверяет SHA256 `install.sh` (с fallback `sha256sum` -> `shasum -a 256` -> `openssl dgst -sha256`); ошибка скачивания/хэша -> rc 1, ничего не изменено, временный каталог удаляется.
+- Запускает `sh install.sh --update --version <target>` (плюс `--force`), явно передавая в окружение `PSIPHON_REPO`, `PSIPHON_RELEASE_BASE_URL` (и `PSIPHON_ROOT`), пробрасывает stdout/stderr и код возврата установщика; откат выполняет установщик. Временный каталог удаляется.
+- Неизвестные/лишние аргументы, отсутствующий аргумент `--version`, некорректная версия -> rc 2 без сетевых вызовов.
+
+### `psiphon uninstall [--yes] [--keep-config]`
+
+- Без `--yes` запрос подтверждения выводится **только** в `/dev/tty`; требуется буквально `yes` (регистр и пробелы важны). Если `/dev/tty` недоступен — сообщение и rc 1 без изменений; любой другой ответ — отказ rc 1 без изменений.
+- Останавливает сервис через `/opt/etc/init.d/S99psiphon stop` (если существует, ошибки игнорируются), затем добивает оставшиеся отслеживаемые процессы по PID-файлам с проверкой cmdline (`SIGTERM`, ожидание, при необходимости `SIGKILL`).
+- Удаляет стабильные симлинки (`/opt/bin/psiphon`, `/opt/sbin/psiphon-run|psiphon-supervisor|psiphon-watchdog|psiphon-watchdogd|psiphon-tunnel-core`, `/opt/etc/init.d/S99psiphon`, `/opt/etc/psiphon/psiphon.config.in`), `/opt/lib/psiphon` целиком (все версии и `current`), runtime `/tmp/psiphon`, сгенерированный `/opt/etc/psiphon/psiphon.config`.
+- Без `--keep-config` удаляет также `/opt/etc/psiphon` и `/opt/var/lib/psiphon` (настройки, шаблон, datastore, конфиг). С `--keep-config` сохраняет **только** реальные `/opt/etc/psiphon/settings.conf` и каталог `/opt/var/lib/psiphon/data/` (и их родительские каталоги), остальное в этих каталогах удаляется.
+- Все удаления устойчивы к уже отсутствующим путям; пустые родительские каталоги подчищаются безопасным `rmdir`. Запущенный файл CLI удаляется в конце (unlink открытого скрипта безопасен). Печатается итоговая сводка, rc 0. Неизвестный аргумент -> rc 2 без изменений.
+
+### `psiphon region <CC|auto>`
+
+- Проверяет ровно один аргумент: `auto` или пустая строка -> `""`; две ASCII-буквы нормализуются в верхний регистр (`de` -> `DE`); иначе rc 2, настройки не меняются.
+- Записывает `EGRESS_REGION="CC"` или `EGRESS_REGION=""` тем же безопасным атомарным переписыванием ключа (комментарии и остальные строки сохраняются, режим `0600`).
+- Если supervisor жив (PID и cmdline проверены), выполняется чистая ротация по существующему протоколу (`rotate.request` + `SIGUSR1`, ожидание нового generation и живого клиента, как в `rotate`): supervisor сам очищает datastore и запускает нового клиента, `psiphon-run` рендерит конфиг с новым регионом; watchdogd и supervisor не останавливаются. Результат ротации и регион выводятся, ошибка ротации пробрасывается.
+- Если сервис не запущен, регион только сохраняется в `settings.conf` с сообщением, что сервис не запущен.
+
+### `psiphon doctor`
+
+Строго локальная диагностика: без сети, без вызова `curl`/core/демонов и без изменения файлов. Каждая строка начинается с `OK  `, `WARN` или `FAIL`; код возврата `0`, если нет ни одного `FAIL`, иначе `1`.
+
+Проверки:
+
+1. **root**: при пустом `PSIPHON_ROOT` и `id -u` != 0 -> `WARN` (диагностика всё равно выполняется); в тестовом корне проверка пропускается.
+2. **curl и CA bundle**: `curl` в `PATH`; CA bundle в `$PREFIX/etc/ssl/certs/ca-certificates.crt` или `/etc/ssl/certs/ca-certificates.crt`; отсутствие -> `FAIL`.
+3. **часы**: `date +%s` — число >= `1577836800` (2020-01-01), иначе `FAIL`.
+4. **свободное место**: `df -Pk "$PREFIX"` >= 51200 КБ, иначе `FAIL`.
+5. **размещение и права**: `current` — обычный непустой файл с валидной версией; каталог активной версии и `manifest` читаемы (версия/архитектура из manifest показываются); все стабильные симлинки указывают на активный каталог и разрешаются в исполняемые entrypoints; файлы `bin/psiphon`, `sbin/*`, init исполняемы в активном каталоге; `settings.conf` читаем; каталог данных записываем; `$PREFIX` записываем — нарушение любого пункта -> `FAIL`.
+6. **порты** (SOCKS и HTTP, если включён) по `PSIPHON_NET_TCP_FILE`/`PSIPHON_NET_TCP6_FILE`; запущенность сервиса определяется по PID supervisor:
+   - нет LISTEN: сервис остановлен -> `OK` (порт свободен); сервис запущен -> `WARN` (ещё не слушает);
+   - только loopback (`0100007F`/`7F000001`, а также IPv6 `::1`) и сервис запущен -> `OK`;
+   - loopback-listener при остановленном сервисе -> `FAIL` (порт занят другим процессом);
+   - wildcard/не-loopback listener -> `FAIL`;
+   - ни один proc-файл не читается -> `WARN` (не `FAIL`).
+7. **признаки прозрачного проксирования** (без вызовов `iptables`/`ip rule`): непустые `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `http_proxy`, `https_proxy`, `all_proxy` -> `WARN` со списком переменных; имена процессов `xray`, `sing-box`, `v2ray`, `xkeen`, `tproxy`, `redsocks` в выводе обычного `ps` (регистр не важен) -> `WARN` с напоминанием исключить трафик Psiphon из прозрачного перехвата. Отсутствие или ошибка `ps` -> `WARN`, не `FAIL`.
+
+## Релизы и GitHub Actions
 
 Workflow `.github/workflows/build-psiphon.yml`:
 
-- запускается вручную (`workflow_dispatch`, можно указать тег `psiphon-tunnel-core`) и по расписанию раз в неделю;
-- берёт последний upstream release либо указанный тег;
-- определяет версию Go из `upstream/go.mod` (`toolchain`, иначе `go`);
-- собирает статические бинарники с `CGO_ENABLED=0`, `-tags netgo`, `-trimpath`, `-buildvcs=false`, `-s -w`;
-- для ARM — `GOARM=7`, для MIPS — `GOMIPS=softfloat`;
-- проверяет, что бинарник действительно statically linked, и запускает `-version` под соответствующим `qemu-*-static`;
-- загружает артефакты `psiphon-tunnel-core-linux-<arch>` и `.sha256`.
+- запускается на push в `main`/`master`, на теги `v*`, на `pull_request`, по расписанию (еженедельно) и вручную (`workflow_dispatch` с полями `upstream_tag`, `package_version`, `publish_release=false|true`);
+- resolve-job определяет upstream-тег (`upstream_tag` или последний release `psiphon-tunnel-core`), версию Go из upstream `go.mod` и версию пакета: `package_version` из входа, либо из тега `v<version>` (обязано совпадать с `VERSION`), либо из `VERSION`; ведущая `v` во входной версии отбрасывается, версия проверяется по `[0-9A-Za-z][0-9A-Za-z._-]*`;
+- build-matrix собирает статические бинарники для `aarch64` (`arm64`), `armv7` (`arm`, `GOARM=7`), `mipsel` (`mipsle`, `GOMIPS=softfloat`), `mips` (`mips`, `GOMIPS=softfloat`) с `CGO_ENABLED=0`, `-tags netgo`, `-trimpath`, `-buildvcs=false`, `-s -w`; проверяет статическую линковку (`file`) и `-version` под `qemu-*-static`;
+- package-job собирает четыре архива `psiphon-keenetic-<version>-<arch>.tar.gz` с точным layout (`bin/psiphon`, `sbin/psiphon-run`, `sbin/psiphon-supervisor`, `sbin/psiphon-watchdog`, `sbin/psiphon-watchdogd`, `sbin/psiphon-tunnel-core`, `etc/init.d/S99psiphon`, `etc/psiphon/settings.conf`, `etc/psiphon/psiphon.config.in`, `LICENSE`, `manifest`, `VERSION`), манифестом `FORMAT_VERSION=1`, `PACKAGE_VERSION`, `UPSTREAM_TAG`, `UPSTREAM_REV`, `ARCH`, `GO_VERSION`, `BUILD_DATE`; прикладывает `install.sh`, `VERSION` и `SHA256SUMS` (хэши всех четырёх архивов и `install.sh`) в артефакт `psiphon-keenetic-release-<version>`;
+- tests-job запускает `shellcheck -s sh` для production- и test-скриптов, `actionlint` для workflow и полный `ash tests/run-all.sh` в Alpine 3.20 (BusyBox ash) в Docker;
+- release-job выполняется только для тега `v*` или при `workflow_dispatch` с `publish_release == 'true'` (нужны `contents: write`): скачивает релизный артефакт, проверяет `SHA256SUMS`, создаёт/обновляет GitHub release с тегом `v<version>` на `$GITHUB_SHA` (`gh release create`, при существующем релизе — `upload --clobber`) и прикрепляет архивы, `install.sh`, `VERSION`, `SHA256SUMS`. Из PR релиз никогда не публикуется; `publish_release=false` — сухой прогон только с Actions-артефактами.
 
-| Архитектура роутера | Артефакт | Go target |
-|---|---|---|
-| `aarch64` | `psiphon-tunnel-core-linux-aarch64` | `GOARCH=arm64` |
-| `armv7l` | `psiphon-tunnel-core-linux-armv7` | `GOARCH=arm`, `GOARM=7` |
-| `mipsel` / `mipsle` | `psiphon-tunnel-core-linux-mipsel` | `GOARCH=mipsle`, `GOMIPS=softfloat` |
-| `mips` | `psiphon-tunnel-core-linux-mips` | `GOARCH=mips`, `GOMIPS=softfloat` |
+### Как опубликовать релиз
 
-Распакованный бинарник кладётся в `/opt/sbin/psiphon-tunnel-core` с правами `0755`.
-
-## Ручная установка для проверки
-
-Пока нет установщика (фаза 3), файлы раскладываются вручную:
+Тегом (рекомендуется):
 
 ```sh
-opkg update
-opkg install ca-certificates curl
+# 1. Обновите VERSION (например, 0.2.0), закоммитьте и отправьте в репозиторий
+git add VERSION && git commit -m "Release 0.2.0" && git push
+# 2. Тег должен совпадать с VERSION (без ведущей v)
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-1. Скопировать `bin/psiphon`, `etc/init.d/S99psiphon`, `sbin/psiphon-run`, `sbin/psiphon-supervisor`, `sbin/psiphon-watchdog`, `sbin/psiphon-watchdogd` в соответствующие пути `/opt/...` и выставить `chmod 755`.
-2. Положить `etc/psiphon/settings.conf` и `etc/psiphon/psiphon.config.in` в `/opt/etc/psiphon/` (`settings.conf` — `0600`).
-3. Создать `/opt/var/lib/psiphon/data` (`chmod 700`) и положить бинарник из artifact в `/opt/sbin/psiphon-tunnel-core` (`chmod 755`).
-4. Запустить `/opt/etc/init.d/S99psiphon start`, проверить `/opt/bin/psiphon status` и `/opt/bin/psiphon watchdog status`.
+Вручную через `workflow_dispatch` (GitHub CLI):
 
-Клиент Psiphon сам обращается к HTTPS-спискам серверов. Watchdog использует установленный в Entware `curl` для WAN/tunnel-проверок; нужен пакет `ca-certificates` (и `curl`). `psiphon-run` экспортирует `SSL_CERT_FILE=/opt/etc/ssl/certs/ca-certificates.crt` и `SSL_CERT_DIR=/opt/etc/ssl/certs`, если они существуют.
+```sh
+# Сухой прогон: только артефакты Actions, без GitHub release
+gh workflow run build-psiphon.yml -f package_version=0.2.0 -f publish_release=false
+# Публикация релиза v0.2.0 (при необходимости можно указать -f upstream_tag=v...)
+gh workflow run build-psiphon.yml -f package_version=0.2.0 -f publish_release=true
+```
+
+Workflow не коммитит и не пушит изменения в репозиторий.
 
 ## Настройки
 
-`/opt/etc/psiphon/settings.conf` — простой `KEY=value`; файл разбирается как данные, команды из него не исполняются. Кавычки вокруг значения необязательны, комментарии — только целой строкой (`#` в начале строки); неизвестные ключи игнорируются.
+`/opt/etc/psiphon/settings.conf` — простой `KEY=value`; файл разбирается как данные, команды из него не исполняются. Кавычки вокруг значения необязательны, комментарии — только целой строкой (`#` в начале строки); неизвестные ключи игнорируются. Изменение ключей из CLI (`watchdog on/off`, `region`) и установщика идёт через awk + временный файл в том же каталоге + `mv`, режим `0600`, комментарии и остальные строки сохраняются.
 
 | Ключ | По умолчанию | Значение |
 |---|---|---|
-| `EGRESS_REGION` | пусто | Желаемая страна выхода (две заглавные латинские буквы) или авто |
+| `EGRESS_REGION` | пусто | Желаемая страна выхода (две заглавные латинские буквы) или авто; хранится как `EGRESS_REGION="CC"`/`EGRESS_REGION=""` |
 | `DEVICE_REGION` | пусто | Регион, сообщаемый клиентом (косметический) |
 | `SOCKS_PORT` | `10810` | Порт локального SOCKS5 на `127.0.0.1` |
 | `HTTP_ENABLED` | `0` | `1` включает локальный HTTP-прокси (тоже только loopback) |
@@ -124,11 +285,15 @@ psiphon rotate             # новый клиент с очищенным datas
 psiphon logs [n]           # последние n строк (1..1000, по умолчанию 50) client.log и watchdog.log
 psiphon check [--rotate]   # ручная core-проверка в foreground; по умолчанию --no-rotate
 psiphon watchdog [status|on|off|once]
+psiphon update [--force] [--version X]
+psiphon uninstall [--yes] [--keep-config]
+psiphon region <CC|auto>
+psiphon doctor
 ```
 
 `/opt/etc/init.d/S99psiphon` поддерживает `start|stop|restart|status|watchdog-start|watchdog-stop|watchdog-restart`.
 
-Поведение:
+Поведение Phase 1–2:
 
 - `S99psiphon start` запускает supervisor (идемпотентно, в том числе если он уже работает), затем — при `WATCHDOG_ENABLED=1` и `WATCHDOG_MODE=daemon` — `psiphon-watchdogd` в фоне с дописыванием stdout/stderr в `/tmp/psiphon/log/watchdog.log`. Init ждёт появления `watchdogd.pid` и проверяет PID и `/proc/<pid>/cmdline`; при ошибке запуска возвращает ненулевой код. В режиме `cron` или при `WATCHDOG_ENABLED=0` демон не запускается.
 - `S99psiphon stop` сначала останавливает watchdogd (`SIGTERM`, ожидание до 15 с, затем `SIGKILL`, проверка PID по cmdline, удаление устаревших `watchdogd.pid` и `watchdog.lock` если демон мёртв), затем supervisor и клиента как в Phase 1. Это выполняется даже если supervisor уже остановлен. `watchdog-start`/`watchdog-stop`/`watchdog-restart` управляют только watchdogd; `status` показывает и состояние watchdogd.
@@ -140,7 +305,9 @@ psiphon watchdog [status|on|off|once]
 - `psiphon watchdog off` записывает `WATCHDOG_ENABLED=0` тем же безопасным способом и вызывает init `watchdog-stop`.
 - `psiphon watchdog once` при `WATCHDOG_ENABLED != 1` объясняет причину и выходит с кодом 1 без вызова core; иначе запускает `psiphon-watchdogd --once` и возвращает его код выхода.
 - `psiphon rotate` создаёт `/tmp/psiphon/run/rotate.request` и посылает supervisor `SIGUSR1`. Supervisor останавливает клиента, удаляет **только** `/opt/var/lib/psiphon/data`, увеличивает generation и запускает нового клиента. CLI ждёт до 20 секунд подтверждения нового поколения и PID клиента; готовность туннеля к трафику наступает позже и видна в логах.
-- PID перед сигналом проверяется по `/proc/<pid>/cmdline`, чтобы не задеть переиспользованный PID.
+- PID перед сигналом проверяется по `/proc/<pid>/cmdline` (через `tr '\0' ' '`), чтобы не задеть переиспользованный PID.
+
+Команды `update`, `uninstall`, `region`, `doctor` описаны в разделе «CLI: новые команды» выше.
 
 ### Коды выхода `psiphon-watchdog` (и `--once`/`watchdog once`)
 
@@ -185,6 +352,54 @@ WATCHDOG_MODE=cron
 
 В режиме `cron` init-скрипт не запускает `watchdogd`; каждая cron-итерация вызывает `psiphon-watchdogd --once` (одна проверка, обновление `watchdogd.state`, код выхода core). `psiphon watchdog on` в этом режиме выведет примечание; `psiphon watchdog off` останавливает демон (если был запущен) и выключает watchdog.
 
+## Использование SOCKS5 с sing-box и xray (XKeen)
+
+Psiphon поднимает локальный SOCKS5 только на `127.0.0.1` (по умолчанию порт `10810`). Его можно указать исходящим SOCKS5-outbound в sing-box или Xray (XKeen). Скрипты проекта не настраивают XKeen/sing-box и не меняют firewall/маршрутизацию.
+
+Важные ограничения SOCKS-пути Psiphon:
+
+- **только TCP**: `UDP ASSOCIATE` не поддерживается; не направляйте UDP/QUIC через этот outbound (QUIC-браузеры обычно откатываются на TCP, либо отключите QUIC/направьте UDP в `direct` или другой outbound);
+- сервер Psiphon может закрывать **простаивающее соединение примерно через 30 секунд**; это ограничение самого SOCKS-пути, а не скриптов — клиентам нужны переподключения/keepalive;
+- **DNS/домены**: если клиент передаёт в SOCKS5 доменное имя (`ATYP=DOMAINNAME`), имя разрешается на стороне Psiphon; если маршрутизатор уже разрешил домен локально (fake-dns, IP-правила, `domain_strategy`), в SOCKS5 уйдёт IP-адрес. Не рассчитывайте на UDP-DNS через Psiphon.
+
+### sing-box
+
+Фрагмент outbound (добавьте в массив `outbounds` и укажите его в правилах `route.rules` для нужных доменов/адресов):
+
+```json
+{
+  "type": "socks",
+  "tag": "psiphon",
+  "server": "127.0.0.1",
+  "server_port": 10810,
+  "version": "5"
+}
+```
+
+Не включайте для этого outbound UDP/QUIC-маршруты и не полагайтесь на UDP-ассоциации. Если sing-box получает доменное имя в маршруте, SOCKS5-outbound передаёт его прокси как имя; при локальном DNS/fake-dns в правиле окажется IP.
+
+### xray (XKeen)
+
+Фрагмент outbound (в XKeen конфигурация Xray обычно разложена по файлам в `/opt/etc/xray/configs/`, например `04_outbounds.json`; путь может отличаться в вашей версии XKeen):
+
+```json
+{
+  "tag": "psiphon",
+  "protocol": "socks",
+  "settings": {
+    "servers": [
+      { "address": "127.0.0.1", "port": 10810 }
+    ]
+  }
+}
+```
+
+В маршрутизации Xray направьте нужные правила на `"outboundTag": "psiphon"`. Не направляйте через этот outbound UDP/QUIC; SOCKS5 Psiphon работает только с TCP.
+
+### Предупреждение о петле прозрачного проксирования
+
+Трафик самого Psiphon (`psiphon-tunnel-core` / `psiphon-run`) должен выходить в WAN **напрямую**. Если XKeen или sing-box прозрачно перехватывают трафик роутера (tproxy/redirect/TPROXY), трафик Psiphon нужно исключить из перехвата (например, правилами XKeen/nftables по процессу/метке или отдельной цепочкой обхода — настраивается на стороне XKeen/sing-box). Иначе исходящие соединения Psiphon попадут в SOCKS5 Psiphon и возникнет петля. Скрипты проекта **никогда не вызывают `iptables`, `nft` или `ip rule`** и не меняют маршруты/файрвол. `psiphon doctor` предупреждает о выставленных proxy-переменных окружения и процессах `xray`/`sing-box`/`v2ray`/`xkeen`/`tproxy`/`redsocks`, но не проверяет и не меняет правила firewall.
+
 ## Логи и их ротация
 
 - `/tmp/psiphon/log/supervisor.log` — старт/остановка supervisor, ротации, падения клиента, backoff;
@@ -205,11 +420,37 @@ WATCHDOG_MODE=cron
 
 ## Проверка скриптов и тестовый режим
 
-Скрипты написаны на POSIX `sh` без bash-измов и проверяются `shellcheck -s sh` и `dash -n`. Для функциональных тестов без установки в `/opt` используется переменная `PSIPHON_ROOT`: если она задана, все пути считаются от этого корня (`$PSIPHON_ROOT/opt/...`, `$PSIPHON_ROOT/tmp/psiphon/...`). В production-режиме переменная не задаётся, и пути соответствуют указанным выше. Тесты в `tests/` используют изолированный временный `PSIPHON_ROOT`, fake-клиент, mock `curl` и hook `PSIPHON_NET_TCP_FILE`; реальные `/opt` и `/tmp/psiphon` не затрагиваются.
+Скрипты написаны на POSIX `sh` (BusyBox ash) без bash-измов, `jq`, `flock`, `local`, `date -d`, GNU-only флагов; проверяются `shellcheck -s sh` и `dash -n` (или `sh -n`).
+
+Единая точка входа тестов:
+
+```sh
+sh tests/run-all.sh       # или dash tests/run-all.sh / ash tests/run-all.sh
+```
+
+`tests/run-all.sh` запускает все `tests/test_*.sh` (Phase 1+2+3) тем же shell, которым он запущен, печатает общий итог, чистит временные файлы и фоновые процессы и возвращает ненулевой код при любом провале. CI прогоняет тот же набор под BusyBox ash в Alpine:
+
+```sh
+docker run --rm -v "$PWD:/repo" -w /repo alpine:3.20 sh -c \
+  'apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils && ash tests/run-all.sh'
+```
+
+Для функциональных тестов без установки в реальные `/opt` и `/tmp/psiphon` используются переменные окружения:
+
+| Переменная | Назначение |
+|---|---|
+| `PSIPHON_ROOT` | тестовый корень: все пути считаются от него (`$PSIPHON_ROOT/opt/...`, `$PSIPHON_ROOT/tmp/psiphon/...`); в production не задаётся |
+| `PSIPHON_REPO` | переопределение owner/repo для URL релиза (по умолчанию `DaMistic727/psiphon-keenetic`) |
+| `PSIPHON_RELEASE_BASE_URL` | переопределение базы релиза (например, локальный mirror/мок) |
+| `PSIPHON_NET_TCP_FILE` | fixture-файл списка LISTEN-сокетов IPv4 (по умолчанию `/proc/net/tcp`) |
+| `PSIPHON_NET_TCP6_FILE` | fixture-файл списка LISTEN-сокетов IPv6 (по умолчанию `/proc/net/tcp6`) |
+| `PSIPHON_NONINTERACTIVE` | `1` запрещает интерактивные вопросы установщика |
+
+Тесты используют изолированный временный `PSIPHON_ROOT`, fake-клиент, mock `curl`/`opkg`/`uname`/`od`/`df`/`ps`/`date`/`id` через `PATH` и fixtures для `/proc/net/tcp*`; реальные `/opt` и `/tmp/psiphon` не затрагиваются. В production-режиме переменные не задаются, и пути соответствуют указанным выше (`/opt`, `/tmp`).
 
 ## Ограничения текущей фазы
 
-- Нет установщика, `update`, `uninstall`, версионированных каталогов и отката (фаза 3).
 - Нет TUN/packet path, пула туннелей, нескольких инстансов, `curl-impersonate` и проверок Gemini/YouTube captcha (в профиле `google` выполняется только проверка страны YouTube по `"GL"`; `lite` — liveness/exit trace и опциональный тест скорости).
-- SOCKS5 Psiphon работает только с TCP (без UDP); сервер может закрывать простаивающее соединение примерно через 30 секунд. Это ограничение самого SOCKS-пути, а не скриптов.
-- Трафик самого Psiphon должен выходить в WAN напрямую. Если прозрачное проксирование Keenetic/XKeen перехватывает трафик роутера, трафик Psiphon нужно исключить из перехвата — скрипты не меняют iptables и маршруты.
+- SOCKS5 Psiphon работает только с TCP (без UDP/QUIC); сервер может закрывать простаивающее соединение примерно через 30 секунд. Это ограничение самого SOCKS-пути, а не скриптов.
+- Трафик самого Psiphon должен выходить в WAN напрямую. Если прозрачное проксирование Keenetic/XKeen/sing-box перехватывает трафик роутера, трафик Psiphon нужно исключить из перехвата средствами XKeen/sing-box — скрипты не меняют iptables/nft/ip rule и не настраивают маршруты. `psiphon doctor` лишь сообщает о признаках прокси-процессов и proxy-переменных.
+- Установка/обновление требуют root, Entware `/opt`, `opkg`, `curl`, `ca-certificates` и не менее 50 МиБ свободного места; архитектуры — `aarch64`, `armv7`, `mipsel`, `mips`.

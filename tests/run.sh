@@ -1,20 +1,50 @@
 #!/bin/sh
 # shellcheck disable=SC2329  # cleanup_runner is invoked via trap
-# Run the complete Phase 2 functional test suite under POSIX sh / dash.
-# Every test file creates its own isolated PSIPHON_ROOT under the approved
-# temporary directory and removes all spawned processes/roots on exit.
+# Run the Phase 2 functional test suites (and any test_*.sh suites present)
+# under the invoking POSIX shell (sh/ash/dash). Every test file creates its
+# own isolated PSIPHON_ROOT under TEST_BASE and removes spawned processes and
+# roots on exit.
 
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-TEST_BASE="/private/var/folders/35/28mhgl0j3wj7j9gt2v51d6xw0000gn/T/opencode"
+if [ -n "${PSIPHON_TEST_BASE:-}" ]; then
+    TEST_BASE=${PSIPHON_TEST_BASE%/}
+elif [ -n "${TMPDIR:-}" ]; then
+    TEST_BASE=${TMPDIR%/}/psiphon-keenetic-tests
+else
+    TEST_BASE=/tmp/psiphon-keenetic-tests
+fi
+[ -n "$TEST_BASE" ] || TEST_BASE=/tmp/psiphon-keenetic-tests
 mkdir -p "$TEST_BASE" 2>/dev/null || true
 
-if [ -x /bin/dash ]; then
-    RUN_SH=/bin/dash
-elif command -v dash >/dev/null 2>&1; then
-    RUN_SH=dash
-else
-    RUN_SH=/bin/sh
-fi
+resolve_run_shell() {
+    if [ -n "${TEST_SHELL:-}" ]; then
+        _rrs=$(command -v "$TEST_SHELL" 2>/dev/null || true)
+        if [ -n "$_rrs" ] && [ -x "$_rrs" ]; then
+            printf '%s\n' "$_rrs"
+            return 0
+        fi
+    fi
+    _rrs_comm=$(ps -o comm= -p "$$" 2>/dev/null | tr -d ' \t\r\n')
+    _rrs_base=${_rrs_comm##*/}
+    case "$_rrs_base" in
+        dash|ash|sh)
+            _rrs=$(command -v "$_rrs_base" 2>/dev/null || true)
+            if [ -n "$_rrs" ] && [ -x "$_rrs" ]; then
+                printf '%s\n' "$_rrs"
+                return 0
+            fi
+            ;;
+    esac
+    _rrs=$(command -v sh 2>/dev/null || true)
+    if [ -n "$_rrs" ] && [ -x "$_rrs" ]; then
+        printf '%s\n' "$_rrs"
+    else
+        printf '%s\n' "/bin/sh"
+    fi
+}
+RUN_SH=$(resolve_run_shell)
+TEST_SHELL="$RUN_SH"
+export TEST_SHELL
 
 TMP_OUT=$(mktemp "$TEST_BASE/p2run.XXXXXX") || exit 1
 TMP_FAIL=$(mktemp "$TEST_BASE/p2run.XXXXXX") || {
@@ -22,12 +52,12 @@ TMP_FAIL=$(mktemp "$TEST_BASE/p2run.XXXXXX") || {
     exit 1
 }
 cleanup_runner() {
-    rm -f "$TMP_OUT"
-    # TMP_FAIL must survive until the final summary has been printed.
+    rm -f "$TMP_OUT" "$TMP_FAIL"
 }
 trap cleanup_runner 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 total_pass=0
 total_fail=0
@@ -60,13 +90,11 @@ for _test in "$TESTS_DIR"/test_*.sh; do
     printf '\n'
 done
 
-printf 'TOTAL: files=%s files_failed=%s pass=%s fail=%s\n' \
-    "$files_run" "$files_failed" "$total_pass" "$total_fail"
+printf 'TOTAL: files=%s files_failed=%s pass=%s fail=%s shell=%s\n' \
+    "$files_run" "$files_failed" "$total_pass" "$total_fail" "$RUN_SH"
 if [ "$files_failed" -gt 0 ] || [ "$total_fail" -gt 0 ]; then
     printf '\nFAILED TESTS:\n'
     cat "$TMP_FAIL"
-    rm -f "$TMP_FAIL"
     exit 1
 fi
-rm -f "$TMP_FAIL"
 exit 0

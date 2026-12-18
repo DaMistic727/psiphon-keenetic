@@ -1,6 +1,13 @@
-name: Build psiphon-tunnel-core for Keenetic
+name: Build and release psiphon-keenetic
 
 on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -8,6 +15,19 @@ on:
         required: false
         default: ""
         type: string
+      package_version:
+        description: "Package version without leading v (empty = project VERSION or tag)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish GitHub release (workflow_dispatch only)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
   schedule:
     # Weekly rebuild against the latest upstream release.
     - cron: "23 3 * * 1"
@@ -16,42 +36,149 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-psiphon-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-psiphon-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   resolve:
-    name: Resolve upstream release
+    name: Resolve versions
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      tag: ${{ steps.upstream.outputs.tag }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      upstream_rev: ${{ steps.go.outputs.upstream_rev }}
+      go_version: ${{ steps.go.outputs.go_version }}
+      package_version: ${{ steps.resolve.outputs.package_version }}
     steps:
-      - name: Resolve psiphon-tunnel-core tag
-        id: upstream
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          path: project
+          fetch-depth: 1
+
+      - name: Resolve upstream tag and package version
+        id: resolve
         env:
-          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
           GH_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          INPUT_PACKAGE_VERSION: ${{ inputs.package_version }}
         run: |
-          set -euo pipefail
-          tag="${INPUT_TAG:-}"
-          if [ -z "$tag" ]; then
-            tag="$(curl -fsSL \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              https://api.github.com/repos/Psiphon-Labs/psiphon-tunnel-core/releases/latest \
-              | jq -r '.tag_name')"
+          set -eu
+
+          validate_version() {
+            _ver=$1
+            case "$_ver" in
+              ""|v*) return 1 ;;
+            esac
+            case "$_ver" in
+              *[!0-9A-Za-z._-]*) return 1 ;;
+            esac
+            case "$_ver" in
+              [0-9A-Za-z]*) return 0 ;;
+            esac
+            return 1
+          }
+
+          if [ ! -f project/VERSION ]; then
+            echo "::error::project/VERSION is missing" >&2
+            exit 1
           fi
-          case "$tag" in
-            ""|null|*[!A-Za-z0-9._/-]*)
-              echo "Invalid or empty upstream tag: '$tag'" >&2
+          if [ "$(wc -l < project/VERSION)" -gt 1 ]; then
+            echo "::error::project/VERSION must contain a single line" >&2
+            exit 1
+          fi
+          project_version="$(cat project/VERSION)"
+          if ! validate_version "$project_version"; then
+            echo "::error::Invalid project VERSION '$project_version'; expected [0-9A-Za-z][0-9A-Za-z._-]* without leading v" >&2
+            exit 1
+          fi
+
+          upstream_tag="${INPUT_UPSTREAM_TAG:-}"
+          if [ -z "$upstream_tag" ]; then
+            upstream_tag="$(gh api repos/Psiphon-Labs/psiphon-tunnel-core/releases/latest --template '{{.tag_name}}')"
+          fi
+          case "$upstream_tag" in
+            ""|null|*[!A-Za-z0-9._/-]*|*..*)
+              echo "::error::Invalid or empty upstream tag: '$upstream_tag'" >&2
               exit 1
               ;;
           esac
-          echo "Upstream tag: $tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${INPUT_PACKAGE_VERSION:-}" ]; then
+            package_version="${INPUT_PACKAGE_VERSION#v}"
+            if ! validate_version "$package_version"; then
+              echo "::error::Invalid package_version input '${INPUT_PACKAGE_VERSION}' (resolved '${package_version}'); expected [0-9A-Za-z][0-9A-Za-z._-]* without leading v" >&2
+              exit 1
+            fi
+            echo "Using package version from workflow_dispatch input: ${package_version}"
+          else
+            package_version="$project_version"
+            if [ "${GITHUB_EVENT_NAME:-push}" = "push" ]; then
+              case "${GITHUB_REF:-}" in
+                refs/tags/*)
+                  ref_tag="${GITHUB_REF#refs/tags/}"
+                  tag_version="${ref_tag#v}"
+                  if [ "$tag_version" != "$project_version" ]; then
+                    echo "::error::Tag '${ref_tag}' implies package version '${tag_version}' but project VERSION is '${project_version}'" >&2
+                    exit 1
+                  fi
+                  package_version="$tag_version"
+                  echo "Using package version from tag ${ref_tag}: ${package_version}"
+                  ;;
+                *)
+                  echo "Using package version from project VERSION: ${package_version}"
+                  ;;
+              esac
+            else
+              echo "Using package version from project VERSION: ${package_version}"
+            fi
+          fi
+
+          echo "Upstream tag: ${upstream_tag}"
+          echo "Package version: ${package_version}"
+          {
+            echo "upstream_tag=${upstream_tag}"
+            echo "package_version=${package_version}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout psiphon-tunnel-core
+        uses: actions/checkout@v4
+        with:
+          repository: Psiphon-Labs/psiphon-tunnel-core
+          ref: ${{ steps.resolve.outputs.upstream_tag }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Resolve Go toolchain and upstream revision
+        id: go
+        run: |
+          set -eu
+          go_version="$(awk '
+            $1 == "toolchain" && $2 ~ /^go[0-9]/ { tc = $2; sub(/^go/, "", tc) }
+            $1 == "go" && $2 ~ /^[0-9]/ { gv = $2 }
+            END { if (tc != "") print tc; else print gv }
+          ' upstream/go.mod)"
+          if [ -z "$go_version" ]; then
+            echo "::error::Could not determine Go version from upstream/go.mod" >&2
+            cat upstream/go.mod >&2
+            exit 1
+          fi
+          case "$go_version" in
+            *[!0-9.]*|"")
+              echo "::error::Invalid Go version '$go_version' from upstream/go.mod" >&2
+              exit 1
+              ;;
+          esac
+          upstream_rev="$(git -C upstream rev-parse --short=10 HEAD)"
+          echo "Go version: ${go_version}"
+          echo "Upstream revision: ${upstream_rev}"
+          {
+            echo "go_version=${go_version}"
+            echo "upstream_rev=${upstream_rev}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
-    name: linux/${{ matrix.arch }}
+    name: Build linux/${{ matrix.arch }}
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -85,31 +212,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Psiphon-Labs/psiphon-tunnel-core
-          ref: ${{ needs.resolve.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.upstream_tag }}
           path: upstream
           fetch-depth: 1
-
-      - name: Resolve Go toolchain from upstream go.mod
-        id: go
-        run: |
-          set -euo pipefail
-          go_version="$(awk '
-            $1 == "toolchain" && $2 ~ /^go[0-9]/ { tc = $2; sub(/^go/, "", tc) }
-            $1 == "go" && $2 ~ /^[0-9]/ { gv = $2 }
-            END { if (tc != "") print tc; else print gv }
-          ' upstream/go.mod)"
-          if [ -z "$go_version" ]; then
-            echo "Could not determine Go version from upstream/go.mod" >&2
-            cat upstream/go.mod >&2
-            exit 1
-          fi
-          echo "Go version: $go_version"
-          echo "version=$go_version" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ steps.go.outputs.version }}
+          go-version: ${{ needs.resolve.outputs.go_version }}
           cache: false
 
       - name: Build static binary
@@ -119,11 +229,12 @@ jobs:
           TARGET_GOARCH: ${{ matrix.goarch }}
           TARGET_GOARM: ${{ matrix.goarm }}
           TARGET_GOMIPS: ${{ matrix.gomips }}
-          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+          UPSTREAM_REV: ${{ needs.resolve.outputs.upstream_rev }}
         run: |
-          set -euo pipefail
+          set -eu
           export CGO_ENABLED=0
           export GOOS=linux
+          # shellcheck disable=SC2153  # TARGET_GOARCH is provided via step env
           export GOARCH="$TARGET_GOARCH"
           export GOTOOLCHAIN=local
           if [ -n "$TARGET_GOARM" ]; then
@@ -135,7 +246,10 @@ jobs:
 
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           go_version="$(go env GOVERSION)"
-          upstream_rev="$(git -C upstream rev-parse --short=10 HEAD)"
+          if [ -z "$UPSTREAM_REV" ]; then
+            UPSTREAM_REV="$(git -C upstream rev-parse --short=10 HEAD)"
+          fi
+          upstream_rev="$UPSTREAM_REV"
           ldflags="-s -w -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildDate=${build_date} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRepo=https://github.com/Psiphon-Labs/psiphon-tunnel-core.git -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRev=${upstream_rev} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.goVersion=${go_version}"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
@@ -156,7 +270,7 @@ jobs:
 
       - name: Install QEMU user emulation
         run: |
-          set -euo pipefail
+          set -eu
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static
 
@@ -165,7 +279,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           QEMU_BIN: ${{ matrix.qemu }}
         run: |
-          set -euo pipefail
+          set -eu
           out="$GITHUB_WORKSPACE/dist/psiphon-tunnel-core-linux-${ARCH}"
           test -x "$out"
           file_info="$(file "$out")"
@@ -174,7 +288,7 @@ jobs:
             *"statically linked"*) ;;
             *) echo "Binary is not statically linked: $file_info" >&2; exit 1 ;;
           esac
-          version_output="$("$QEMU_BIN" "$out" -version)"
+          version_output="$($QEMU_BIN "$out" -version)"
           printf '%s\n' "$version_output"
           case "$version_output" in
             *"Psiphon Console Client"*) ;;
@@ -191,3 +305,325 @@ jobs:
             dist/psiphon-tunnel-core-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+  package:
+    name: Package release archives
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          path: project
+          fetch-depth: 1
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: psiphon-tunnel-core-linux-*
+          path: binaries
+          merge-multiple: true
+
+      - name: Build release archives
+        env:
+          PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
+          UPSTREAM_REV: ${{ needs.resolve.outputs.upstream_rev }}
+          GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+        run: |
+          set -eu
+
+          for f in \
+            project/bin/psiphon \
+            project/sbin/psiphon-run \
+            project/sbin/psiphon-supervisor \
+            project/sbin/psiphon-watchdog \
+            project/sbin/psiphon-watchdogd \
+            project/etc/init.d/S99psiphon \
+            project/etc/psiphon/settings.conf \
+            project/etc/psiphon/psiphon.config.in \
+            project/LICENSE \
+            project/VERSION \
+            project/install.sh
+          do
+            if [ ! -f "$f" ]; then
+              echo "::error::Required project file missing: $f" >&2
+              exit 1
+            fi
+          done
+
+          for val in "$PACKAGE_VERSION" "$UPSTREAM_TAG" "$UPSTREAM_REV" "$GO_VERSION"; do
+            if [ -z "$val" ]; then
+              echo "::error::Missing resolved build metadata" >&2
+              exit 1
+            fi
+          done
+
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          rm -rf build dist
+          mkdir -p build dist
+
+          for arch in aarch64 armv7 mipsel mips; do
+            bin="binaries/psiphon-tunnel-core-linux-${arch}"
+            if [ ! -f "$bin" ]; then
+              echo "::error::Missing built binary for ${arch}: $bin" >&2
+              exit 1
+            fi
+            if [ -f "binaries/psiphon-tunnel-core-linux-${arch}.sha256" ]; then
+              (cd binaries && sha256sum -c "psiphon-tunnel-core-linux-${arch}.sha256")
+            fi
+
+            name="psiphon-keenetic-${PACKAGE_VERSION}-${arch}"
+            root="build/${name}"
+            mkdir -p "$root/bin" "$root/sbin" "$root/etc/init.d" "$root/etc/psiphon"
+
+            cp project/bin/psiphon "$root/bin/psiphon"
+            cp project/sbin/psiphon-run "$root/sbin/psiphon-run"
+            cp project/sbin/psiphon-supervisor "$root/sbin/psiphon-supervisor"
+            cp project/sbin/psiphon-watchdog "$root/sbin/psiphon-watchdog"
+            cp project/sbin/psiphon-watchdogd "$root/sbin/psiphon-watchdogd"
+            cp "$bin" "$root/sbin/psiphon-tunnel-core"
+            cp project/etc/init.d/S99psiphon "$root/etc/init.d/S99psiphon"
+            cp project/etc/psiphon/settings.conf "$root/etc/psiphon/settings.conf"
+            cp project/etc/psiphon/psiphon.config.in "$root/etc/psiphon/psiphon.config.in"
+            cp project/LICENSE "$root/LICENSE"
+            printf '%s\n' "$PACKAGE_VERSION" > "$root/VERSION"
+
+            cat > "$root/manifest" <<EOF
+          FORMAT_VERSION=1
+          PACKAGE_VERSION=${PACKAGE_VERSION}
+          UPSTREAM_TAG=${UPSTREAM_TAG}
+          UPSTREAM_REV=${UPSTREAM_REV}
+          ARCH=${arch}
+          GO_VERSION=${GO_VERSION}
+          BUILD_DATE=${build_date}
+          EOF
+
+            chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest"
+            chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
+
+            tar -czf "dist/${name}.tar.gz" -C build "$name"
+            tar -tzf "dist/${name}.tar.gz" > "build/${name}.files"
+            for rel in \
+              bin/psiphon \
+              sbin/psiphon-run \
+              sbin/psiphon-supervisor \
+              sbin/psiphon-watchdog \
+              sbin/psiphon-watchdogd \
+              sbin/psiphon-tunnel-core \
+              etc/init.d/S99psiphon \
+              etc/psiphon/settings.conf \
+              etc/psiphon/psiphon.config.in \
+              LICENSE \
+              manifest \
+              VERSION
+            do
+              if ! grep -F -x "${name}/${rel}" "build/${name}.files" >/dev/null; then
+                echo "::error::Archive ${name}.tar.gz is missing ${name}/${rel}" >&2
+                exit 1
+              fi
+            done
+          done
+
+          cp project/install.sh dist/install.sh
+          chmod 755 dist/install.sh
+          printf '%s\n' "$PACKAGE_VERSION" > dist/VERSION
+          chmod 644 dist/VERSION
+
+          (
+            cd dist
+            sha256sum \
+              "psiphon-keenetic-${PACKAGE_VERSION}-aarch64.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+              install.sh > SHA256SUMS
+          )
+          chmod 644 dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: psiphon-keenetic-release-${{ needs.resolve.outputs.package_version }}
+          path: |
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-aarch64.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
+            dist/install.sh
+            dist/VERSION
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  tests:
+    name: Shell lint and Alpine tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install shellcheck if needed
+        run: |
+          set -eu
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+
+      - name: Shellcheck production and test scripts
+        run: |
+          set -eu
+          for f in install.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing shell script: $f" >&2
+              exit 1
+            fi
+            echo "shellcheck -s sh $f"
+            shellcheck -s sh "$f"
+          done
+
+      - name: Install and run actionlint
+        run: |
+          set -eu
+          actionlint_version=1.7.12
+          asset="actionlint_${actionlint_version}_linux_amd64.tar.gz"
+          base="https://github.com/rhysd/actionlint/releases/download/v${actionlint_version}"
+          out_dir="${RUNNER_TEMP}/actionlint"
+          mkdir -p "$out_dir"
+          curl -fsSL "${base}/${asset}" -o "${out_dir}/${asset}"
+          curl -fsSL "${base}/actionlint_${actionlint_version}_checksums.txt" -o "${out_dir}/checksums.txt"
+          awk -v f="$asset" '$2 == f' "${out_dir}/checksums.txt" > "${out_dir}/asset.sha256"
+          if [ ! -s "${out_dir}/asset.sha256" ]; then
+            echo "::error::actionlint checksum entry not found for ${asset}" >&2
+            exit 1
+          fi
+          (cd "$out_dir" && sha256sum -c asset.sha256)
+          tar -xzf "${out_dir}/${asset}" -C "$out_dir" actionlint
+          "${out_dir}/actionlint" --version
+          "${out_dir}/actionlint" -color
+
+      - name: Run test suite under BusyBox ash in Alpine
+        run: |
+          set -eu
+          if [ ! -f tests/run-all.sh ]; then
+            echo "::error::tests/run-all.sh is missing" >&2
+            exit 1
+          fi
+          docker run --rm -v "$PWD:/repo" -w /repo alpine:3.20 sh -c '
+            set -eu
+            apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils
+            ash tests/run-all.sh
+          '
+
+  release:
+    name: Publish GitHub release
+    needs: [resolve, build, package, tests]
+    if: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: psiphon-keenetic-release-${{ needs.resolve.outputs.package_version }}
+          path: release
+
+      - name: Verify release assets
+        env:
+          PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
+        run: |
+          set -eu
+          cd release
+          for f in \
+            "psiphon-keenetic-${PACKAGE_VERSION}-aarch64.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+            install.sh \
+            VERSION \
+            SHA256SUMS
+          do
+            if [ ! -f "$f" ]; then
+              echo "::error::Expected release asset missing: $f" >&2
+              exit 1
+            fi
+          done
+          if [ "$(cat VERSION)" != "$PACKAGE_VERSION" ]; then
+            echo "::error::Release VERSION file does not match resolved version ${PACKAGE_VERSION}" >&2
+            exit 1
+          fi
+          for f in \
+            "psiphon-keenetic-${PACKAGE_VERSION}-aarch64.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
+            "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+            install.sh
+          do
+            if ! awk -v f="$f" '$2 == f { found = 1 } END { exit(found ? 0 : 1) }' SHA256SUMS; then
+              echo "::error::SHA256SUMS does not list ${f}" >&2
+              exit 1
+            fi
+          done
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
+        run: |
+          set -eu
+          tag="v${PACKAGE_VERSION}"
+          aarch64="release/psiphon-keenetic-${PACKAGE_VERSION}-aarch64.tar.gz"
+          armv7="release/psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz"
+          mipsel="release/psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz"
+          mips="release/psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz"
+          install="release/install.sh"
+          version_file="release/VERSION"
+          sums="release/SHA256SUMS"
+
+          upload_existing() {
+            gh release upload "$tag" \
+              "$aarch64" "$armv7" "$mipsel" "$mips" \
+              "$install" "$version_file" "$sums" \
+              --clobber
+          }
+
+          notes="Psiphon for Keenetic ${PACKAGE_VERSION}
+
+          Upstream psiphon-tunnel-core: ${UPSTREAM_TAG}
+          Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, VERSION and SHA256SUMS."
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} exists; uploading assets with --clobber"
+            upload_existing
+          else
+            echo "Creating release ${tag} at ${GITHUB_SHA}"
+            if ! gh release create "$tag" \
+              "$aarch64" "$armv7" "$mipsel" "$mips" \
+              "$install" "$version_file" "$sums" \
+              --target "$GITHUB_SHA" \
+              --title "psiphon-keenetic ${PACKAGE_VERSION}" \
+              --notes "$notes"
+            then
+              if gh release view "$tag" >/dev/null 2>&1; then
+                echo "Release ${tag} appeared concurrently; uploading assets with --clobber"
+                upload_existing
+              else
+                echo "::error::Failed to create release ${tag}" >&2
+                exit 1
+              fi
+            fi
+          fi
+          gh release view "$tag" --json url --template '{{.url}}{{"\n"}}' || true

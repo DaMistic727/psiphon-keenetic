@@ -1,0 +1,385 @@
+#!/bin/sh
+# shellcheck disable=SC2329  # wake_sleep/on_stop/on_rotate are invoked via trap
+# Process supervisor for the native Psiphon client.
+#
+# Started in the background by /opt/etc/init.d/S99psiphon. It runs
+# psiphon-run, restarts it after a crash with exponential backoff, and handles
+# rotation requests (files in the run directory plus SIGUSR1 as a wakeup).
+#
+# BusyBox ash note: every long wait goes through "sleep N & wait $!", never a
+# blocking foreground sleep, so trapped signals are handled immediately.
+
+set -u
+
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+
+RUN_DIR="$ROOT/tmp/psiphon/run"
+LOG_DIR="$ROOT/tmp/psiphon/log"
+RUN_CMD="$PREFIX/sbin/psiphon-run"
+DATA_DIR="$PREFIX/var/lib/psiphon/data"
+SUPERVISOR_SELF="$PREFIX/sbin/psiphon-supervisor"
+
+SUP_PID_FILE="$RUN_DIR/supervisor.pid"
+CLIENT_PID_FILE="$RUN_DIR/client.pid"
+GEN_FILE="$RUN_DIR/generation"
+STATE_FILE="$RUN_DIR/supervisor.state"
+ROTATE_REQ="$RUN_DIR/rotate.request"
+CLIENT_LOG="$LOG_DIR/client.log"
+
+INITIAL_BACKOFF=5
+MAX_BACKOFF=300
+STABLE_SECONDS=60
+TERM_TIMEOUT=10
+
+STOP=0
+ROTATE=0
+CHILD_PID=""
+SLEEP_PID=""
+CHILD_STARTED=0
+BACKOFF="$INITIAL_BACKOFF"
+RESTARTS=0
+GENERATION=0
+LAST_EXIT=""
+STATE="starting"
+WIPE_NEXT=0
+WAIT_RC=0
+
+log_msg() {
+    printf '%s psiphon-supervisor[%s]: %s\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$$" "$*"
+}
+
+read_pid() {
+    _rp=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rp < "$1" || [ -n "$_rp" ] || {
+        _rp=""
+        return 1
+    }
+    case "$_rp" in
+        ''|*[!0-9]*)
+            _rp=""
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+pid_alive() {
+    _pa_pid=$1
+    case "$_pa_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pa_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$_pa_pid/stat" ]; then
+        _pa_state="$(sed 's/^.*) //' "/proc/$_pa_pid/stat" 2>/dev/null | cut -d' ' -f1)"
+        [ -n "$_pa_state" ] || return 1
+        [ "$_pa_state" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        _pa_state="$(ps -o stat= -p "$_pa_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pa_state" ] || return 1
+        case "$_pa_state" in
+            Z*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+cmd_matches() {
+    _cm_pid=$1
+    _cm_pat=$2
+    case "$_cm_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ -r "/proc/$_cm_pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+        return $?
+    fi
+    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+}
+
+write_state() {
+    _ws_tmp="$STATE_FILE.tmp.$$"
+    {
+        printf 'state=%s\n' "$STATE"
+        printf 'generation=%s\n' "$GENERATION"
+        printf 'restarts=%s\n' "$RESTARTS"
+        printf 'last_exit=%s\n' "$LAST_EXIT"
+        printf 'backoff=%s\n' "$BACKOFF"
+        printf 'updated=%s\n' "$(date +%s)"
+    } > "$_ws_tmp" 2>/dev/null || {
+        rm -f "$_ws_tmp"
+        return 0
+    }
+    mv -f "$_ws_tmp" "$STATE_FILE" 2>/dev/null || rm -f "$_ws_tmp"
+    return 0
+}
+
+wake_sleep() {
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+
+on_stop() {
+    STOP=1
+    wake_sleep
+    if [ -n "$CHILD_PID" ]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+
+on_rotate() {
+    ROTATE=1
+    wake_sleep
+    if [ -n "$CHILD_PID" ]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+
+interruptible_sleep() {
+    sleep "$1" &
+    SLEEP_PID=$!
+    # A trapped signal may have arrived between fork and assignment above.
+    if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+}
+
+wipe_datastore() {
+    case "$DATA_DIR" in
+        "$PREFIX"/var/lib/psiphon/data) ;;
+        *)
+            log_msg "refusing to wipe unexpected data path: $DATA_DIR"
+            return 1
+            ;;
+    esac
+    rm -rf "$DATA_DIR" || {
+        log_msg "failed to remove datastore: $DATA_DIR"
+        return 1
+    }
+    mkdir -p "$DATA_DIR" || {
+        log_msg "failed to recreate datastore directory: $DATA_DIR"
+        return 1
+    }
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+    return 0
+}
+
+launch_client() {
+    if [ "$WIPE_NEXT" = 1 ]; then
+        wipe_datastore || log_msg "datastore cleanup failed; starting with existing data"
+        WIPE_NEXT=0
+    fi
+
+    LAST_EXIT=""
+    GENERATION=$((GENERATION + 1))
+    _gen_tmp="$GEN_FILE.tmp.$$"
+    if printf '%s\n' "$GENERATION" > "$_gen_tmp" 2>/dev/null && mv -f "$_gen_tmp" "$GEN_FILE" 2>/dev/null; then
+        :
+    else
+        rm -f "$_gen_tmp"
+        log_msg "failed to persist generation=$GENERATION"
+    fi
+
+    CHILD_STARTED="$(date +%s)"
+    STATE="starting"
+    write_state
+
+    "$RUN_CMD" </dev/null >> "$CLIENT_LOG" 2>&1 &
+    CHILD_PID=$!
+    _cp_tmp="$CLIENT_PID_FILE.tmp.$$"
+    if printf '%s\n' "$CHILD_PID" > "$_cp_tmp" 2>/dev/null && mv -f "$_cp_tmp" "$CLIENT_PID_FILE" 2>/dev/null; then
+        :
+    else
+        rm -f "$_cp_tmp" 2>/dev/null || true
+    fi
+
+    STATE="running"
+    write_state
+    log_msg "client started: pid=$CHILD_PID generation=$GENERATION"
+}
+
+terminate_child() {
+    _t_pid=$CHILD_PID
+    if [ -z "$_t_pid" ]; then
+        return 0
+    fi
+
+    kill -TERM "$_t_pid" 2>/dev/null || true
+    _t_deadline=$(( $(date +%s) + TERM_TIMEOUT ))
+
+    while pid_alive "$_t_pid" && [ "$(date +%s)" -lt "$_t_deadline" ]; do
+        sleep 1 &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=""
+    done
+
+    if pid_alive "$_t_pid"; then
+        log_msg "client $_t_pid did not stop within ${TERM_TIMEOUT}s; sending SIGKILL"
+        kill -KILL "$_t_pid" 2>/dev/null || true
+        _t_wait=0
+        while pid_alive "$_t_pid" && [ "$_t_wait" -lt 50 ]; do
+            wait "$_t_pid" 2>/dev/null || true
+            _t_wait=$((_t_wait + 1))
+        done
+    fi
+
+    wait "$_t_pid" 2>/dev/null || true
+    SLEEP_PID=""
+    CHILD_PID=""
+    return 0
+}
+
+reap_interrupted_child() {
+    _ric_pid=$CHILD_PID
+    if [ -n "$_ric_pid" ] && pid_alive "$_ric_pid"; then
+        terminate_child
+    else
+        if [ -n "$_ric_pid" ]; then
+            wait "$_ric_pid" 2>/dev/null || true
+        fi
+        CHILD_PID=""
+    fi
+    rm -f "$CLIENT_PID_FILE"
+}
+
+cleanup() {
+    trap '' HUP INT TERM USR1
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    SLEEP_PID=""
+    if [ -n "$CHILD_PID" ] && pid_alive "$CHILD_PID"; then
+        kill -KILL "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
+    CHILD_PID=""
+    rm -f "$CLIENT_PID_FILE" "$ROTATE_REQ"
+    STATE="stopped"
+    write_state
+    if read_pid "$SUP_PID_FILE"; then
+        _cl_self=$_rp
+        if [ "$_cl_self" = "$$" ]; then
+            rm -f "$SUP_PID_FILE"
+        fi
+    fi
+    log_msg "stopped"
+    exit 0
+}
+
+umask 077
+mkdir -p "$RUN_DIR" "$LOG_DIR" || {
+    echo "psiphon-supervisor: cannot create $RUN_DIR or $LOG_DIR" >&2
+    exit 1
+}
+chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
+
+# Direct invocation guard. The init script is the normal serialization point.
+if read_pid "$SUP_PID_FILE"; then
+    _old_sup=$_rp
+    if pid_alive "$_old_sup" && cmd_matches "$_old_sup" "$SUPERVISOR_SELF"; then
+        echo "psiphon-supervisor: already running (PID $_old_sup)" >&2
+        exit 0
+    fi
+fi
+
+if [ -r "$GEN_FILE" ]; then
+    IFS= read -r GENERATION < "$GEN_FILE" || true
+    case "$GENERATION" in
+        ''|*[!0-9]*) GENERATION=0 ;;
+    esac
+fi
+
+rm -f "$ROTATE_REQ"
+
+trap 'on_stop' INT TERM
+trap 'on_rotate' USR1
+trap '' HUP
+
+_sup_tmp="$SUP_PID_FILE.tmp.$$"
+if printf '%s\n' "$$" > "$_sup_tmp" 2>/dev/null && mv -f "$_sup_tmp" "$SUP_PID_FILE" 2>/dev/null; then
+    :
+else
+    rm -f "$_sup_tmp" 2>/dev/null || true
+    echo "psiphon-supervisor: cannot write $SUP_PID_FILE" >&2
+    exit 1
+fi
+
+write_state
+log_msg "started: generation=$GENERATION"
+
+while [ "$STOP" = 0 ]; do
+    if [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+        ROTATE=0
+        rm -f "$ROTATE_REQ"
+        BACKOFF="$INITIAL_BACKOFF"
+        WIPE_NEXT=1
+        log_msg "rotation requested: datastore will be cleared"
+    fi
+    if [ "$STOP" = 1 ]; then
+        break
+    fi
+
+    launch_client
+
+    # A signal may have arrived during launch_client before CHILD_PID was
+    # recorded; check before blocking in wait.
+    if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+        reap_interrupted_child
+        if [ "$STOP" = 1 ]; then
+            break
+        fi
+        continue
+    fi
+
+    wait "$CHILD_PID"
+    WAIT_RC=$?
+
+    if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+        reap_interrupted_child
+        if [ "$STOP" = 1 ]; then
+            break
+        fi
+        continue
+    fi
+
+    # No stop/rotate request: wait returned because the client exited.
+    CHILD_PID=""
+    rm -f "$CLIENT_PID_FILE"
+    LAST_EXIT="$WAIT_RC"
+    RESTARTS=$((RESTARTS + 1))
+
+    _now="$(date +%s)"
+    if [ $((_now - CHILD_STARTED)) -ge "$STABLE_SECONDS" ]; then
+        BACKOFF="$INITIAL_BACKOFF"
+    fi
+
+    STATE="backoff"
+    write_state
+    log_msg "client exited: code=$WAIT_RC; restarting in ${BACKOFF}s"
+
+    interruptible_sleep "$BACKOFF"
+
+    if [ "$STOP" = 1 ]; then
+        break
+    fi
+    if [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+        continue
+    fi
+
+    BACKOFF=$((BACKOFF * 2))
+    if [ "$BACKOFF" -gt "$MAX_BACKOFF" ]; then
+        BACKOFF="$MAX_BACKOFF"
+    fi
+done
+
+cleanup

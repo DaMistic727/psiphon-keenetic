@@ -1,0 +1,466 @@
+#!/bin/sh
+# /opt/etc/init.d/S99psiphon
+#
+# Entware init script for the native Psiphon client.
+#   S99psiphon {start|stop|restart|status|watchdog-start|watchdog-stop|watchdog-restart}
+#
+# start launches psiphon-supervisor in the background; the supervisor owns the
+# psiphon-tunnel-core process and restarts it with backoff. When
+# WATCHDOG_ENABLED=1 and WATCHDOG_MODE=daemon it also starts the
+# psiphon-watchdogd scheduler. stop terminates watchdogd first, then the
+# supervisor and tracks down a leftover client. No routing or firewall state is
+# touched.
+
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+
+PATH="$PREFIX/sbin:$PREFIX/bin:/opt/sbin:/opt/bin:/sbin:/usr/sbin:/bin:/usr/bin"
+export PATH
+
+CR="$(printf '\r')"
+
+RUN_DIR="$ROOT/tmp/psiphon/run"
+LOG_DIR="$ROOT/tmp/psiphon/log"
+SUPERVISOR_BIN="$PREFIX/sbin/psiphon-supervisor"
+WATCHDOGD_BIN="$PREFIX/sbin/psiphon-watchdogd"
+RUN_CMD="$PREFIX/sbin/psiphon-run"
+CLIENT_BIN="$PREFIX/sbin/psiphon-tunnel-core"
+SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+TEMPLATE="$PREFIX/etc/psiphon/psiphon.config.in"
+
+SUP_PID_FILE="$RUN_DIR/supervisor.pid"
+CLIENT_PID_FILE="$RUN_DIR/client.pid"
+ROTATE_REQ="$RUN_DIR/rotate.request"
+WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
+WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
+
+SUPERVISOR_PATTERN="$PREFIX/sbin/psiphon-supervisor"
+WATCHDOGD_PATTERN="$PREFIX/sbin/psiphon-watchdogd"
+CLIENT_PATTERN="$PREFIX/sbin/psiphon-tunnel-core"
+
+read_pid() {
+    _rp=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rp < "$1" || [ -n "$_rp" ] || {
+        _rp=""
+        return 1
+    }
+    case "$_rp" in
+        ''|*[!0-9]*)
+            _rp=""
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+pid_alive() {
+    _pa_pid=$1
+    case "$_pa_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pa_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$_pa_pid/stat" ]; then
+        _pa_state="$(sed 's/^.*) //' "/proc/$_pa_pid/stat" 2>/dev/null | cut -d' ' -f1)"
+        [ -n "$_pa_state" ] || return 1
+        [ "$_pa_state" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        _pa_state="$(ps -o stat= -p "$_pa_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pa_state" ] || return 1
+        case "$_pa_state" in
+            Z*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+cmd_matches() {
+    _cm_pid=$1
+    _cm_pat=$2
+    case "$_cm_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ -r "/proc/$_cm_pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+        return $?
+    fi
+    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+}
+
+# Parse only the watchdog keys from settings.conf as data (never sourced).
+load_watchdog_settings() {
+    WATCHDOG_ENABLED="1"
+    WATCHDOG_MODE="daemon"
+    [ -r "$SETTINGS" ] || return 0
+    _lw_line=""
+    while IFS= read -r _lw_line || [ -n "$_lw_line" ]; do
+        _lw_line=${_lw_line%"$CR"}
+        case "$_lw_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _lw_key="${_lw_line%%=*}"
+        _lw_val="${_lw_line#*=}"
+        case "$_lw_val" in
+            \"*\")
+                _lw_val="${_lw_val#\"}"
+                _lw_val="${_lw_val%\"}"
+                ;;
+            \'*\')
+                _lw_val="${_lw_val#\'}"
+                _lw_val="${_lw_val%\'}"
+                ;;
+        esac
+        case "$_lw_key" in
+            WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_lw_val" ;;
+            WATCHDOG_MODE) WATCHDOG_MODE="$_lw_val" ;;
+            *) ;;
+        esac
+    done < "$SETTINGS"
+    return 0
+}
+
+# Sets WD_PID to a live, cmdline-validated watchdogd PID from its PID file
+# (or, as a fallback, from the owner of the daemon lock).
+watchdogd_live_pid() {
+    WD_PID=""
+    if read_pid "$WATCHDOGD_PID_FILE"; then
+        _wl_pid=$_rp
+        if pid_alive "$_wl_pid" && cmd_matches "$_wl_pid" "$WATCHDOGD_PATTERN"; then
+            WD_PID=$_wl_pid
+            return 0
+        fi
+    fi
+    if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
+        _wl_pid=$_rp
+        if pid_alive "$_wl_pid" && cmd_matches "$_wl_pid" "$WATCHDOGD_PATTERN"; then
+            WD_PID=$_wl_pid
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Stop a process only if its PID file still names a live process whose command
+# line matches the expected path. This prevents signaling a reused PID.
+stop_process() {
+    _sp_pidfile=$1
+    _sp_pattern=$2
+    _sp_grace=$3
+    _sp_label=$4
+
+    if ! read_pid "$_sp_pidfile"; then
+        rm -f "$_sp_pidfile"
+        return 0
+    fi
+    _sp_pid=$_rp
+    if ! pid_alive "$_sp_pid" || ! cmd_matches "$_sp_pid" "$_sp_pattern"; then
+        rm -f "$_sp_pidfile"
+        return 0
+    fi
+
+    kill -TERM "$_sp_pid" 2>/dev/null || true
+    _sp_i=0
+    while pid_alive "$_sp_pid" && [ "$_sp_i" -lt "$_sp_grace" ]; do
+        sleep 1
+        _sp_i=$((_sp_i + 1))
+    done
+
+    if pid_alive "$_sp_pid"; then
+        echo "psiphon: $_sp_label (PID $_sp_pid) did not stop in ${_sp_grace}s; sending SIGKILL" >&2
+        kill -KILL "$_sp_pid" 2>/dev/null || true
+        _sp_i=0
+        while pid_alive "$_sp_pid" && [ "$_sp_i" -lt 3 ]; do
+            sleep 1
+            _sp_i=$((_sp_i + 1))
+        done
+    fi
+
+    rm -f "$_sp_pidfile"
+    return 0
+}
+
+do_watchdog_start() {
+    load_watchdog_settings
+    if [ "$WATCHDOG_ENABLED" != "1" ]; then
+        echo "psiphon: watchdog disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); watchdogd not started"
+        return 0
+    fi
+    if [ "$WATCHDOG_MODE" != "daemon" ]; then
+        echo "psiphon: watchdog mode is ${WATCHDOG_MODE}; watchdogd not started (cron mode uses 'psiphon watchdog once')"
+        return 0
+    fi
+
+    mkdir -p "$RUN_DIR" "$LOG_DIR" || {
+        echo "psiphon: cannot create $RUN_DIR or $LOG_DIR" >&2
+        return 1
+    }
+    chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
+
+    if watchdogd_live_pid; then
+        echo "psiphon: watchdogd already running (PID $WD_PID)"
+        return 0
+    fi
+    rm -f "$WATCHDOGD_PID_FILE"
+
+    [ -x "$WATCHDOGD_BIN" ] || {
+        echo "psiphon: missing executable $WATCHDOGD_BIN" >&2
+        return 1
+    }
+
+    "$WATCHDOGD_BIN" </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
+    _spawned_wd=$!
+
+    _wds_i=0
+    while [ "$_wds_i" -lt 5 ]; do
+        if read_pid "$WATCHDOGD_PID_FILE"; then
+            _wd=$_rp
+            if [ "$_wd" = "$_spawned_wd" ] && pid_alive "$_wd" && cmd_matches "$_wd" "$WATCHDOGD_PATTERN"; then
+                echo "psiphon: watchdogd started (PID $_wd)"
+                return 0
+            fi
+        fi
+        if ! pid_alive "$_spawned_wd"; then
+            break
+        fi
+        sleep 1
+        _wds_i=$((_wds_i + 1))
+    done
+
+    echo "psiphon: watchdogd failed to start; see $LOG_DIR/watchdog.log" >&2
+    if pid_alive "$_spawned_wd"; then
+        kill -TERM "$_spawned_wd" 2>/dev/null || true
+    fi
+    return 1
+}
+
+do_watchdog_stop() {
+    WD_PID=""
+    if read_pid "$WATCHDOGD_PID_FILE"; then
+        _wd_pid=$_rp
+        if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+            WD_PID=$_wd_pid
+        fi
+    fi
+    if [ -z "$WD_PID" ]; then
+        if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
+            _wd_pid=$_rp
+            if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+                WD_PID=$_wd_pid
+            fi
+        fi
+    fi
+
+    if [ -n "$WD_PID" ]; then
+        echo "psiphon: stopping watchdogd (PID $WD_PID)"
+        kill -TERM "$WD_PID" 2>/dev/null || true
+        _wd_i=0
+        while pid_alive "$WD_PID" && [ "$_wd_i" -lt 15 ]; do
+            sleep 1
+            _wd_i=$((_wd_i + 1))
+        done
+        if pid_alive "$WD_PID"; then
+            echo "psiphon: watchdogd (PID $WD_PID) did not stop in 15s; sending SIGKILL" >&2
+            kill -KILL "$WD_PID" 2>/dev/null || true
+            _wd_i=0
+            while pid_alive "$WD_PID" && [ "$_wd_i" -lt 3 ]; do
+                sleep 1
+                _wd_i=$((_wd_i + 1))
+            done
+        fi
+    else
+        echo "psiphon: watchdogd not running"
+    fi
+
+    if watchdogd_live_pid; then
+        echo "psiphon: failed to stop watchdogd (PID $WD_PID)" >&2
+        return 1
+    fi
+
+    rm -f "$WATCHDOGD_PID_FILE"
+    if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
+        _wd_pid=$_rp
+        if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+            # A daemon (re)appeared; never remove a live owner's lock.
+            return 0
+        fi
+    fi
+    if [ -d "$WATCHDOGD_LOCK_DIR" ] || [ -f "$WATCHDOGD_LOCK_DIR" ]; then
+        rm -rf "$WATCHDOGD_LOCK_DIR" 2>/dev/null || true
+    fi
+    return 0
+}
+
+do_watchdog_restart() {
+    _wr_rc=0
+    do_watchdog_stop || _wr_rc=1
+    do_watchdog_start || _wr_rc=1
+    return "$_wr_rc"
+}
+
+do_start() {
+    mkdir -p "$RUN_DIR" "$LOG_DIR" || {
+        echo "psiphon: cannot create $RUN_DIR or $LOG_DIR" >&2
+        return 1
+    }
+    chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
+
+    _sup_ok=0
+    if read_pid "$SUP_PID_FILE"; then
+        _sup=$_rp
+        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+            echo "psiphon: already running (supervisor PID $_sup)"
+            _sup_ok=1
+        fi
+    fi
+
+    if [ "$_sup_ok" = 0 ]; then
+        rm -f "$SUP_PID_FILE"
+
+        # If an earlier supervisor was killed hard, its client can survive with
+        # a valid client.pid. Stop that orphan before starting a fresh supervisor.
+        if read_pid "$CLIENT_PID_FILE"; then
+            _cli=$_rp
+            if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+                echo "psiphon: found orphan client (PID $_cli); stopping it"
+                stop_process "$CLIENT_PID_FILE" "$CLIENT_PATTERN" 10 "client"
+            else
+                rm -f "$CLIENT_PID_FILE"
+            fi
+        fi
+        rm -f "$CLIENT_PID_FILE" "$ROTATE_REQ"
+
+        [ -x "$SUPERVISOR_BIN" ] || {
+            echo "psiphon: missing executable $SUPERVISOR_BIN" >&2
+            return 1
+        }
+        [ -x "$RUN_CMD" ] || {
+            echo "psiphon: missing executable $RUN_CMD" >&2
+            return 1
+        }
+        [ -x "$CLIENT_BIN" ] || {
+            echo "psiphon: missing executable $CLIENT_BIN" >&2
+            return 1
+        }
+        [ -r "$SETTINGS" ] || {
+            echo "psiphon: missing settings file $SETTINGS" >&2
+            return 1
+        }
+        [ -r "$TEMPLATE" ] || {
+            echo "psiphon: missing config template $TEMPLATE" >&2
+            return 1
+        }
+
+        "$SUPERVISOR_BIN" </dev/null >> "$LOG_DIR/supervisor.log" 2>&1 &
+        _spawned=$!
+
+        _i=0
+        _sup_started=0
+        while [ "$_i" -lt 5 ]; do
+            if read_pid "$SUP_PID_FILE"; then
+                _sup=$_rp
+                if [ "$_sup" = "$_spawned" ] && pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+                    echo "psiphon: started (supervisor PID $_sup)"
+                    _sup_started=1
+                    break
+                fi
+            fi
+            if ! pid_alive "$_spawned"; then
+                break
+            fi
+            sleep 1
+            _i=$((_i + 1))
+        done
+
+        if [ "$_sup_started" = 0 ]; then
+            echo "psiphon: supervisor failed to start; see $LOG_DIR/supervisor.log" >&2
+            if pid_alive "$_spawned"; then
+                kill -TERM "$_spawned" 2>/dev/null || true
+            fi
+            return 1
+        fi
+    fi
+
+    do_watchdog_start || return 1
+    return 0
+}
+
+do_stop() {
+    _stop_rc=0
+    do_watchdog_stop || _stop_rc=1
+
+    if read_pid "$SUP_PID_FILE"; then
+        _sup=$_rp
+        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+            echo "psiphon: stopping (supervisor PID $_sup)"
+            stop_process "$SUP_PID_FILE" "$SUPERVISOR_PATTERN" 15 "supervisor"
+        else
+            rm -f "$SUP_PID_FILE"
+        fi
+    fi
+
+    # The supervisor normally takes the client down with it. This also catches
+    # the case where the supervisor had already died or was killed on timeout.
+    if read_pid "$CLIENT_PID_FILE"; then
+        _cli=$_rp
+        if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+            echo "psiphon: stopping orphan client (PID $_cli)"
+            stop_process "$CLIENT_PID_FILE" "$CLIENT_PATTERN" 10 "client"
+        else
+            rm -f "$CLIENT_PID_FILE"
+        fi
+    fi
+
+    rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$CLIENT_PID_FILE"
+    echo "psiphon: stopped"
+    return "$_stop_rc"
+}
+
+do_status() {
+    _st_rc=1
+    if read_pid "$SUP_PID_FILE"; then
+        _sup=$_rp
+        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+            echo "psiphon: running (supervisor PID $_sup)"
+            if read_pid "$CLIENT_PID_FILE"; then
+                _cli=$_rp
+                if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+                    echo "client: running (PID $_cli)"
+                else
+                    echo "client: not running"
+                fi
+            else
+                echo "client: not running"
+            fi
+            _st_rc=0
+        fi
+    fi
+    if [ "$_st_rc" = 1 ]; then
+        echo "psiphon: stopped"
+    fi
+    if watchdogd_live_pid; then
+        echo "watchdogd: running (PID $WD_PID)"
+    else
+        echo "watchdogd: stopped"
+    fi
+    return "$_st_rc"
+}
+
+case "${1:-}" in
+    start) do_start ;;
+    stop) do_stop ;;
+    restart)
+        do_stop
+        do_start
+        ;;
+    status) do_status ;;
+    watchdog-start) do_watchdog_start ;;
+    watchdog-stop) do_watchdog_stop ;;
+    watchdog-restart) do_watchdog_restart ;;
+    *)
+        echo "usage: $0 {start|stop|restart|status|watchdog-start|watchdog-stop|watchdog-restart}" >&2
+        exit 1
+        ;;
+esac

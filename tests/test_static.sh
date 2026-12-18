@@ -1,0 +1,190 @@
+#!/bin/sh
+# shellcheck disable=SC1091  # sourcing tests/lib.sh
+# shellcheck disable=SC2086  # PROD_FILES is a fixed whitespace-separated list
+# shellcheck disable=SC2016  # literal $()/variable strings in grep/awk checks
+# Coverage: POSIX/BusyBox static audit of production scripts and tests:
+# dash -n, shellcheck -s sh, forbidden bashisms/GNU tools, /proc cmdline
+# pipeline usage, sleep & wait pattern, data-only settings (no source).
+
+TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$TESTS_DIR/lib.sh"
+
+PROD_FILES="bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
+
+if [ -x /bin/dash ]; then
+    SYNTAX_SH=/bin/dash
+    pass "dash available for syntax checks (/bin/dash)"
+elif command -v dash >/dev/null 2>&1; then
+    SYNTAX_SH=dash
+    pass "dash available for syntax checks ($(command -v dash))"
+else
+    SYNTAX_SH="sh"
+    fail "dash not available; cannot run dash -n checks"
+fi
+
+# ---------------------------------------------------------------------------
+# dash -n on production scripts and tests/fixtures
+# ---------------------------------------------------------------------------
+printf '\n--- dash -n syntax checks ---\n'
+create_root
+for _f in $PROD_FILES; do
+    if "$SYNTAX_SH" -n "$REPO_DIR/$_f" > "$ROOT/syntax.out" 2>&1; then
+        pass "dash -n $_f"
+    else
+        fail "dash -n $_f: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
+    fi
+done
+for _f in "$TESTS_DIR"/*.sh; do
+    _base=$(basename "$_f")
+    if "$SYNTAX_SH" -n "$_f" > "$ROOT/syntax.out" 2>&1; then
+        pass "dash -n tests/$_base"
+    else
+        fail "dash -n tests/$_base: $(head -n 3 "$ROOT/syntax.out" | tr '\n' ' ')"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# Run shellcheck -s sh on production scripts and tests/fixtures
+# ---------------------------------------------------------------------------
+printf '\n--- shellcheck -s sh ---\n'
+if command -v shellcheck >/dev/null 2>&1; then
+    for _f in $PROD_FILES; do
+        if shellcheck -s sh "$REPO_DIR/$_f" > "$ROOT/sc.out" 2>&1; then
+            pass "shellcheck -s sh $_f"
+        else
+            fail "shellcheck -s sh $_f: $(head -n 5 "$ROOT/sc.out" | tr '\n' ' ')"
+        fi
+    done
+    for _f in "$TESTS_DIR"/*.sh; do
+        _base=$(basename "$_f")
+        if shellcheck -s sh "$_f" > "$ROOT/sc.out" 2>&1; then
+            pass "shellcheck -s sh tests/$_base"
+        else
+            fail "shellcheck -s sh tests/$_base: $(head -n 5 "$ROOT/sc.out" | tr '\n' ' ')"
+        fi
+    done
+else
+    echo "note: shellcheck not installed; skipping shellcheck checks"
+fi
+
+# ---------------------------------------------------------------------------
+# Forbidden bashisms / non-POSIX tools in production scripts (comments excluded)
+# ---------------------------------------------------------------------------
+audit_no_match() {
+    _anm_desc=$1
+    _anm_pat=$2
+    shift 2
+    _anm_hits=""
+    for _anm_f in "$@"; do
+        awk '!/^[[:space:]]*#/ { print FNR ":" $0 }' "$REPO_DIR/$_anm_f" \
+            > "$ROOT/audit.code"
+        if grep -E -e "$_anm_pat" "$ROOT/audit.code" > "$ROOT/audit.hits" 2>/dev/null; then
+            while IFS= read -r _anm_hit || [ -n "$_anm_hit" ]; do
+                _anm_hits="$_anm_hits $_anm_f:$_anm_hit"
+            done < "$ROOT/audit.hits"
+        fi
+    done
+    if [ -z "$_anm_hits" ]; then
+        pass "$_anm_desc"
+    else
+        fail "$_anm_desc ($_anm_hits)"
+    fi
+}
+
+printf '\n--- POSIX/BusyBox forbidden constructs (production) ---\n'
+audit_no_match "no bash [[ ]] tests" '\[\[|\]\]' $PROD_FILES
+audit_no_match "no POSIX-incompatible local keyword" \
+    '(^|[^A-Za-z0-9_])local[[:space:]]+[A-Za-z_]' $PROD_FILES
+audit_no_match "no process substitution" '[<>]\(' $PROD_FILES
+audit_no_match "no bash array assignments" \
+    '[A-Za-z_][A-Za-z0-9_]*=\(' $PROD_FILES
+audit_no_match "no 'function name' bashism" \
+    '(^|[^A-Za-z0-9_])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]*\(\))?[[:space:]]*\{' $PROD_FILES
+audit_no_match "no jq usage" '(^|[^A-Za-z0-9_])jq([^A-Za-z0-9_]|$)' $PROD_FILES
+audit_no_match "no flock usage" '(^|[^A-Za-z0-9_])flock([^A-Za-z0-9_]|$)' $PROD_FILES
+audit_no_match "no date -d" 'date[[:space:]]+-d([^A-Za-z]|$)' $PROD_FILES
+audit_no_match "no sed -i" 'sed[[:space:]]+-i([^A-Za-z]|$)' $PROD_FILES
+audit_no_match "no GNU-only grep flags (-P/-r/-R/-o)" \
+    'grep[[:space:]]+-[A-Za-z]*[PrRo]' $PROD_FILES
+audit_no_match "settings files are never sourced" \
+    '^[[:space:]]*(source[[:space:]]|\.[[:space:]])[^)]*SETTINGS' $PROD_FILES
+# The pattern above is narrow; also assert there is no bare dot-command anywhere.
+audit_no_match "no dot-command source lines" '^[[:space:]]*\.[[:space:]]' $PROD_FILES
+audit_no_match "no eval of settings" \
+    '(^|[^A-Za-z0-9_])eval[[:space:]]' $PROD_FILES
+
+# ---------------------------------------------------------------------------
+# /proc/<pid>/cmdline must be read via tr '\0' ' ' pipeline (not $()/backticks)
+# ---------------------------------------------------------------------------
+printf '\n--- /proc cmdline pipeline audit ---\n'
+_cmdline_bad=0
+_cmdline_total=0
+for _f in $PROD_FILES; do
+    awk '!/^[[:space:]]*#/ && /\/proc\// && /cmdline/ { print FNR ":" $0 }' \
+        "$REPO_DIR/$_f" > "$ROOT/cmdline.lines"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _cmdline_total=$((_cmdline_total + 1))
+        if printf '%s\n' "$_line" | grep -F -e '$(' -e '`' >/dev/null 2>&1; then
+            fail "cmdline is not read via command substitution: $_f:$_line"
+            _cmdline_bad=1
+            continue
+        fi
+        case "$_line" in
+            *"[ -r \"/proc/"*"/cmdline\" ]"*)
+                ;;
+            *"tr '\\0' ' ' < \"/proc/"*"/cmdline\""*"| grep -F"*)
+                ;;
+            *)
+                fail "unexpected /proc cmdline handling: $_f:$_line"
+                _cmdline_bad=1
+                ;;
+        esac
+    done < "$ROOT/cmdline.lines"
+done
+if [ "$_cmdline_bad" = 0 ] && [ "$_cmdline_total" -ge 6 ]; then
+    pass "all cmdline reads use tr '\\0' ' ' pipeline (not command substitution)"
+else
+    fail "cmdline audit failed or found too few cmdline sites (total=$_cmdline_total)"
+fi
+
+# ---------------------------------------------------------------------------
+# sleep N & wait $! in supervisor/watchdog/watchdogd
+# ---------------------------------------------------------------------------
+printf '\n--- sleep N & wait pattern audit ---\n'
+for _f in sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd; do
+    awk '!/^[[:space:]]*#/ && /(^|[^A-Za-z_])sleep[[:space:]]/ && $0 !~ /&/ { print FNR ":" $0 }' \
+        "$REPO_DIR/$_f" > "$ROOT/sleep.bad"
+    if [ -s "$ROOT/sleep.bad" ]; then
+        fail "$_f has foreground sleep without & ($(head -n 3 "$ROOT/sleep.bad" | tr '\n' ' '))"
+    else
+        pass "$_f uses only background sleep ... &"
+    fi
+    awk '!/^[[:space:]]*#/ && /(^|[^A-Za-z_])sleep[[:space:]]/ { n++ } END { print n + 0 }' \
+        "$REPO_DIR/$_f" > "$ROOT/sleep.count"
+    _sc=$(cat "$ROOT/sleep.count")
+    if [ "$_sc" -ge 1 ]; then
+        pass "$_f contains sleep calls paired with wait"
+    else
+        fail "$_f has no sleep calls"
+    fi
+    if grep -E 'wait[[:space:]]+"?\$' "$REPO_DIR/$_f" >/dev/null 2>&1; then
+        pass "$_f waits using wait with PID variable"
+    else
+        fail "$_f does not wait using wait with PID variable"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# In-place log rotation: rotation function must use tail -c + truncate, not mv/chmod
+# ---------------------------------------------------------------------------
+printf '\n--- in-place log rotation static check ---\n'
+if awk '/^rotate_one_log\(\)/,/^}/' "$REPO_DIR/sbin/psiphon-watchdog" > "$ROOT/rot.fn" && \
+   grep -F 'tail -c' "$ROOT/rot.fn" >/dev/null 2>&1 && \
+   grep -F ': > "$_ro_file"' "$ROOT/rot.fn" >/dev/null 2>&1 && \
+   ! grep -E '(^|[^A-Za-z_])mv([[:space:]]|$)|chmod' "$ROOT/rot.fn" >/dev/null 2>&1; then
+    pass "rotate_one_log copies tail and truncates in place without mv/chmod"
+else
+    fail "rotate_one_log must copy tail and truncate in place without mv/chmod"
+fi
+
+finish_tests

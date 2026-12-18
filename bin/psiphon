@@ -1,0 +1,766 @@
+#!/bin/sh
+# shellcheck disable=SC2034  # all Phase 2 settings keys are parsed as data
+# /opt/bin/psiphon - control CLI for the native Psiphon service.
+#
+#   psiphon start|stop|status|rotate
+#   psiphon logs [n]
+#   psiphon check [--rotate]
+#   psiphon watchdog [status|on|off|once]
+#
+# start/stop delegate to /opt/etc/init.d/S99psiphon. rotate asks
+# psiphon-supervisor to restart the client with a fresh datastore.
+# status and logs never touch the network.
+
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+
+CR="$(printf '\r')"
+
+INIT_SCRIPT="$PREFIX/etc/init.d/S99psiphon"
+SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
+DATA_DIR="$PREFIX/var/lib/psiphon/data"
+SUPERVISOR_SELF="$PREFIX/sbin/psiphon-supervisor"
+WATCHDOG_CORE="$PREFIX/sbin/psiphon-watchdog"
+WATCHDOGD_BIN="$PREFIX/sbin/psiphon-watchdogd"
+CLIENT_BINARY="$PREFIX/sbin/psiphon-tunnel-core"
+RUN_CMD="$PREFIX/sbin/psiphon-run"
+
+RUN_DIR="$ROOT/tmp/psiphon/run"
+STATE_DIR="$ROOT/tmp/psiphon/state"
+LOG_DIR="$ROOT/tmp/psiphon/log"
+SUP_PID_FILE="$RUN_DIR/supervisor.pid"
+CLIENT_PID_FILE="$RUN_DIR/client.pid"
+GEN_FILE="$RUN_DIR/generation"
+STATE_FILE="$RUN_DIR/supervisor.state"
+ROTATE_REQ="$RUN_DIR/rotate.request"
+WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
+WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
+WATCHDOGD_PATTERN="$PREFIX/sbin/psiphon-watchdogd"
+CORE_STATE_FILE="$STATE_DIR/watchdog.state"
+WD_STATE_FILE="$STATE_DIR/watchdogd.state"
+CLIENT_LOG="$LOG_DIR/client.log"
+SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
+WATCHDOG_LOG="$LOG_DIR/watchdog.log"
+NET_TCP_FILE="${PSIPHON_NET_TCP_FILE:-/proc/net/tcp}"
+
+WATCHDOG_CORE_STATE=""
+WATCHDOG_CORE_RESULT=""
+WATCHDOG_CORE_REASON=""
+WATCHDOG_CORE_EXIT_IP=""
+WATCHDOG_CORE_COUNTRY=""
+WATCHDOG_CORE_ROT_PERFORMED="0"
+WATCHDOG_CORE_ROT_SUPPRESSED="0"
+WATCHDOG_CORE_ROT_AT="0"
+
+usage() {
+    echo "usage: psiphon {start|stop|status|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]}"
+}
+
+read_pid() {
+    _rp=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rp < "$1" || [ -n "$_rp" ] || {
+        _rp=""
+        return 1
+    }
+    case "$_rp" in
+        ''|*[!0-9]*)
+            _rp=""
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+pid_alive() {
+    _pa_pid=$1
+    case "$_pa_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pa_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$_pa_pid/stat" ]; then
+        _pa_state="$(sed 's/^.*) //' "/proc/$_pa_pid/stat" 2>/dev/null | cut -d' ' -f1)"
+        [ -n "$_pa_state" ] || return 1
+        [ "$_pa_state" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        _pa_state="$(ps -o stat= -p "$_pa_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pa_state" ] || return 1
+        case "$_pa_state" in
+            Z*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+cmd_matches() {
+    _cm_pid=$1
+    _cm_pat=$2
+    case "$_cm_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ -r "/proc/$_cm_pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+        return $?
+    fi
+    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+}
+
+is_client_proc() {
+    _ic_pid=$1
+    if cmd_matches "$_ic_pid" "$CLIENT_BINARY"; then
+        return 0
+    fi
+    cmd_matches "$_ic_pid" "$RUN_CMD"
+}
+
+# Reader for the whitelisted KEY=value settings file. It never sources the file.
+load_settings() {
+    EGRESS_REGION=""
+    DEVICE_REGION=""
+    SOCKS_PORT="10810"
+    HTTP_ENABLED="0"
+    HTTP_PORT="8080"
+    SSH_CHANNEL_WINDOW="32"
+    GOMEMLIMIT="64MiB"
+    WATCHDOG_ENABLED="1"
+    WATCHDOG_MODE="daemon"
+    WATCHDOG_PROFILE="lite"
+    CHECK_INTERVAL_SEC="300"
+    RETRY_INTERVAL_SEC="60"
+    STARTUP_GRACE_SEC="90"
+    DENY_REGIONS="RU BY IR SY CU KP CN VE"
+    FAIL_THRESHOLD="2"
+    BULK_TEST_MB="0"
+    MIN_THROUGHPUT_KBPS="800"
+    GOOGLE_CHECK_INTERVAL_SEC="3600"
+    ROTATE_TIMEOUT_SEC="20"
+    TUNNEL_READY_TIMEOUT_SEC="45"
+    POST_ROTATE_POLL_SEC="3"
+    MAX_ROTATIONS_PER_HOUR="6"
+    LOG_MAX_KB="256"
+    LOG_KEEP_KB="128"
+
+    [ -r "$SETTINGS" ] || return 1
+    _ls_line=""
+    while IFS= read -r _ls_line || [ -n "$_ls_line" ]; do
+        _ls_line=${_ls_line%"$CR"}
+        case "$_ls_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) return 2 ;;
+        esac
+        _ls_key="${_ls_line%%=*}"
+        _ls_val="${_ls_line#*=}"
+        case "$_ls_val" in
+            \"*\")
+                _ls_val="${_ls_val#\"}"
+                _ls_val="${_ls_val%\"}"
+                ;;
+            \'*\')
+                _ls_val="${_ls_val#\'}"
+                _ls_val="${_ls_val%\'}"
+                ;;
+        esac
+        case "$_ls_key" in
+            EGRESS_REGION) EGRESS_REGION="$_ls_val" ;;
+            DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
+            SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
+            HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
+            HTTP_PORT) HTTP_PORT="$_ls_val" ;;
+            SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_ls_val" ;;
+            GOMEMLIMIT) GOMEMLIMIT="$_ls_val" ;;
+            WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_ls_val" ;;
+            WATCHDOG_MODE) WATCHDOG_MODE="$_ls_val" ;;
+            WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_ls_val" ;;
+            CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_ls_val" ;;
+            RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_ls_val" ;;
+            STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_ls_val" ;;
+            DENY_REGIONS) DENY_REGIONS="$_ls_val" ;;
+            FAIL_THRESHOLD) FAIL_THRESHOLD="$_ls_val" ;;
+            BULK_TEST_MB) BULK_TEST_MB="$_ls_val" ;;
+            MIN_THROUGHPUT_KBPS) MIN_THROUGHPUT_KBPS="$_ls_val" ;;
+            GOOGLE_CHECK_INTERVAL_SEC) GOOGLE_CHECK_INTERVAL_SEC="$_ls_val" ;;
+            ROTATE_TIMEOUT_SEC) ROTATE_TIMEOUT_SEC="$_ls_val" ;;
+            TUNNEL_READY_TIMEOUT_SEC) TUNNEL_READY_TIMEOUT_SEC="$_ls_val" ;;
+            POST_ROTATE_POLL_SEC) POST_ROTATE_POLL_SEC="$_ls_val" ;;
+            MAX_ROTATIONS_PER_HOUR) MAX_ROTATIONS_PER_HOUR="$_ls_val" ;;
+            LOG_MAX_KB) LOG_MAX_KB="$_ls_val" ;;
+            LOG_KEEP_KB) LOG_KEEP_KB="$_ls_val" ;;
+            *) ;;
+        esac
+    done < "$SETTINGS"
+    return 0
+}
+
+state_value() {
+    [ -r "$STATE_FILE" ] || return 0
+    sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -n 1
+}
+
+file_value() {
+    [ -r "$1" ] || return 0
+    sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+}
+
+file_num() {
+    _fn_val="$(file_value "$1" "$2")"
+    case "$_fn_val" in
+        ''|*[!0-9]*|0?*) printf '%s' "$3" ;;
+        *) printf '%s' "$_fn_val" ;;
+    esac
+}
+
+log_size_bytes() {
+    if [ -f "$1" ]; then
+        _lsb="$(wc -c < "$1" 2>/dev/null | tr -d ' ')"
+        case "$_lsb" in
+            ''|*[!0-9]*) _lsb=0 ;;
+        esac
+        printf '%s\n' "$_lsb"
+    else
+        printf '0\n'
+    fi
+}
+
+read_generation() {
+    _rg=""
+    [ -r "$GEN_FILE" ] || return 1
+    _rg="$(sed -n '1p' "$GEN_FILE" 2>/dev/null)"
+    case "$_rg" in
+        ''|*[!0-9]*) _rg=""; return 1 ;;
+    esac
+    return 0
+}
+
+# Sets WD_PID to a live, cmdline-validated watchdogd PID from its PID file
+# (or, as a fallback, from the owner of the daemon lock).
+daemon_live_pid() {
+    WD_PID=""
+    if read_pid "$WATCHDOGD_PID_FILE"; then
+        _dlp_pid=$_rp
+        if pid_alive "$_dlp_pid" && cmd_matches "$_dlp_pid" "$WATCHDOGD_PATTERN"; then
+            WD_PID=$_dlp_pid
+            return 0
+        fi
+    fi
+    if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
+        _dlp_pid=$_rp
+        if pid_alive "$_dlp_pid" && cmd_matches "$_dlp_pid" "$WATCHDOGD_PATTERN"; then
+            WD_PID=$_dlp_pid
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Sets LISTEN_STATE to one of: loopback, wildcard, other, no, unknown.
+# Uses NET_TCP_FILE (default /proc/net/tcp) for IPv4; no dependency on
+# ss/netstat.
+port_listener_state() {
+    LISTEN_STATE="unknown"
+    _pl_port=$1
+    case "$_pl_port" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$_pl_port" -ge 1 ] 2>/dev/null && [ "$_pl_port" -le 65535 ] 2>/dev/null || return 0
+    [ -r "$NET_TCP_FILE" ] || return 0
+
+    _pl_hex="$(printf '%04X' "$_pl_port" 2>/dev/null)" || return 0
+    if ! _pl_addrs="$(awk -v p="$_pl_hex" '
+        NR > 1 {
+            split($2, a, ":")
+            if (toupper(a[2]) == p && $4 == "0A") {
+                print toupper(a[1])
+            }
+        }
+    ' "$NET_TCP_FILE" 2>/dev/null)"; then
+        return 0
+    fi
+
+    if [ -z "$_pl_addrs" ]; then
+        LISTEN_STATE="no"
+        return 0
+    fi
+
+    _pl_loop=0
+    _pl_wild=0
+    _pl_other=0
+    for _pl_addr in $_pl_addrs; do
+        case "$_pl_addr" in
+            0100007F|7F000001) _pl_loop=1 ;;
+            00000000) _pl_wild=1 ;;
+            *) _pl_other=1 ;;
+        esac
+    done
+    # Same priority as psiphon-watchdog: any non-loopback listener wins, so
+    # a port exposed on another address can never be reported as safe.
+    if [ "$_pl_wild" = 1 ]; then
+        LISTEN_STATE="wildcard"
+    elif [ "$_pl_other" = 1 ]; then
+        LISTEN_STATE="other"
+    elif [ "$_pl_loop" = 1 ]; then
+        LISTEN_STATE="loopback"
+    else
+        LISTEN_STATE="no"
+    fi
+    return 0
+}
+
+load_core_state_summary() {
+    WATCHDOG_CORE_STATE="$(file_value "$CORE_STATE_FILE" state)"
+    WATCHDOG_CORE_RESULT="$(file_value "$CORE_STATE_FILE" last_result)"
+    WATCHDOG_CORE_REASON="$(file_value "$CORE_STATE_FILE" last_reason)"
+    WATCHDOG_CORE_EXIT_IP="$(file_value "$CORE_STATE_FILE" last_exit_ip)"
+    WATCHDOG_CORE_COUNTRY="$(file_value "$CORE_STATE_FILE" last_country)"
+    WATCHDOG_CORE_ROT_PERFORMED="$(file_num "$CORE_STATE_FILE" rotation_performed 0)"
+    WATCHDOG_CORE_ROT_SUPPRESSED="$(file_num "$CORE_STATE_FILE" rotation_suppressed 0)"
+    WATCHDOG_CORE_ROT_AT="$(file_num "$CORE_STATE_FILE" last_rotation_at 0)"
+}
+
+print_core_and_daemon_state() {
+    load_core_state_summary
+    _pcd_check="$(file_num "$CORE_STATE_FILE" last_check 0)"
+    _pcd_success="$(file_num "$CORE_STATE_FILE" last_success 0)"
+    _pcd_gen="$(file_num "$CORE_STATE_FILE" generation 0)"
+    _pcd_slow="$(file_num "$CORE_STATE_FILE" slow_fail_count 0)"
+    echo "core      : state=${WATCHDOG_CORE_STATE:-unknown} last_result=${WATCHDOG_CORE_RESULT:-unknown} last_reason=${WATCHDOG_CORE_REASON:--} last_check=${_pcd_check} last_success=${_pcd_success}"
+    echo "exit      : last_exit_ip=${WATCHDOG_CORE_EXIT_IP:--} last_country=${WATCHDOG_CORE_COUNTRY:--} generation=${_pcd_gen} slow_fail_count=${_pcd_slow}"
+
+    _pcd_now="$(date +%s)"
+    _pcd_next="$(file_num "$WD_STATE_FILE" next_run 0)"
+    _pcd_bu="$(file_num "$WD_STATE_FILE" backoff_until 0)"
+    _pcd_stage="$(file_num "$WD_STATE_FILE" backoff_stage 0)"
+    _pcd_hourrot="$(file_num "$WD_STATE_FILE" hour_rotations 0)"
+    _pcd_rem="$(awk -v b="$_pcd_bu" -v n="$_pcd_now" 'BEGIN { r = b - n; if (r < 0) r = 0; printf "%d", r }')"
+    echo "rotation  : rotation_performed=${WATCHDOG_CORE_ROT_PERFORMED} rotation_suppressed=${WATCHDOG_CORE_ROT_SUPPRESSED} last_rotation_at=${WATCHDOG_CORE_ROT_AT}"
+    echo "daemon    : next_run=${_pcd_next} backoff_remaining=${_pcd_rem} backoff_stage=${_pcd_stage} hour_rotations=${_pcd_hourrot}"
+}
+
+print_log_sizes() {
+    _pls_client="$(log_size_bytes "$CLIENT_LOG")"
+    _pls_sup="$(log_size_bytes "$SUPERVISOR_LOG")"
+    _pls_wd="$(log_size_bytes "$WATCHDOG_LOG")"
+    echo "logs      : client=${_pls_client}B supervisor=${_pls_sup}B watchdog=${_pls_wd}B"
+    _pls_prev=""
+    if [ -f "$CLIENT_LOG.1" ]; then
+        _pls_prev="${_pls_prev} client.log.1=$(log_size_bytes "$CLIENT_LOG.1")B"
+    fi
+    if [ -f "$SUPERVISOR_LOG.1" ]; then
+        _pls_prev="${_pls_prev} supervisor.log.1=$(log_size_bytes "$SUPERVISOR_LOG.1")B"
+    fi
+    if [ -f "$WATCHDOG_LOG.1" ]; then
+        _pls_prev="${_pls_prev} watchdog.log.1=$(log_size_bytes "$WATCHDOG_LOG.1")B"
+    fi
+    if [ -n "$_pls_prev" ]; then
+        echo "logs prev :${_pls_prev}"
+    fi
+}
+
+print_watchdog_mode_line() {
+    if [ "$WATCHDOG_ENABLED" = "1" ]; then
+        echo "watchdog  : enabled (WATCHDOG_ENABLED=1, mode=${WATCHDOG_MODE}, profile=${WATCHDOG_PROFILE})"
+    else
+        echo "watchdog  : disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}, mode=${WATCHDOG_MODE}, profile=${WATCHDOG_PROFILE})"
+    fi
+    if daemon_live_pid; then
+        echo "daemon    : watchdogd running (PID $WD_PID)"
+    else
+        echo "daemon    : watchdogd stopped"
+    fi
+}
+
+do_status() {
+    _st_sup_running=0
+    _st_sup_pid=""
+    _st_client_running=0
+    _st_client_pid=""
+
+    if read_pid "$SUP_PID_FILE"; then
+        _st_cand=$_rp
+        if pid_alive "$_st_cand" && cmd_matches "$_st_cand" "$SUPERVISOR_SELF"; then
+            _st_sup_running=1
+            _st_sup_pid="$_st_cand"
+        fi
+    fi
+    if read_pid "$CLIENT_PID_FILE"; then
+        _st_cand=$_rp
+        if pid_alive "$_st_cand" && is_client_proc "$_st_cand"; then
+            _st_client_running=1
+            _st_client_pid="$_st_cand"
+        fi
+    fi
+
+    load_settings 2>/dev/null || true
+
+    if [ "$_st_sup_running" = 1 ]; then
+        echo "service   : running (supervisor PID $_st_sup_pid)"
+    else
+        echo "service   : stopped"
+    fi
+
+    if [ "$_st_client_running" = 1 ]; then
+        echo "client    : running (PID $_st_client_pid)"
+    elif [ "$_st_sup_running" = 1 ]; then
+        _st_state="$(state_value state)"
+        _st_exit="$(state_value last_exit)"
+        _st_backoff="$(state_value backoff)"
+        _st_restarts="$(state_value restarts)"
+        echo "client    : not running (state=${_st_state:-unknown}, last exit=${_st_exit:-?}, restarts=${_st_restarts:-?}, next start in ${_st_backoff:-?}s)"
+    else
+        echo "client    : not running"
+    fi
+
+    _st_region_label="${EGRESS_REGION:-auto}"
+    echo "region    : $_st_region_label (requested), device ${DEVICE_REGION:-auto}"
+    if [ "$HTTP_ENABLED" = 1 ]; then
+        echo "path      : SOCKS5 127.0.0.1:${SOCKS_PORT}; HTTP 127.0.0.1:${HTTP_PORT}"
+    else
+        echo "path      : SOCKS5 127.0.0.1:${SOCKS_PORT}; HTTP disabled"
+    fi
+    echo "memory    : GOMEMLIMIT=${GOMEMLIMIT} GOGC=50; channel window=${SSH_CHANNEL_WINDOW}"
+
+    if read_generation; then
+        echo "generation: $_rg"
+    else
+        echo "generation: unknown"
+    fi
+
+    port_listener_state "$SOCKS_PORT"
+    case "$LISTEN_STATE" in
+        loopback)
+            echo "listener  : LISTEN on 127.0.0.1:${SOCKS_PORT}"
+            ;;
+        wildcard)
+            echo "listener  : WARNING: port ${SOCKS_PORT} is listening on a wildcard address"
+            ;;
+        other)
+            echo "listener  : WARNING: port ${SOCKS_PORT} is listening on a non-loopback address"
+            ;;
+        no)
+            echo "listener  : not open"
+            ;;
+        *)
+            echo "listener  : unknown (no /proc/net/tcp)"
+            ;;
+    esac
+
+    print_watchdog_mode_line
+    print_core_and_daemon_state
+    print_log_sizes
+
+    echo "config    : $CONFIG_FILE"
+    echo "data      : $DATA_DIR"
+
+    if [ "$_st_sup_running" = 1 ]; then
+        return 0
+    fi
+    _st_last_state="$(state_value state)"
+    if [ -n "$_st_last_state" ]; then
+        _st_last_exit="$(state_value last_exit)"
+        [ -n "$_st_last_exit" ] || _st_last_exit="-"
+        echo "last state: $_st_last_state (restarts=$(state_value restarts), last exit=$_st_last_exit)"
+    fi
+    return 1
+}
+
+do_rotate() {
+    if ! read_pid "$SUP_PID_FILE"; then
+        echo "psiphon: not running (no supervisor)"
+        return 1
+    fi
+    _rot_sup=$_rp
+    if ! pid_alive "$_rot_sup" || ! cmd_matches "$_rot_sup" "$SUPERVISOR_SELF"; then
+        echo "psiphon: not running (stale supervisor PID)"
+        return 1
+    fi
+
+    _rot_old_gen=0
+    if read_generation; then
+        _rot_old_gen=$_rg
+    fi
+
+    _rot_req_tmp="$ROTATE_REQ.tmp.$$"
+    if ! (umask 077; : > "$_rot_req_tmp") 2>/dev/null; then
+        echo "psiphon: cannot create rotation request in $RUN_DIR" >&2
+        return 1
+    fi
+    if ! mv -f "$_rot_req_tmp" "$ROTATE_REQ" 2>/dev/null; then
+        rm -f "$_rot_req_tmp"
+        echo "psiphon: cannot install rotation request in $RUN_DIR" >&2
+        return 1
+    fi
+
+    if ! kill -USR1 "$_rot_sup" 2>/dev/null; then
+        rm -f "$ROTATE_REQ"
+        echo "psiphon: failed to signal supervisor (PID $_rot_sup)" >&2
+        return 1
+    fi
+
+    echo "psiphon: rotation requested (supervisor PID $_rot_sup, generation $_rot_old_gen)"
+
+    _rot_i=0
+    while [ "$_rot_i" -lt 20 ]; do
+        if ! pid_alive "$_rot_sup" || ! cmd_matches "$_rot_sup" "$SUPERVISOR_SELF"; then
+            echo "psiphon: supervisor exited before rotation completed; check 'psiphon status'" >&2
+            return 1
+        fi
+        _rot_new_gen=$_rot_old_gen
+        if read_generation; then
+            _rot_new_gen=$_rg
+        fi
+        if [ "$_rot_new_gen" -gt "$_rot_old_gen" ]; then
+            if read_pid "$CLIENT_PID_FILE"; then
+                _rot_new_pid=$_rp
+                if pid_alive "$_rot_new_pid" && is_client_proc "$_rot_new_pid"; then
+                    echo "psiphon: new client started (PID $_rot_new_pid, generation $_rot_new_gen)"
+                    echo "         the tunnel connects in the background; use 'psiphon status' to follow it"
+                    return 0
+                fi
+            fi
+        fi
+        sleep 1
+        _rot_i=$((_rot_i + 1))
+    done
+
+    echo "psiphon: rotation was requested but a new client was not confirmed within 20s" >&2
+    echo "         check 'psiphon status' and logs under $LOG_DIR" >&2
+    return 1
+}
+
+do_logs() {
+    _logs_n=$1
+    echo "==> client.log (last ${_logs_n} lines): $CLIENT_LOG"
+    if [ -r "$CLIENT_LOG" ]; then
+        tail -n "$_logs_n" "$CLIENT_LOG"
+    else
+        echo "psiphon: $CLIENT_LOG not found"
+    fi
+    echo "==> watchdog.log (last ${_logs_n} lines): $WATCHDOG_LOG"
+    if [ -r "$WATCHDOG_LOG" ]; then
+        tail -n "$_logs_n" "$WATCHDOG_LOG"
+    else
+        echo "psiphon: $WATCHDOG_LOG not found"
+    fi
+    return 0
+}
+
+do_check() {
+    if [ "$1" = "1" ]; then
+        "$WATCHDOG_CORE"
+    else
+        "$WATCHDOG_CORE" --no-rotate
+    fi
+    return $?
+}
+
+do_watchdog_status() {
+    load_settings 2>/dev/null || true
+    print_watchdog_mode_line
+    print_core_and_daemon_state
+    _wst_delay="$(file_num "$WD_STATE_FILE" last_delay_sec 0)"
+    _wst_exit="$(file_num "$WD_STATE_FILE" last_core_exit 0)"
+    _wst_lrp="$(file_num "$WD_STATE_FILE" last_rotation_performed 0)"
+    _wst_updated="$(file_num "$WD_STATE_FILE" updated 0)"
+    echo "scheduler : last_delay_sec=${_wst_delay} last_core_exit=${_wst_exit} last_rotation_performed=${_wst_lrp} updated=${_wst_updated}"
+    return 0
+}
+
+# Data-preserving rewrite of one settings key: temp file in the same directory
+# plus mv; other lines and comments are left untouched.
+set_setting() {
+    _ss_key=$1
+    _ss_val=$2
+    _ss_tmp="$SETTINGS.tmp.$$"
+    _ss_dir="${SETTINGS%/*}"
+    if [ "$_ss_dir" = "$SETTINGS" ]; then
+        _ss_dir="."
+    fi
+    mkdir -p "$_ss_dir" 2>/dev/null || {
+        echo "psiphon: cannot create settings directory $_ss_dir" >&2
+        return 1
+    }
+    if [ -r "$SETTINGS" ]; then
+        if ! awk -v k="$_ss_key" -v v="$_ss_val" '
+            BEGIN { done = 0 }
+            {
+                if (index($0, k "=") == 1) {
+                    if (!done) {
+                        print k "=" v
+                        done = 1
+                    }
+                    next
+                }
+                print
+            }
+            END {
+                if (!done) {
+                    print k "=" v
+                }
+            }
+        ' "$SETTINGS" > "$_ss_tmp"; then
+            rm -f "$_ss_tmp"
+            return 1
+        fi
+    else
+        if ! printf '%s=%s\n' "$_ss_key" "$_ss_val" > "$_ss_tmp"; then
+            rm -f "$_ss_tmp"
+            return 1
+        fi
+    fi
+    if ! chmod 600 "$_ss_tmp" 2>/dev/null; then
+        rm -f "$_ss_tmp"
+        return 1
+    fi
+    if ! mv -f "$_ss_tmp" "$SETTINGS" 2>/dev/null; then
+        rm -f "$_ss_tmp"
+        return 1
+    fi
+    return 0
+}
+
+do_watchdog_command() {
+    _wdcmd=$1
+    case "$_wdcmd" in
+        status)
+            do_watchdog_status
+            return $?
+            ;;
+        on)
+            if ! set_setting WATCHDOG_ENABLED 1; then
+                echo "psiphon: failed to update $SETTINGS" >&2
+                return 1
+            fi
+            echo "psiphon: WATCHDOG_ENABLED=1 saved"
+            if [ ! -x "$INIT_SCRIPT" ]; then
+                echo "psiphon: missing init script: $INIT_SCRIPT" >&2
+                return 1
+            fi
+            "$INIT_SCRIPT" watchdog-start
+            _on_rc=$?
+            load_settings 2>/dev/null || true
+            if [ "$WATCHDOG_MODE" = "cron" ]; then
+                echo "psiphon: watchdog mode is cron; daemon not started, run 'psiphon watchdog once' from cron"
+            elif [ "$WATCHDOG_MODE" != "daemon" ]; then
+                echo "psiphon: watchdog mode is ${WATCHDOG_MODE}; daemon not started"
+            fi
+            return "$_on_rc"
+            ;;
+        off)
+            if ! set_setting WATCHDOG_ENABLED 0; then
+                echo "psiphon: failed to update $SETTINGS" >&2
+                return 1
+            fi
+            echo "psiphon: WATCHDOG_ENABLED=0 saved"
+            if [ ! -x "$INIT_SCRIPT" ]; then
+                echo "psiphon: missing init script: $INIT_SCRIPT" >&2
+                return 1
+            fi
+            "$INIT_SCRIPT" watchdog-stop
+            return $?
+            ;;
+        once)
+            load_settings 2>/dev/null || true
+            if [ "$WATCHDOG_ENABLED" != "1" ]; then
+                echo "psiphon: watchdog is disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); use 'psiphon watchdog on' to enable" >&2
+                return 1
+            fi
+            if [ ! -x "$WATCHDOGD_BIN" ]; then
+                echo "psiphon: missing executable $WATCHDOGD_BIN" >&2
+                return 1
+            fi
+            "$WATCHDOGD_BIN" --once
+            return $?
+            ;;
+        *)
+            usage >&2
+            return 2
+            ;;
+    esac
+}
+
+case "${1:-status}" in
+    start|stop)
+        [ "$#" -le 1 ] || {
+            usage >&2
+            exit 2
+        }
+        if [ ! -x "$INIT_SCRIPT" ]; then
+            echo "psiphon: missing init script: $INIT_SCRIPT" >&2
+            exit 1
+        fi
+        "$INIT_SCRIPT" "$1"
+        exit $?
+        ;;
+    status)
+        [ "$#" -le 1 ] || {
+            usage >&2
+            exit 2
+        }
+        do_status
+        exit $?
+        ;;
+    rotate)
+        [ "$#" -le 1 ] || {
+            usage >&2
+            exit 2
+        }
+        do_rotate
+        exit $?
+        ;;
+    logs)
+        [ "$#" -le 2 ] || {
+            usage >&2
+            exit 2
+        }
+        _cli_logs_n=50
+        if [ "$#" -eq 2 ]; then
+            case "$2" in
+                ''|*[!0-9]*|0|0*)
+                    echo "psiphon: logs count must be an integer 1..1000" >&2
+                    exit 2
+                    ;;
+            esac
+            if [ "$2" -lt 1 ] || [ "$2" -gt 1000 ]; then
+                echo "psiphon: logs count must be an integer 1..1000" >&2
+                exit 2
+            fi
+            _cli_logs_n=$2
+        fi
+        do_logs "$_cli_logs_n"
+        exit $?
+        ;;
+    check)
+        [ "$#" -le 2 ] || {
+            usage >&2
+            exit 2
+        }
+        if [ "$#" -eq 2 ]; then
+            if [ "$2" != "--rotate" ]; then
+                usage >&2
+                exit 2
+            fi
+            do_check 1
+        else
+            do_check 0
+        fi
+        exit $?
+        ;;
+    watchdog)
+        [ "$#" -le 2 ] || {
+            usage >&2
+            exit 2
+        }
+        do_watchdog_command "${2:-status}"
+        exit $?
+        ;;
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

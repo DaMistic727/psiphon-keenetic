@@ -1,0 +1,288 @@
+#!/bin/sh
+# Mock curl used by the Phase 2 functional tests.
+# Behaviour is driven by the data file $MOCK_CURL_DIR/conf.  Every call is
+# appended to $MOCK_CURL_DIR/calls.log so tests can assert exact invocations.
+
+DIR="${MOCK_CURL_DIR:-}"
+if [ -z "$DIR" ]; then
+    echo "mock-curl: MOCK_CURL_DIR is not set" >&2
+    exit 1
+fi
+CONF="$DIR/conf"
+
+wan_cf_rc=0
+wan_cf_code=200
+wan_gh_rc=0
+wan_gh_code=200
+live_rc=0
+live_code=204
+live_fail_times=0
+live_fail_rc=7
+live_fail_code=000
+trace_rc=0
+trace_ip=198.51.100.10
+trace_loc=US
+trace_body_file=""
+google_rc=0
+google_gl=US
+google_body_file=""
+speed_rc=0
+speed_http=200
+speed_size=1048576
+speed_start=0.1
+speed_total=1.1
+delay_url_match=""
+delay_proxied=0
+delay_sec=1
+
+if [ -r "$CONF" ]; then
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _key=${_line%%=*}
+        _val=${_line#*=}
+        case "$_val" in
+            \"*\") _val=${_val#\"}; _val=${_val%\"} ;;
+            \'*\') _val=${_val#\'}; _val=${_val%\'} ;;
+        esac
+        case "$_key" in
+            wan_cf_rc) wan_cf_rc=$_val ;;
+            wan_cf_code) wan_cf_code=$_val ;;
+            wan_gh_rc) wan_gh_rc=$_val ;;
+            wan_gh_code) wan_gh_code=$_val ;;
+            live_rc) live_rc=$_val ;;
+            live_code) live_code=$_val ;;
+            live_fail_times) live_fail_times=$_val ;;
+            live_fail_rc) live_fail_rc=$_val ;;
+            live_fail_code) live_fail_code=$_val ;;
+            trace_rc) trace_rc=$_val ;;
+            trace_ip) trace_ip=$_val ;;
+            trace_loc) trace_loc=$_val ;;
+            trace_body_file) trace_body_file=$_val ;;
+            google_rc) google_rc=$_val ;;
+            google_gl) google_gl=$_val ;;
+            google_body_file) google_body_file=$_val ;;
+            speed_rc) speed_rc=$_val ;;
+            speed_http) speed_http=$_val ;;
+            speed_size) speed_size=$_val ;;
+            speed_start) speed_start=$_val ;;
+            speed_total) speed_total=$_val ;;
+            delay_url_match) delay_url_match=$_val ;;
+            delay_proxied) delay_proxied=$_val ;;
+            delay_sec) delay_sec=$_val ;;
+            *) ;;
+        esac
+    done < "$CONF"
+fi
+
+out_file=""
+write_out=""
+socks=0
+noproxy=0
+url=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --socks5-hostname)
+            socks=1
+            shift
+            if [ "$#" -gt 0 ]; then shift; fi
+            ;;
+        --socks5-hostname=*)
+            socks=1
+            shift
+            ;;
+        --noproxy)
+            noproxy=1
+            shift
+            if [ "$#" -gt 0 ]; then shift; fi
+            ;;
+        --noproxy=*)
+            noproxy=1
+            shift
+            ;;
+        --connect-timeout|--max-time)
+            shift
+            if [ "$#" -gt 0 ]; then shift; fi
+            ;;
+        -o)
+            shift
+            if [ "$#" -gt 0 ]; then out_file=$1; shift; fi
+            ;;
+        -w)
+            shift
+            if [ "$#" -gt 0 ]; then write_out=$1; shift; fi
+            ;;
+        -*) shift ;;
+        *)
+            url=$1
+            shift
+            ;;
+    esac
+done
+
+seq=0
+if [ -r "$DIR/seq" ]; then
+    IFS= read -r seq < "$DIR/seq" || true
+fi
+case "$seq" in
+    ''|*[!0-9]*) seq=0 ;;
+esac
+seq=$((seq + 1))
+printf '%s\n' "$seq" > "$DIR/seq"
+
+{
+    printf 'call seq=%s socks=%s noproxy=%s url=%s' \
+        "$seq" "$socks" "$noproxy" "$url"
+    if [ -n "${HTTPS_PROXY:-}" ] || [ -n "${HTTP_PROXY:-}" ] || \
+       [ -n "${ALL_PROXY:-}" ] || [ -n "${https_proxy:-}" ] || \
+       [ -n "${http_proxy:-}" ] || [ -n "${all_proxy:-}" ]; then
+        printf ' proxy_env=set'
+    else
+        printf ' proxy_env=none'
+    fi
+    printf ' out=%s w=%s\n' "$out_file" "$write_out"
+} >> "$DIR/calls.log"
+
+cat="other"
+case "$url" in
+    *generate_204*) cat="live" ;;
+    *youtube.com*) cat="google" ;;
+    *speed.cloudflare.com*) cat="speed" ;;
+    *cdn-cgi/trace*)
+        if [ "$socks" = "1" ]; then
+            cat="trace"
+        else
+            cat="wan_trace"
+        fi
+        ;;
+    *api.github.com/zen*)
+        if [ "$socks" = "1" ]; then
+            cat="other"
+        else
+            cat="wan_gh"
+        fi
+        ;;
+    *) cat="other" ;;
+esac
+
+if [ -n "$delay_url_match" ]; then
+    if [ "$delay_proxied" != "1" ] || [ "$socks" = "1" ]; then
+        case "$url" in
+            *"$delay_url_match"*)
+                : > "$DIR/delay.marker"
+                sleep "$delay_sec"
+                ;;
+        esac
+    fi
+fi
+
+rc=0
+code=000
+body_file=""
+body_text=""
+
+case "$cat" in
+    wan_trace)
+        rc=$wan_cf_rc
+        code=$wan_cf_code
+        ;;
+    wan_gh)
+        rc=$wan_gh_rc
+        code=$wan_gh_code
+        ;;
+    live)
+        cnt=0
+        if [ -r "$DIR/live.count" ]; then
+            IFS= read -r cnt < "$DIR/live.count" || true
+        fi
+        case "$cnt" in
+            ''|*[!0-9]*) cnt=0 ;;
+        esac
+        cnt=$((cnt + 1))
+        printf '%s\n' "$cnt" > "$DIR/live.count"
+        if [ "$cnt" -le "$live_fail_times" ]; then
+            rc=$live_fail_rc
+            code=$live_fail_code
+        else
+            rc=$live_rc
+            code=$live_code
+        fi
+        ;;
+    trace)
+        rc=$trace_rc
+        if [ -n "$trace_body_file" ] && [ -r "$trace_body_file" ]; then
+            body_file=$trace_body_file
+        else
+            body_text="fl=1\n"
+            if [ -n "$trace_ip" ]; then
+                body_text="${body_text}ip=${trace_ip}\n"
+            fi
+            if [ -n "$trace_loc" ]; then
+                body_text="${body_text}loc=${trace_loc}\n"
+            fi
+        fi
+        ;;
+    google)
+        rc=$google_rc
+        if [ -n "$google_body_file" ] && [ -r "$google_body_file" ]; then
+            body_file=$google_body_file
+        elif [ -n "$google_gl" ]; then
+            body_text='<html>{"GL":"'"$google_gl"'"}</html>'
+        else
+            body_text='<html>nope</html>'
+        fi
+        ;;
+    speed)
+        rc=$speed_rc
+        if [ "$rc" -ne 0 ]; then
+            code="000"
+        else
+            code=$speed_http
+        fi
+        ;;
+    *)
+        rc=0
+        code=200
+        ;;
+esac
+
+if [ -n "$out_file" ] && [ "$out_file" != "/dev/null" ]; then
+    if [ "$rc" -eq 0 ]; then
+        if [ -n "$body_file" ]; then
+            cat "$body_file" > "$out_file" 2>/dev/null || true
+        elif [ -n "$body_text" ]; then
+            printf '%b' "$body_text" > "$out_file"
+        else
+            : > "$out_file"
+        fi
+    else
+        : > "$out_file" 2>/dev/null || true
+    fi
+fi
+
+if [ -n "$write_out" ]; then
+    case "$write_out" in
+        *size_download*)
+            if [ "$rc" -eq 0 ]; then
+                printf '%s %s %s %s' \
+                    "$code" "$speed_size" "$speed_start" "$speed_total"
+            else
+                printf '000 0 0 0'
+            fi
+            ;;
+        *http_code*)
+            if [ "$rc" -eq 0 ]; then
+                printf '%s' "$code"
+            else
+                printf '000'
+            fi
+            ;;
+        *) ;;
+    esac
+fi
+
+exit "$rc"

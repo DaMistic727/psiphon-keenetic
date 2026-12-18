@@ -1,0 +1,207 @@
+#!/bin/sh
+# Materialize the Psiphon client config from settings/template and exec the
+# native psiphon-tunnel-core binary. Meant to run in the foreground under
+# psiphon-supervisor.
+#
+# PSIPHON_ROOT is an optional test hook. When empty, all paths are under /opt
+# and /tmp as on the router.
+
+set -u
+
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+
+CR="$(printf '\r')"
+
+SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+TEMPLATE="$PREFIX/etc/psiphon/psiphon.config.in"
+CONFIG="$PREFIX/etc/psiphon/psiphon.config"
+DATA_DIR="$PREFIX/var/lib/psiphon/data"
+BINARY="$PREFIX/sbin/psiphon-tunnel-core"
+
+die() {
+    printf 'psiphon-run: %s\n' "$*" >&2
+    exit 1
+}
+
+valid_region() {
+    [ -z "$1" ] && return 0
+    case "$1" in
+        [A-Z][A-Z]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_uint() {
+    case "$1" in
+        ''|*[!0-9]*|0*) return 1 ;;
+    esac
+    [ "$1" -ge "$2" ] 2>/dev/null && [ "$1" -le "$3" ]
+}
+
+valid_memlimit() {
+    [ "$1" = "off" ] && return 0
+    printf '%s\n' "$1" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$'
+}
+
+# Parse settings.conf as data: only known keys are read, values are never
+# executed as shell code. Quotes around values are optional and stripped.
+load_settings() {
+    [ -r "$SETTINGS" ] || return 1
+    _ls_line=""
+    while IFS= read -r _ls_line || [ -n "$_ls_line" ]; do
+        _ls_line=${_ls_line%"$CR"}
+        case "$_ls_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) return 2 ;;
+        esac
+        _ls_key="${_ls_line%%=*}"
+        _ls_val="${_ls_line#*=}"
+        case "$_ls_val" in
+            \"*\")
+                _ls_val="${_ls_val#\"}"
+                _ls_val="${_ls_val%\"}"
+                ;;
+            \'*\')
+                _ls_val="${_ls_val#\'}"
+                _ls_val="${_ls_val%\'}"
+                ;;
+        esac
+        case "$_ls_key" in
+            EGRESS_REGION) EGRESS_REGION="$_ls_val" ;;
+            DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
+            SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
+            HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
+            HTTP_PORT) HTTP_PORT="$_ls_val" ;;
+            SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_ls_val" ;;
+            GOMEMLIMIT) GOMEMLIMIT="$_ls_val" ;;
+            *) ;;
+        esac
+    done < "$SETTINGS"
+    return 0
+}
+
+EGRESS_REGION=""
+DEVICE_REGION=""
+SOCKS_PORT="10810"
+HTTP_ENABLED="0"
+HTTP_PORT="8080"
+SSH_CHANNEL_WINDOW="32"
+GOMEMLIMIT="64MiB"
+
+load_settings || die "cannot read or parse settings: $SETTINGS"
+
+valid_region "$EGRESS_REGION" || die "EGRESS_REGION must be empty or two uppercase letters"
+valid_region "$DEVICE_REGION" || die "DEVICE_REGION must be empty or two uppercase letters"
+valid_uint "$SOCKS_PORT" 1 65535 || die "SOCKS_PORT must be an integer in 1..65535"
+valid_uint "$HTTP_PORT" 1 65535 || die "HTTP_PORT must be an integer in 1..65535"
+case "$HTTP_ENABLED" in
+    0) HTTP_DISABLED="true" ;;
+    1) HTTP_DISABLED="false" ;;
+    *) die "HTTP_ENABLED must be 0 or 1" ;;
+esac
+[ "$SOCKS_PORT" != "$HTTP_PORT" ] || [ "$HTTP_ENABLED" = "0" ] || die "SOCKS_PORT and HTTP_PORT must differ"
+valid_uint "$SSH_CHANNEL_WINDOW" 1 128 || die "SSH_CHANNEL_WINDOW must be an integer in 1..128"
+valid_memlimit "$GOMEMLIMIT" || die "GOMEMLIMIT must be a byte size like 64MiB, or 'off'"
+
+[ -r "$TEMPLATE" ] || die "missing config template: $TEMPLATE"
+[ -x "$BINARY" ] || die "psiphon-tunnel-core is not executable: $BINARY"
+command -v awk >/dev/null 2>&1 || die "awk is required"
+
+# The data path is embedded into JSON as a string. Production paths are fixed;
+# this check also keeps the PSIPHON_ROOT test hook from producing broken JSON.
+case "$DATA_DIR" in
+    *'"'*|*\\*) die "data path contains characters unsafe for JSON: $DATA_DIR" ;;
+esac
+
+umask 077
+mkdir -p "$DATA_DIR" || die "cannot create data directory: $DATA_DIR"
+chmod 700 "$DATA_DIR" 2>/dev/null || true
+
+TMP_CFG="$PREFIX/etc/psiphon/.psiphon.config.$$"
+trap 'rm -f "$TMP_CFG"' 0 1 2 15
+
+PSIPHON_DATA_ROOT="$DATA_DIR" \
+PSIPHON_SOCKS_PORT="$SOCKS_PORT" \
+PSIPHON_HTTP_PORT="$HTTP_PORT" \
+PSIPHON_HTTP_DISABLED="$HTTP_DISABLED" \
+PSIPHON_EGRESS_REGION="$EGRESS_REGION" \
+PSIPHON_DEVICE_REGION="$DEVICE_REGION" \
+PSIPHON_CHANNEL_WINDOW="$SSH_CHANNEL_WINDOW" \
+awk '
+    function rep(s, token, val,    i, out) {
+        out = ""
+        while ((i = index(s, token)) > 0) {
+            out = out substr(s, 1, i - 1) val
+            s = substr(s, i + length(token))
+        }
+        return out s
+    }
+    {
+        line = $0
+        line = rep(line, "@DATA_ROOT@", ENVIRON["PSIPHON_DATA_ROOT"])
+        line = rep(line, "@SOCKS_PORT@", ENVIRON["PSIPHON_SOCKS_PORT"])
+        line = rep(line, "@HTTP_PORT@", ENVIRON["PSIPHON_HTTP_PORT"])
+        line = rep(line, "@HTTP_DISABLED@", ENVIRON["PSIPHON_HTTP_DISABLED"])
+        line = rep(line, "@EGRESS_REGION@", ENVIRON["PSIPHON_EGRESS_REGION"])
+        line = rep(line, "@DEVICE_REGION@", ENVIRON["PSIPHON_DEVICE_REGION"])
+        line = rep(line, "@SSH_CHANNEL_WINDOW@", ENVIRON["PSIPHON_CHANNEL_WINDOW"])
+        print line
+    }
+' "$TEMPLATE" > "$TMP_CFG" || {
+    rm -f "$TMP_CFG"
+    die "failed to render config from $TEMPLATE"
+}
+
+[ -s "$TMP_CFG" ] || {
+    rm -f "$TMP_CFG"
+    die "rendered config is empty"
+}
+
+for _token in DATA_ROOT SOCKS_PORT HTTP_PORT HTTP_DISABLED EGRESS_REGION DEVICE_REGION SSH_CHANNEL_WINDOW; do
+    if grep -q "@${_token}@" "$TMP_CFG"; then
+        rm -f "$TMP_CFG"
+        die "unresolved template placeholder: @${_token}@"
+    fi
+done
+
+# Binding is loopback-only by virtue of omitting ListenInterface (the client
+# defaults to 127.0.0.1). A template that reintroduces it is rejected.
+if grep -q '"ListenInterface"' "$TMP_CFG"; then
+    rm -f "$TMP_CFG"
+    die "refusing config with ListenInterface: omit it so the client binds 127.0.0.1"
+fi
+
+chmod 600 "$TMP_CFG" 2>/dev/null || true
+mv -f "$TMP_CFG" "$CONFIG" || {
+    rm -f "$TMP_CFG"
+    die "cannot install rendered config: $CONFIG"
+}
+trap - 0 1 2 15
+
+# The Entware curl package and the Go client both need the Entware CA bundle.
+CERT_FILE="$PREFIX/etc/ssl/certs/ca-certificates.crt"
+CERT_DIR="$PREFIX/etc/ssl/certs"
+if [ -r "$CERT_FILE" ]; then
+    SSL_CERT_FILE="$CERT_FILE"
+    export SSL_CERT_FILE
+else
+    printf 'psiphon-run: warning: CA bundle not found at %s; HTTPS bootstrap may fail\n' "$CERT_FILE" >&2
+fi
+if [ -d "$CERT_DIR" ]; then
+    SSL_CERT_DIR="$CERT_DIR"
+    export SSL_CERT_DIR
+fi
+
+# Go runtime limits: soft memory limit is configurable; GOGC is fixed at 50.
+GOGC=50
+export GOMEMLIMIT GOGC
+
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+printf 'psiphon-run: starting GOMEMLIMIT=%s GOGC=%s SOCKS=127.0.0.1:%s\n' \
+    "$GOMEMLIMIT" "$GOGC" "$SOCKS_PORT" >&2
+
+exec "$BINARY" -config "$CONFIG"

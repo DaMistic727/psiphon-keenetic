@@ -1,0 +1,193 @@
+name: Build psiphon-tunnel-core for Keenetic
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "psiphon-tunnel-core git tag (empty = latest upstream release)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    # Weekly rebuild against the latest upstream release.
+    - cron: "23 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-psiphon-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    name: Resolve upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+    steps:
+      - name: Resolve psiphon-tunnel-core tag
+        id: upstream
+        env:
+          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              https://api.github.com/repos/Psiphon-Labs/psiphon-tunnel-core/releases/latest \
+              | jq -r '.tag_name')"
+          fi
+          case "$tag" in
+            ""|null|*[!A-Za-z0-9._/-]*)
+              echo "Invalid or empty upstream tag: '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          echo "Upstream tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: linux/${{ matrix.arch }}
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            goarch: arm64
+            goarm: ""
+            gomips: ""
+            qemu: qemu-aarch64-static
+          - arch: armv7
+            goarch: arm
+            goarm: "7"
+            gomips: ""
+            qemu: qemu-arm-static
+          - arch: mipsel
+            goarch: mipsle
+            goarm: ""
+            gomips: softfloat
+            qemu: qemu-mipsel-static
+          - arch: mips
+            goarch: mips
+            goarm: ""
+            gomips: softfloat
+            qemu: qemu-mips-static
+
+    steps:
+      - name: Checkout psiphon-tunnel-core
+        uses: actions/checkout@v4
+        with:
+          repository: Psiphon-Labs/psiphon-tunnel-core
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Resolve Go toolchain from upstream go.mod
+        id: go
+        run: |
+          set -euo pipefail
+          go_version="$(awk '
+            $1 == "toolchain" && $2 ~ /^go[0-9]/ { tc = $2; sub(/^go/, "", tc) }
+            $1 == "go" && $2 ~ /^[0-9]/ { gv = $2 }
+            END { if (tc != "") print tc; else print gv }
+          ' upstream/go.mod)"
+          if [ -z "$go_version" ]; then
+            echo "Could not determine Go version from upstream/go.mod" >&2
+            cat upstream/go.mod >&2
+            exit 1
+          fi
+          echo "Go version: $go_version"
+          echo "version=$go_version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Build static binary
+        timeout-minutes: 25
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+          TARGET_GOARM: ${{ matrix.goarm }}
+          TARGET_GOMIPS: ${{ matrix.gomips }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          export GOOS=linux
+          export GOARCH="$TARGET_GOARCH"
+          export GOTOOLCHAIN=local
+          if [ -n "$TARGET_GOARM" ]; then
+            export GOARM="$TARGET_GOARM"
+          fi
+          if [ -n "$TARGET_GOMIPS" ]; then
+            export GOMIPS="$TARGET_GOMIPS"
+          fi
+
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          go_version="$(go env GOVERSION)"
+          upstream_rev="$(git -C upstream rev-parse --short=10 HEAD)"
+          ldflags="-s -w -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildDate=${build_date} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRepo=https://github.com/Psiphon-Labs/psiphon-tunnel-core.git -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRev=${upstream_rev} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.goVersion=${go_version}"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          out="$GITHUB_WORKSPACE/dist/psiphon-tunnel-core-linux-${ARCH}"
+          cd upstream/ConsoleClient
+
+          set -- -trimpath -tags netgo -buildvcs=false -ldflags "$ldflags" -o "$out"
+          if [ -d ../vendor ]; then
+            go build -mod=vendor "$@"
+          else
+            echo "Upstream tag has no vendor directory; using module cache" >&2
+            go mod download
+            go build "$@"
+          fi
+
+          chmod 755 "$out"
+          (cd "$GITHUB_WORKSPACE/dist" && sha256sum "psiphon-tunnel-core-linux-${ARCH}" > "psiphon-tunnel-core-linux-${ARCH}.sha256")
+
+      - name: Install QEMU user emulation
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+
+      - name: Smoke-test binary under QEMU
+        env:
+          ARCH: ${{ matrix.arch }}
+          QEMU_BIN: ${{ matrix.qemu }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/dist/psiphon-tunnel-core-linux-${ARCH}"
+          test -x "$out"
+          file_info="$(file "$out")"
+          printf '%s\n' "$file_info"
+          case "$file_info" in
+            *"statically linked"*) ;;
+            *) echo "Binary is not statically linked: $file_info" >&2; exit 1 ;;
+          esac
+          version_output="$("$QEMU_BIN" "$out" -version)"
+          printf '%s\n' "$version_output"
+          case "$version_output" in
+            *"Psiphon Console Client"*) ;;
+            *) echo "Unexpected -version output for ${ARCH}" >&2; exit 1 ;;
+          esac
+          echo "QEMU smoke test passed for ${ARCH}"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: psiphon-tunnel-core-linux-${{ matrix.arch }}
+          path: |
+            dist/psiphon-tunnel-core-linux-${{ matrix.arch }}
+            dist/psiphon-tunnel-core-linux-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+          retention-days: 30

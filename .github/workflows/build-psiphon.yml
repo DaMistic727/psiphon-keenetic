@@ -180,7 +180,9 @@ jobs:
   build:
     name: Build linux/${{ matrix.arch }}
     needs: resolve
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 is pinned because qemu-user-static (32-bit mips/mipsel
+    # included) is not available on the newer ubuntu-latest image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -264,8 +266,11 @@ jobs:
           chmod 755 "$out"
           (cd "$GITHUB_WORKSPACE/dist" && sha256sum "psiphon-tunnel-core-linux-${ARCH}" > "psiphon-tunnel-core-linux-${ARCH}.sha256")
 
-      - name: Set up QEMU user emulation (binfmt_misc)
-        uses: docker/setup-qemu-action@v4
+      - name: Install QEMU user emulation
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
 
       - name: Smoke-test binary under QEMU
         env:
@@ -280,9 +285,15 @@ jobs:
             *"statically linked"*) ;;
             *) echo "Binary is not statically linked: $file_info" >&2; exit 1 ;;
           esac
-          # binfmt_misc (setup-qemu-action) transparently runs the foreign
-          # static ELF through the registered qemu-user interpreter.
-          version_output="$("$out" -version)"
+          case "$ARCH" in
+            aarch64) qemu_bin=qemu-aarch64-static ;;
+            armv7) qemu_bin=qemu-arm-static ;;
+            mipsel) qemu_bin=qemu-mipsel-static ;;
+            mips) qemu_bin=qemu-mips-static ;;
+            *) echo "No QEMU binary mapping for ${ARCH}" >&2; exit 1 ;;
+          esac
+          command -v "$qemu_bin" >/dev/null
+          version_output="$("$qemu_bin" "$out" -version)"
           printf '%s\n' "$version_output"
           case "$version_output" in
             *"Psiphon Console Client"*) ;;

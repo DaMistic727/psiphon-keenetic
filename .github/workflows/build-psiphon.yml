@@ -190,22 +190,18 @@ jobs:
             goarch: arm64
             goarm: ""
             gomips: ""
-            qemu: qemu-aarch64-static
           - arch: armv7
             goarch: arm
             goarm: "7"
             gomips: ""
-            qemu: qemu-arm-static
           - arch: mipsel
             goarch: mipsle
             goarm: ""
             gomips: softfloat
-            qemu: qemu-mipsel-static
           - arch: mips
             goarch: mips
             goarm: ""
             gomips: softfloat
-            qemu: qemu-mips-static
 
     steps:
       - name: Checkout psiphon-tunnel-core
@@ -268,16 +264,12 @@ jobs:
           chmod 755 "$out"
           (cd "$GITHUB_WORKSPACE/dist" && sha256sum "psiphon-tunnel-core-linux-${ARCH}" > "psiphon-tunnel-core-linux-${ARCH}.sha256")
 
-      - name: Install QEMU user emulation
-        run: |
-          set -eu
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Set up QEMU user emulation (binfmt_misc)
+        uses: docker/setup-qemu-action@v4
 
       - name: Smoke-test binary under QEMU
         env:
           ARCH: ${{ matrix.arch }}
-          QEMU_BIN: ${{ matrix.qemu }}
         run: |
           set -eu
           out="$GITHUB_WORKSPACE/dist/psiphon-tunnel-core-linux-${ARCH}"
@@ -288,7 +280,9 @@ jobs:
             *"statically linked"*) ;;
             *) echo "Binary is not statically linked: $file_info" >&2; exit 1 ;;
           esac
-          version_output="$($QEMU_BIN "$out" -version)"
+          # binfmt_misc (setup-qemu-action) transparently runs the foreign
+          # static ELF through the registered qemu-user interpreter.
+          version_output="$("$out" -version)"
           printf '%s\n' "$version_output"
           case "$version_output" in
             *"Psiphon Console Client"*) ;;

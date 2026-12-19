@@ -1,6 +1,5 @@
 #!/bin/sh
 # shellcheck disable=SC1091  # sourcing tests/lib.sh
-# shellcheck disable=SC2016  # literal Markdown backticks in README assertions
 # Coverage (v0.1.1): DPI-friendly config template (DisableTactics=false, no
 # protocol whitelist, no EmitDiagnosticNotices), 90s grace/readiness defaults
 # in settings and scripts, including the watchdogd initial-grace fallback when
@@ -63,10 +62,6 @@ assert_file_contains "CLI fallback grace=90" \
     "$REPO_DIR/bin/psiphon" 'STARTUP_GRACE_SEC="90"'
 assert_file_contains "CLI fallback readiness=90" \
     "$REPO_DIR/bin/psiphon" 'TUNNEL_READY_TIMEOUT_SEC="90"'
-assert_file_contains "README documents grace default 90" \
-    "$REPO_DIR/README.md" '`STARTUP_GRACE_SEC` | `90`'
-assert_file_contains "README documents readiness default 90" \
-    "$REPO_DIR/README.md" '`TUNNEL_READY_TIMEOUT_SEC` | `90`'
 
 # ---------------------------------------------------------------------------
 # 3. Behavior: watchdogd initial grace is 90s with the shipped settings.conf

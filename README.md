@@ -32,7 +32,7 @@ TUN/packet path, пул туннелей, несколько инстансов,
 | Файл в репозитории | Куда устанавливается / назначение |
 |---|---|
 | `install.sh` | установщик/обновлятор (также релизный asset `install.sh`) |
-| `VERSION` | версия пакета (одна строка, например `0.1.0`) |
+| `VERSION` | версия пакета (одна строка, например `0.1.1`) |
 | `LICENSE` | GPLv3 |
 | `.github/workflows/build-psiphon.yml` | GitHub Actions: сборка, упаковка, тесты, релиз |
 | `sbin/psiphon-run` | `/opt/sbin/psiphon-run` -> `/opt/lib/psiphon/<version>/sbin/psiphon-run` |
@@ -131,14 +131,16 @@ PSIPHON_RELEASE_BASE_URL="https://github.com/owner/repo/releases" \
 
 ### Интерактивные вопросы и значения по умолчанию
 
-Вопросы задаются **только** при свежей установке без существующего `settings.conf`, без `--update`, если `PSIPHON_NONINTERACTIVE != 1` и `/dev/tty` доступен для чтения и записи. Флаги для соответствующего пункта пропускают вопрос. Неверные ответы переспрашиваются. При неинтерактивном запуске (pipe без tty, `PSIPHON_NONINTERACTIVE=1`) используются значения по умолчанию/флаги:
+Весь интерфейс установщика — на английском. Вопросы задаются **только** при свежей установке без существующего `settings.conf`, без `--update`, если `PSIPHON_NONINTERACTIVE != 1` и `/dev/tty` доступен для чтения и записи. Флаги для соответствующего пункта пропускают вопрос. `/dev/tty` открывается один раз на весь мастер (отдельные fd для чтения и записи), каждый ответ читается отдельной строкой; при EOF (Ctrl-D) установка аварийно завершается с кодом 1 и не подставляет значение по умолчанию. Неверные ответы переспрашиваются на том же шаге. При неинтерактивном запуске (pipe без tty, `PSIPHON_NONINTERACTIVE=1`) используются значения по умолчанию/флаги.
 
-| Параметр | По умолчанию | Вопрос |
-|---|---|---|
-| регион | `auto` -> `EGRESS_REGION=""` | `Exit region (two letters or 'auto') [auto]: ` |
-| SOCKS-порт | `10810` | `SOCKS5 port [10810]: ` |
-| HTTP-прокси | выключен (`HTTP_ENABLED=0`, `HTTP_PORT=8080`) | `HTTP proxy port (empty = disabled) []: ` |
-| watchdog | включён (`WATCHDOG_ENABLED=1`) | `Enable watchdog? [Y/n]: ` |
+| Шаг | Параметр | По умолчанию | Подсказка |
+|---|---|---|---|
+| `Step 1/4` | Exit region | `auto` -> `EGRESS_REGION=""` | `Exit region [auto]: ` — two-letter code like `DE`, `NL`, `US`, or `auto` |
+| `Step 2/4` | Local SOCKS5 port | `10810` | `Local SOCKS5 port [10810]: ` — `127.0.0.1` only |
+| `Step 3/4` | Local HTTP proxy | выключен (`HTTP_ENABLED=0`, `HTTP_PORT=8080`) | `Local HTTP proxy port [disabled]: ` — порт или пусто, чтобы отключить |
+| `Step 4/4` | Watchdog | включён (`WATCHDOG_ENABLED=1`) | `Enable watchdog? [Y/n]: ` — auto-checks tunnel and rotates exit IP on failure |
+
+Перед началом установки (после ответов или при неинтерактивном запуске со свежими настройками) выводится краткий английский summary выбранных параметров: `Installation summary:` с полями `Region`, `SOCKS5`, `HTTP`, `Watchdog`.
 
 Настройки пишутся в `/opt/etc/psiphon/settings.conf` (реальный файл, `0600`) через безопасное DATA-ONLY переписывание ключей (awk, временный файл в том же каталоге + `mv`; файл никогда не исполняется как shell). Свежая установка копирует шаблон `settings.conf` из архива и применяет `EGRESS_REGION="CC"`/`""`, `SOCKS_PORT`, `HTTP_ENABLED`, `HTTP_PORT`, `WATCHDOG_ENABLED`. Каталог данных `/opt/var/lib/psiphon/data` создаётся с режимом `0700`.
 
@@ -258,14 +260,14 @@ Workflow не коммитит и не пушит изменения в репо
 | `WATCHDOG_PROFILE` | `lite` | `lite` — liveness + exit IP/страна; `google` — дополнительно проверка страны YouTube |
 | `CHECK_INTERVAL_SEC` | `300` | Пауза после успешной проверки (OK) в режиме daemon |
 | `RETRY_INTERVAL_SEC` | `60` | Пауза для `UPSTREAM_DOWN`/`LOCAL_ERROR`/`STARTING`, lock-busy и ошибки запроса ротации |
-| `STARTUP_GRACE_SEC` | `90` | Grace по возрасту клиента (1–3600 с) и начальная пауза демона перед первой проверкой |
+| `STARTUP_GRACE_SEC` | `90` | Grace по возрасту клиента (1–3600 с) и начальная пауза демона перед первой проверкой; холодный DPI-старт занимает 50–60 с, поэтому дефолт 90 с |
 | `DENY_REGIONS` | `RU BY IR SY CU KP CN VE` | Коды стран exit IP (через пробел), требующие ротации; пустое значение — не использовать |
 | `FAIL_THRESHOLD` | `2` | Сколько подряд медленных проверок скорости нужно для ротации (1–10) |
 | `BULK_TEST_MB` | `0` | Размер теста скорости в МБ; `0` отключает тест (0–32) |
 | `MIN_THROUGHPUT_KBPS` | `800` | Минимальная скорость в КБ/с (1–1000000) |
 | `GOOGLE_CHECK_INTERVAL_SEC` | `3600` | Минимальный интервал проверок YouTube; `0` — каждый google-цикл (0–86400) |
 | `ROTATE_TIMEOUT_SEC` | `20` | Ожидание нового generation/клиента после запроса ротации (1–300) |
-| `TUNNEL_READY_TIMEOUT_SEC` | `45` | Ожидание liveness нового туннеля после ротации (1–300) |
+| `TUNNEL_READY_TIMEOUT_SEC` | `90` | Ожидание liveness нового туннеля после ротации (1–300); дефолт 90 с для холодного DPI-старта |
 | `POST_ROTATE_POLL_SEC` | `3` | Интервал опроса при ожидании нового туннеля (1–30) |
 | `MAX_ROTATIONS_PER_HOUR` | `6` | Жёсткий лимит автоматических ротаций на фиксированный час (0–100); `0` — не ротировать автоматически |
 | `LOG_MAX_KB` | `256` | Порог размера активного лога для ротации в КБ (1–1048576) |
@@ -273,13 +275,14 @@ Workflow не коммитит и не пушит изменения в репо
 
 Адрес прослушивания не настраивается. В шаблоне нет `ListenInterface` — при таком конфиге сам `psiphon-tunnel-core` слушает `127.0.0.1`. `psiphon-run` отказывается запускаться, если поле `ListenInterface` появилось в итоговом конфиге.
 
-Шаблон `psiphon.config.in` основан на рабочем конфиге из `psiphon-docker`/`vps-psiphon`: сохранены `NetworkID`, `PropagationChannelId`, `SponsorId`, `RemoteServerListURLs`, публичные ключи и остальные поля рабочей конфигурации. Изменены только пути, регион, порты и добавлены управляемые поля (`TunnelPoolSize: 1`, отключение HTTP-прокси по умолчанию, `SSHChannelWindowSize`, `DisableTactics`, `LimitTunnelProtocols`).
+Шаблон `psiphon.config.in` основан на рабочем конфиге из `psiphon-docker`/`vps-psiphon`: сохранены `NetworkID`, `PropagationChannelId`, `SponsorId`, `RemoteServerListURLs`, публичные ключи и остальные поля рабочей конфигурации. Изменены пути, регион, порты и управляемые поля (`TunnelPoolSize: 1`, отключение HTTP-прокси по умолчанию, `SSHChannelWindowSize`). Для обхода DPI из коробки `DisableTactics` установлен в `false`, блок `LimitTunnelProtocols` удалён (серверные тактики и все доступные протоколы Psiphon помогают подключиться на домашнем провайдере с DPI); `EmitDiagnosticNotices` не включается и остаётся выключенным по умолчанию.
 
 ## CLI и init-скрипт
 
 ```text
 psiphon start              # через S99psiphon
 psiphon stop
+psiphon restart            # stop + start через S99psiphon
 psiphon status             # локальный статус, без сетевых проверок; 0 если supervisor запущен, иначе 1
 psiphon rotate             # новый клиент с очищенным datastore
 psiphon logs [n]           # последние n строк (1..1000, по умолчанию 50) client.log и watchdog.log
@@ -297,6 +300,7 @@ psiphon doctor
 
 - `S99psiphon start` запускает supervisor (идемпотентно, в том числе если он уже работает), затем — при `WATCHDOG_ENABLED=1` и `WATCHDOG_MODE=daemon` — `psiphon-watchdogd` в фоне с дописыванием stdout/stderr в `/tmp/psiphon/log/watchdog.log`. Init ждёт появления `watchdogd.pid` и проверяет PID и `/proc/<pid>/cmdline`; при ошибке запуска возвращает ненулевой код. В режиме `cron` или при `WATCHDOG_ENABLED=0` демон не запускается.
 - `S99psiphon stop` сначала останавливает watchdogd (`SIGTERM`, ожидание до 15 с, затем `SIGKILL`, проверка PID по cmdline, удаление устаревших `watchdogd.pid` и `watchdog.lock` если демон мёртв), затем supervisor и клиента как в Phase 1. Это выполняется даже если supervisor уже остановлен. `watchdog-start`/`watchdog-stop`/`watchdog-restart` управляют только watchdogd; `status` показывает и состояние watchdogd.
+- `psiphon restart` — тонкая обёртка над `S99psiphon restart` (полный stop + start сервиса, включая watchdogd), доступная наравне с `start`/`stop`.
 - `psiphon status` не выполняет сетевых вызовов. Помимо состояния supervisor/клиента, региона, пути SOCKS/HTTP, памяти, generation и LISTEN-проверки по `NET_TCP_FILE` (`PSIPHON_NET_TCP_FILE`, по умолчанию `/proc/net/tcp`), он печатает: watchdog enabled/mode/profile и состояние демона; `watchdog.state` (`state`, `last_result`, `last_reason`, `last_check`, `last_success`, `last_exit_ip`, `last_country`, `generation`, `slow_fail_count`, `rotation_performed`, `rotation_suppressed`, `last_rotation_at`); `watchdogd.state` (`next_run`, остаток embargo `backoff_remaining`, `backoff_stage`, `hour_rotations`); размеры логов в байтах, включая существующие `.1`. Код возврата `0`, если supervisor запущен, и `1`, если остановлен.
 - `psiphon logs [n]` не обращается к сети: печатает заголовки и `tail -n n` для `client.log` и `watchdog.log`; при отсутствии файла выводит сообщение.
 - `psiphon check [--rotate]` запускает `/opt/sbin/psiphon-watchdog` в foreground и возвращает его код выхода; без `--rotate` передаётся `--no-rotate` (ротация подавляется, `rotation_suppressed=1`), с `--rotate` — без флага. Ручная проверка разрешена и при выключенном watchdog.
@@ -432,7 +436,7 @@ sh tests/run-all.sh       # или dash tests/run-all.sh / ash tests/run-all.sh
 
 ```sh
 docker run --rm -v "$PWD:/repo" -w /repo alpine:3.20 sh -c \
-  'apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils && ash tests/run-all.sh'
+  'apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils python3 && ash tests/run-all.sh'
 ```
 
 Для функциональных тестов без установки в реальные `/opt` и `/tmp/psiphon` используются переменные окружения:

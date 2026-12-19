@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034  # all Phase 2 settings keys are parsed as data
 # /opt/bin/psiphon - control CLI for the native Psiphon service.
 #
-#   psiphon start|stop|status|rotate
+#   psiphon start|stop|restart|status|rotate
 #   psiphon logs [n]
 #   psiphon check [--rotate]
 #   psiphon watchdog [status|on|off|once]
@@ -76,7 +76,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon {start|stop|status|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|update [--force] [--version X]|uninstall [--yes] [--keep-config]|region <CC|auto>|doctor}"
+    echo "usage: psiphon {start|stop|restart|status|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|update [--force] [--version X]|uninstall [--yes] [--keep-config]|region <CC|auto>|doctor}"
 }
 
 read_pid() {
@@ -157,7 +157,7 @@ load_settings() {
     MIN_THROUGHPUT_KBPS="800"
     GOOGLE_CHECK_INTERVAL_SEC="3600"
     ROTATE_TIMEOUT_SEC="20"
-    TUNNEL_READY_TIMEOUT_SEC="45"
+    TUNNEL_READY_TIMEOUT_SEC="90"
     POST_ROTATE_POLL_SEC="3"
     MAX_ROTATIONS_PER_HOUR="6"
     LOG_MAX_KB="256"
@@ -1434,7 +1434,7 @@ do_doctor() {
 }
 
 case "${1:-status}" in
-    start|stop)
+    start|stop|restart)
         [ "$#" -le 1 ] || {
             usage >&2
             exit 2

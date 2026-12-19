@@ -81,18 +81,7 @@
           "URL": "aHR0cHM6Ly93d3cuYmxvZ3NmbWNhbmNlcmNpdGl6ZW4uY29tL3dlYi9tanI0LXAyM3ItcHV3bA=="
       }
   ],
-  "DisableTactics": true,
-  "LimitTunnelProtocols": [
-      "SSH",
-      "OSSH",
-      "TLS-OSSH",
-      "SHADOWSOCKS-OSSH",
-      "UNFRONTED-MEEK-OSSH",
-      "UNFRONTED-MEEK-HTTPS-OSSH",
-      "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
-      "FRONTED-MEEK-OSSH",
-      "FRONTED-MEEK-HTTP-OSSH"
-  ],
+  "DisableTactics": false,
   "UpstreamProxyUrl": "",
   "UseIndistinguishableTLS": true
 }

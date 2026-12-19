@@ -426,102 +426,133 @@ fi
 
 # --- Interactive prompts (fresh install, no settings, usable /dev/tty) ------
 
+TTY_OPEN=0
+
 tty_usable() {
     ( : < /dev/tty > /dev/tty ) 2>/dev/null
 }
 
-prompt_line() {
-    printf '%s' "$1" > /dev/tty 2>/dev/null || return 1
-    if IFS= read -r PROMPT_REPLY < /dev/tty; then
-        PROMPT_REPLY="${PROMPT_REPLY%"$CR"}"
-        return 0
+# Open /dev/tty once for the whole wizard. The two dedicated descriptors avoid
+# reopening the terminal for every prompt (which glues/skips prompts under
+# BusyBox ash when the script itself arrives through a pipe on stdin).
+open_tty() {
+    [ "$TTY_OPEN" = 1 ] && return 0
+    tty_usable || return 1
+    exec 3</dev/tty 4>/dev/tty
+    TTY_OPEN=1
+    return 0
+}
+
+close_tty() {
+    if [ "$TTY_OPEN" = 1 ]; then
+        exec 3<&- 4>&-
+        TTY_OPEN=0
     fi
+}
+
+tty_puts() {
+    printf '%s\n' "$*" >&4
+}
+
+tty_prompt() {
+    printf '%s' "$1" >&4
+}
+
+# Read one line from /dev/tty. EOF (Ctrl-D) is never treated as "accept the
+# default": it aborts the install so the next answer cannot shift into another
+# prompt. A newline is always emitted to the terminal after the read.
+tty_read_answer() {
     PROMPT_REPLY=""
-    return 1
+    if ! IFS= read -r PROMPT_REPLY <&3; then
+        printf '\n' >&4 2>/dev/null || true
+        printf 'install.sh: input closed while waiting for an interactive answer; aborting.\n' >&2
+        exit 1
+    fi
+    printf '\n' >&4 2>/dev/null || true
+    PROMPT_REPLY="${PROMPT_REPLY%"$CR"}"
+    return 0
 }
 
 prompt_region() {
-    _pr_done=0
-    while [ "$_pr_done" = 0 ]; do
-        if ! prompt_line "Exit region (two letters or 'auto') [auto]: "; then
-            REGION_OUT=""
+    REGION_OUT=""
+    tty_puts ""
+    tty_puts "Step 1/4: Exit region"
+    tty_puts "  Use a two-letter country code such as DE, NL or US, or 'auto' for automatic selection."
+    while :; do
+        tty_prompt "Exit region [auto]: "
+        tty_read_answer
+        if normalize_region "$PROMPT_REPLY"; then
             return 0
         fi
-        if normalize_region "$PROMPT_REPLY"; then
-            _pr_done=1
-        else
-            printf "Invalid region '%s': enter two letters or 'auto'.\n" "$PROMPT_REPLY" > /dev/tty
-        fi
+        tty_puts "Invalid region '$PROMPT_REPLY'. Enter two letters (for example DE) or 'auto'."
     done
-    return 0
 }
 
 prompt_socks() {
-    _ps_done=0
-    while [ "$_ps_done" = 0 ]; do
-        if ! prompt_line "SOCKS5 port [10810]: "; then
-            SOCKS_OUT="10810"
-            return 0
-        fi
+    SOCKS_OUT="10810"
+    tty_puts ""
+    tty_puts "Step 2/4: Local SOCKS5 port"
+    tty_puts "  Psiphon serves SOCKS5 on 127.0.0.1 only (never on LAN or WAN)."
+    while :; do
+        tty_prompt "Local SOCKS5 port [10810]: "
+        tty_read_answer
         _ps_val="$PROMPT_REPLY"
         [ -n "$_ps_val" ] || _ps_val="10810"
         if ! valid_port "$_ps_val"; then
-            printf "Invalid port '%s': enter an integer 1..65535.\n" "$PROMPT_REPLY" > /dev/tty
+            tty_puts "Invalid port '$PROMPT_REPLY'. Enter an integer from 1 to 65535."
             continue
         fi
         if [ "$RES_HTTP_ENABLED" = 1 ] && [ "$_ps_val" = "$RES_HTTP_PORT" ]; then
-            printf 'SOCKS port and HTTP port must differ.\n' > /dev/tty
+            tty_puts "SOCKS5 port and HTTP port must differ."
             continue
         fi
         SOCKS_OUT="$_ps_val"
-        _ps_done=1
+        return 0
     done
-    return 0
 }
 
 prompt_http() {
-    _ph_done=0
-    while [ "$_ph_done" = 0 ]; do
-        if ! prompt_line "HTTP proxy port (empty = disabled) []: "; then
+    HTTP_ENABLED_OUT="0"
+    HTTP_PORT_OUT="8080"
+    tty_puts ""
+    tty_puts "Step 3/4: Local HTTP proxy"
+    tty_puts "  Optional HTTP proxy on 127.0.0.1 only. Enter a port, or leave empty to disable."
+    while :; do
+        tty_prompt "Local HTTP proxy port [disabled]: "
+        tty_read_answer
+        if [ -z "$PROMPT_REPLY" ]; then
             HTTP_ENABLED_OUT="0"
             HTTP_PORT_OUT="8080"
             return 0
         fi
-        if [ -z "$PROMPT_REPLY" ]; then
-            HTTP_ENABLED_OUT="0"
-            HTTP_PORT_OUT="8080"
-            _ph_done=1
-            continue
-        fi
         if ! valid_port "$PROMPT_REPLY"; then
-            printf "Invalid port '%s': enter an integer 1..65535, or leave empty to disable.\n" "$PROMPT_REPLY" > /dev/tty
+            tty_puts "Invalid port '$PROMPT_REPLY'. Enter an integer from 1 to 65535, or leave empty to disable."
             continue
         fi
         if [ "$PROMPT_REPLY" = "$RES_SOCKS" ]; then
-            printf 'HTTP port and SOCKS port must differ.\n' > /dev/tty
+            tty_puts "HTTP port and SOCKS5 port must differ."
             continue
         fi
         HTTP_ENABLED_OUT="1"
         HTTP_PORT_OUT="$PROMPT_REPLY"
-        _ph_done=1
+        return 0
     done
-    return 0
 }
 
 prompt_watchdog() {
-    _pw_done=0
-    while [ "$_pw_done" = 0 ]; do
-        if ! prompt_line "Enable watchdog? [Y/n]: "; then
-            WATCHDOG_OUT="1"
-            return 0
-        fi
+    WATCHDOG_OUT="1"
+    tty_puts ""
+    tty_puts "Step 4/4: Watchdog"
+    tty_puts "  Automatically checks the tunnel and rotates the exit IP when it fails."
+    while :; do
+        tty_prompt "Enable watchdog? [Y/n]: "
+        tty_read_answer
         case "$PROMPT_REPLY" in
-            ''|[Yy]|[Yy][Ee][Ss]) WATCHDOG_OUT="1"; _pw_done=1 ;;
-            [Nn]|[Nn][Oo]) WATCHDOG_OUT="0"; _pw_done=1 ;;
-            *) printf "Please answer yes or no.\n" > /dev/tty ;;
+            ''|[Yy]|[Yy][Ee][Ss]) WATCHDOG_OUT="1"; return 0 ;;
+            [Nn]|[Nn][Oo]) WATCHDOG_OUT="0"; return 0 ;;
+            *) tty_puts "Please answer yes or no." ;;
         esac
     done
-    return 0
 }
 
 resolve_config() {
@@ -542,7 +573,7 @@ resolve_config() {
     if [ "${PSIPHON_NONINTERACTIVE:-}" = "1" ]; then
         return 0
     fi
-    if ! tty_usable; then
+    if ! open_tty; then
         return 0
     fi
 
@@ -563,9 +594,30 @@ resolve_config() {
         prompt_watchdog
         RES_WATCHDOG="$WATCHDOG_OUT"
     fi
+    close_tty
     return 0
 }
+
+print_install_summary() {
+    echo "Installation summary:"
+    echo "  Region   : ${RES_REGION:-auto}"
+    echo "  SOCKS5   : 127.0.0.1:${RES_SOCKS}"
+    if [ "$RES_HTTP_ENABLED" = 1 ]; then
+        echo "  HTTP     : 127.0.0.1:${RES_HTTP_PORT}"
+    else
+        echo "  HTTP     : disabled"
+    fi
+    if [ "$RES_WATCHDOG" = 1 ]; then
+        echo "  Watchdog : enabled"
+    else
+        echo "  Watchdog : disabled"
+    fi
+}
+
 resolve_config
+if [ "$UPDATE" != 1 ] && [ -z "$OLD_VER" ] && [ "$HAS_EXISTING_SETTINGS" = 0 ]; then
+    print_install_summary
+fi
 
 # --- Listener check for a fresh install without an existing pointer ---------
 

@@ -130,6 +130,54 @@ else
     pass "CLI stop removed supervisor.pid"
 fi
 
+# CLI restart delegates to init restart.
+printf '\n--- CLI restart delegates to init restart ---\n'
+run_cli --help
+assert_rc "CLI help exits 0" 0 "$WD_RC"
+assert_file_contains "CLI usage lists restart" "$ROOT/out" "start|stop|restart|status"
+run_cli start
+assert_rc "CLI start before restart exits 0" 0 "$WD_RC"
+wait_for_file "$RUN_DIR/supervisor.pid" 50 || true
+wait_for_file "$RUN_DIR/client.pid" 50 || true
+_old_sup=$(cat "$RUN_DIR/supervisor.pid")
+_old_cli=$(cat "$RUN_DIR/client.pid")
+run_cli restart
+assert_rc "CLI restart exits 0" 0 "$WD_RC"
+assert_file_contains "CLI restart stops via init" "$ROOT/out" "psiphon: stopped"
+assert_file_contains "CLI restart starts via init" "$ROOT/out" \
+    "psiphon: started (supervisor PID"
+wait_for_file "$RUN_DIR/supervisor.pid" 50 || true
+wait_for_file "$RUN_DIR/client.pid" 50 || true
+_new_sup=$(cat "$RUN_DIR/supervisor.pid")
+_new_cli=$(cat "$RUN_DIR/client.pid")
+assert_ne "CLI restart changed supervisor PID" "$_old_sup" "$_new_sup"
+assert_ne "CLI restart changed client PID" "$_old_cli" "$_new_cli"
+if wait_pid_gone "$_old_sup" 50; then
+    pass "CLI restart stopped old supervisor"
+else
+    fail "CLI restart stopped old supervisor"
+fi
+if wait_pid_gone "$_old_cli" 50; then
+    pass "CLI restart stopped old client"
+else
+    fail "CLI restart stopped old client"
+fi
+if test_pid_alive "$_new_sup" && test_pid_alive "$_new_cli"; then
+    pass "CLI restart left new supervisor/client alive"
+else
+    fail "CLI restart left new supervisor/client alive"
+fi
+run_cli restart unexpected
+assert_rc "CLI restart rejects extra arguments with rc 2" 2 "$WD_RC"
+assert_file_contains "CLI restart usage error mentions restart" "$ROOT/err" "restart"
+run_cli stop
+assert_rc "CLI stop after restart exits 0" 0 "$WD_RC"
+if wait_pid_gone "$_new_sup" 50 && wait_pid_gone "$_new_cli" 50; then
+    pass "CLI stop after restart cleaned new processes"
+else
+    fail "CLI stop after restart cleaned new processes"
+fi
+
 # ---------------------------------------------------------------------------
 # 2. Cron mode and disabled mode: daemon is never started
 # ---------------------------------------------------------------------------

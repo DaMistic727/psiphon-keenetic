@@ -524,7 +524,7 @@ jobs:
           fi
           docker run --rm -v "$PWD:/repo" -w /repo alpine:3.20 sh -c '
             set -eu
-            apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils
+            apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils python3
             ash tests/run-all.sh
           '
 

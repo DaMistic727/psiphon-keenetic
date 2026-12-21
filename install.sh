@@ -1736,17 +1736,22 @@ service_viable() {
 }
 
 verify_service() {
-    sleep 1 &
-    wait $! 2>/dev/null || true
+    # Require three consecutive viable samples one second apart. A binary that
+    # exits shortly after launch (broken release or slow wrapper crash) must
+    # not pass verification because the first sample happened before exit.
     _vs_try=0
-    while [ "$_vs_try" -lt 5 ]; do
-        if service_viable; then
-            return 0
-        fi
+    _vs_ok=0
+    while [ "$_vs_try" -lt 8 ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
         _vs_try=$((_vs_try + 1))
-        if [ "$_vs_try" -lt 5 ]; then
-            sleep 1 &
-            wait $! 2>/dev/null || true
+        if service_viable; then
+            _vs_ok=$((_vs_ok + 1))
+            if [ "$_vs_ok" -ge 3 ]; then
+                return 0
+            fi
+        else
+            _vs_ok=0
         fi
     done
     return 1

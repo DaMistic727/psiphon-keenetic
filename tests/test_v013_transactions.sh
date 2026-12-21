@@ -131,6 +131,21 @@ assert_service_stopped "after failed stopped update"
 assert_eq "failed stopped update leaves only previous/current dirs" \
     "0.1.0 0.4.0 current " "$(p3_lib_entries)"
 
+printf '\n--- slowly-exiting broken binary is detected and rolled back ---\n'
+p3_root_new
+p3_make_release 0.1.0 working
+p3_make_release 0.6.0 slow_broken
+p3_set_latest 0.6.0
+p3_run_install --version 0.1.0
+assert_rc "slow-broken setup install exits 0" 0 "$WD_RC"
+p3_run_install --update --version 0.6.0
+assert_rc "slow-broken update exits 1 and rolls back" 1 "$WD_RC"
+assert_contains "slow-broken update reports rollback" "$(combined_output)" \
+    "rolled back to 0.1.0"
+p3_assert_current_version "slow-broken rollback restores 0.1.0" 0.1.0
+assert_path_gone "slow-broken version dir removed" "$P3_LIB_DIR/0.6.0"
+assert_service_running "slow-broken rollback service"
+
 printf '\n--- interrupted update transaction recovered by installer ---\n'
 p3_root_new
 p3_make_release 0.1.0 working

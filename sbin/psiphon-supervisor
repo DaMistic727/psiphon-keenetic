@@ -14,12 +14,20 @@ set -u
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+CR="$(printf '\r')"
 
+SETTINGS="$PREFIX/etc/psiphon/settings.conf"
 RUN_DIR="$ROOT/tmp/psiphon/run"
 LOG_DIR="$ROOT/tmp/psiphon/log"
 RUN_CMD="$PREFIX/sbin/psiphon-run"
 DATA_DIR="$PREFIX/var/lib/psiphon/data"
-SUPERVISOR_SELF="$PREFIX/sbin/psiphon-supervisor"
+SUPERVISOR_SELF_PID="$$"
+
+REAL_PREFIX="$PREFIX"
+if [ -d "$PREFIX" ]; then
+    _sup_real="$(CDPATH='' cd -P "$PREFIX" 2>/dev/null && pwd)" || _sup_real=""
+    [ -n "$_sup_real" ] && REAL_PREFIX="$_sup_real"
+fi
 
 SUP_PID_FILE="$RUN_DIR/supervisor.pid"
 CLIENT_PID_FILE="$RUN_DIR/client.pid"
@@ -27,17 +35,28 @@ GEN_FILE="$RUN_DIR/generation"
 STATE_FILE="$RUN_DIR/supervisor.state"
 ROTATE_REQ="$RUN_DIR/rotate.request"
 CLIENT_LOG="$LOG_DIR/client.log"
+SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
+WATCHDOG_LOG="$LOG_DIR/watchdog.log"
 
 INITIAL_BACKOFF=5
 MAX_BACKOFF=300
 STABLE_SECONDS=60
 TERM_TIMEOUT=10
 
+LOG_MAX_KB="256"
+LOG_KEEP_KB="128"
+LOG_ROTATE_INTERVAL="${PSIPHON_LOG_ROTATE_INTERVAL:-5}"
+case "$LOG_ROTATE_INTERVAL" in ''|*[!0-9]*|0*) LOG_ROTATE_INTERVAL=5 ;; esac
+[ "$LOG_ROTATE_INTERVAL" -le 3600 ] 2>/dev/null || LOG_ROTATE_INTERVAL=5
+
 STOP=0
 ROTATE=0
+LOG_TICK=0
 CHILD_PID=""
 SLEEP_PID=""
+TIMER_PID=""
 CHILD_STARTED=0
+SUP_STARTED=0
 BACKOFF="$INITIAL_BACKOFF"
 RESTARTS=0
 GENERATION=0
@@ -87,17 +106,252 @@ pid_alive() {
     return 0
 }
 
-cmd_matches() {
-    _cm_pid=$1
-    _cm_pat=$2
-    case "$_cm_pid" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    if [ -r "/proc/$_cm_pid/cmdline" ]; then
-        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+read_token_file() {
+    _rtf_val=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rtf_val < "$1" || [ -n "$_rtf_val" ] || {
+        _rtf_val=""
+        return 1
+    }
+    _rtf_val="${_rtf_val%"$CR"}"
+    [ -n "$_rtf_val" ] || return 1
+    printf '%s\n' "$_rtf_val"
+}
+
+write_pid_record() {
+    _wpr_file=$1
+    _wpr_pid=$2
+    mkdir -p "${_wpr_file%/*}" 2>/dev/null || true
+    _wpr_tok="$(proc_identity "$_wpr_pid" 2>/dev/null || true)"
+    if [ -n "$_wpr_tok" ]; then
+        _wpr_stmp="${_wpr_file}.start.tmp.$$"
+        if printf '%s\n' "$_wpr_tok" > "$_wpr_stmp" 2>/dev/null && \
+           mv -f "$_wpr_stmp" "${_wpr_file}.start" 2>/dev/null; then
+            :
+        else
+            rm -f "$_wpr_stmp" 2>/dev/null || true
+        fi
+    else
+        rm -f "${_wpr_file}.start" 2>/dev/null || true
+    fi
+    _wpr_tmp="${_wpr_file}.tmp.$$"
+    if printf '%s\n' "$_wpr_pid" > "$_wpr_tmp" 2>/dev/null && \
+       mv -f "$_wpr_tmp" "$_wpr_file" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$_wpr_tmp" 2>/dev/null || true
+    return 1
+}
+
+pid_record_read() {
+    REC_PID=""
+    read_pid "$1" || return 1
+    REC_PID=$_rp
+    pid_alive "$REC_PID" || return 1
+    if [ -r "$1.start" ]; then
+        _prr_tok="$(read_token_file "$1.start" 2>/dev/null || true)"
+        if [ -n "$_prr_tok" ]; then
+            _prr_cur="$(proc_identity "$REC_PID" 2>/dev/null || true)"
+            [ -n "$_prr_cur" ] && [ "$_prr_cur" = "$_prr_tok" ] || {
+                REC_PID=""
+                return 1
+            }
+        fi
+    fi
+    return 0
+}
+
+cmd_matches_name() {
+    _cmn_pid=$1
+    _cmn_name=$2
+    case "$_cmn_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_cmn_pid/cmdline" ]; then
+        tr '\0' '\n' < "/proc/$_cmn_pid/cmdline" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+            function vpath(t, base, rest, slash, ver, tail) {
+                if (index(t, base) != 1) return 0
+                rest = substr(t, length(base) + 1)
+                slash = index(rest, "/")
+                if (slash <= 1) return 0
+                ver = substr(rest, 1, slash - 1)
+                tail = substr(rest, slash + 1)
+                if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+                return tail == "sbin/" n
+            }
+            function okpath(t) {
+                if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+                if (vpath(t, p "/lib/psiphon/")) return 1
+                if (vpath(t, rp "/lib/psiphon/")) return 1
+                return 0
+            }
+            function is_shell(t) {
+                return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+            }
+            { tok[NR] = $0 }
+            END {
+                found = 0
+                if (okpath(tok[1])) found = 1
+                if (is_shell(tok[1]) && okpath(tok[2])) found = 1
+                if (tok[1] ~ /(^|\/)busybox$/ && tok[2] == "sh" && okpath(tok[3])) found = 1
+                exit(found ? 0 : 1)
+            }
+        ' >/dev/null 2>&1
         return $?
     fi
-    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+    ps -o command= -p "$_cmn_pid" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+        function vpath(t, base, rest, slash, ver, tail) {
+            if (index(t, base) != 1) return 0
+            rest = substr(t, length(base) + 1)
+            slash = index(rest, "/")
+            if (slash <= 1) return 0
+            ver = substr(rest, 1, slash - 1)
+            tail = substr(rest, slash + 1)
+            if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+            return tail == "sbin/" n
+        }
+        function okpath(t) {
+            if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+            if (vpath(t, p "/lib/psiphon/")) return 1
+            if (vpath(t, rp "/lib/psiphon/")) return 1
+            return 0
+        }
+        function is_shell(t) {
+            return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+        }
+        {
+            if (okpath($1)) found = 1
+            if (is_shell($1) && okpath($2)) found = 1
+            if ($1 ~ /(^|\/)busybox$/ && $2 == "sh" && okpath($3)) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    ' >/dev/null 2>&1
+}
+
+is_uint_str() {
+    case "${1:-}" in
+        0) return 0 ;;
+        [1-9]*)
+            case "$1" in *[!0-9]*) return 1 ;; esac
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+load_log_settings() {
+    LOG_MAX_KB="256"
+    LOG_KEEP_KB="128"
+    [ -r "$SETTINGS" ] || return 0
+    _lls_line=""
+    while IFS= read -r _lls_line || [ -n "$_lls_line" ]; do
+        _lls_line=${_lls_line%"$CR"}
+        case "$_lls_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _lls_key=${_lls_line%%=*}
+        _lls_val=${_lls_line#*=}
+        case "$_lls_val" in
+            \"*\") _lls_val=${_lls_val#\"}; _lls_val=${_lls_val%\"} ;;
+            \'*\') _lls_val=${_lls_val#\'}; _lls_val=${_lls_val%\'} ;;
+        esac
+        case "$_lls_key" in
+            LOG_MAX_KB) LOG_MAX_KB="$_lls_val" ;;
+            LOG_KEEP_KB) LOG_KEEP_KB="$_lls_val" ;;
+            *) ;;
+        esac
+    done < "$SETTINGS"
+    if ! is_uint_str "$LOG_MAX_KB" || [ "$LOG_MAX_KB" -lt 1 ] || [ "$LOG_MAX_KB" -gt 1048576 ]; then
+        LOG_MAX_KB="256"
+    fi
+    if ! is_uint_str "$LOG_KEEP_KB" || [ "$LOG_KEEP_KB" -lt 1 ] || [ "$LOG_KEEP_KB" -gt 1048576 ]; then
+        LOG_KEEP_KB="128"
+    fi
+    if [ "$LOG_KEEP_KB" -gt "$LOG_MAX_KB" ]; then
+        LOG_KEEP_KB="$LOG_MAX_KB"
+    fi
+    return 0
+}
+
+rotate_one_log() {
+    _ro_file=$1
+    _ro_max=$2
+    _ro_keep=$3
+    [ -f "$_ro_file" ] || return 0
+    _ro_size="$(wc -c < "$_ro_file" 2>/dev/null | tr -d ' \t\r\n')"
+    is_uint_str "$_ro_size" || return 0
+    [ "$_ro_size" -gt "$_ro_max" ] || return 0
+    _ro_tmp="${_ro_file}.1.tmp.$$"
+    if tail -c "$_ro_keep" "$_ro_file" > "$_ro_tmp" 2>/dev/null; then
+        if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
+            : > "$_ro_file" 2>/dev/null || true
+        else
+            : > "$_ro_file" 2>/dev/null || true
+            rm -f "${_ro_file}.1" 2>/dev/null || true
+        fi
+        rm -f "$_ro_tmp" 2>/dev/null || true
+    else
+        : > "$_ro_file" 2>/dev/null || true
+        rm -f "$_ro_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+rotate_logs() {
+    _rl_max=$((LOG_MAX_KB * 1024))
+    _rl_keep=$((LOG_KEEP_KB * 1024))
+    for _rl_file in "$CLIENT_LOG" "$SUPERVISOR_LOG" "$WATCHDOG_LOG"; do
+        rotate_one_log "$_rl_file" "$_rl_max" "$_rl_keep"
+    done
+    return 0
+}
+
+schedule_log_timer() {
+    (
+        _ts_pid=""
+        trap 'if [ -n "$_ts_pid" ]; then kill "$_ts_pid" 2>/dev/null || true; fi; exit 0' TERM INT
+        sleep "$LOG_ROTATE_INTERVAL" &
+        _ts_pid=$!
+        wait "$_ts_pid" 2>/dev/null || true
+        kill -USR2 "$SUPERVISOR_SELF_PID" 2>/dev/null || true
+    ) &
+    TIMER_PID=$!
+    return 0
+}
+
+service_log_tick() {
+    if [ "$LOG_TICK" = 1 ]; then
+        LOG_TICK=0
+        load_log_settings
+        rotate_logs
+        schedule_log_timer
+    fi
+    return 0
 }
 
 write_state() {
@@ -108,6 +362,8 @@ write_state() {
         printf 'restarts=%s\n' "$RESTARTS"
         printf 'last_exit=%s\n' "$LAST_EXIT"
         printf 'backoff=%s\n' "$BACKOFF"
+        printf 'started=%s\n' "$SUP_STARTED"
+        printf 'client_started=%s\n' "$CHILD_STARTED"
         printf 'updated=%s\n' "$(date +%s)"
     } > "$_ws_tmp" 2>/dev/null || {
         rm -f "$_ws_tmp"
@@ -142,15 +398,28 @@ on_rotate() {
     return 0
 }
 
+on_log_tick() {
+    LOG_TICK=1
+    return 0
+}
+
 interruptible_sleep() {
-    sleep "$1" &
-    SLEEP_PID=$!
-    # A trapped signal may have arrived between fork and assignment above.
-    if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
-        kill "$SLEEP_PID" 2>/dev/null || true
-    fi
-    wait "$SLEEP_PID" 2>/dev/null || true
-    SLEEP_PID=""
+    _is_deadline=$(( $(date +%s) + $1 ))
+    while [ "$STOP" = 0 ] && [ "$ROTATE" = 0 ] && [ ! -f "$ROTATE_REQ" ]; do
+        service_log_tick
+        _is_now="$(date +%s)"
+        [ "$_is_now" -lt "$_is_deadline" ] || break
+        _is_rem=$((_is_deadline - _is_now))
+        [ "$_is_rem" -ge 1 ] || _is_rem=1
+        sleep "$_is_rem" &
+        SLEEP_PID=$!
+        # A trapped signal may have arrived between fork and assignment above.
+        if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+            kill "$SLEEP_PID" 2>/dev/null || true
+        fi
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=""
+    done
 }
 
 wipe_datastore() {
@@ -195,11 +464,8 @@ launch_client() {
 
     "$RUN_CMD" </dev/null >> "$CLIENT_LOG" 2>&1 &
     CHILD_PID=$!
-    _cp_tmp="$CLIENT_PID_FILE.tmp.$$"
-    if printf '%s\n' "$CHILD_PID" > "$_cp_tmp" 2>/dev/null && mv -f "$_cp_tmp" "$CLIENT_PID_FILE" 2>/dev/null; then
-        :
-    else
-        rm -f "$_cp_tmp" 2>/dev/null || true
+    if ! write_pid_record "$CLIENT_PID_FILE" "$CHILD_PID"; then
+        log_msg "failed to persist client pid=$CHILD_PID"
     fi
 
     STATE="running"
@@ -217,6 +483,7 @@ terminate_child() {
     _t_deadline=$(( $(date +%s) + TERM_TIMEOUT ))
 
     while pid_alive "$_t_pid" && [ "$(date +%s)" -lt "$_t_deadline" ]; do
+        service_log_tick
         sleep 1 &
         SLEEP_PID=$!
         wait "$SLEEP_PID" 2>/dev/null || true
@@ -249,11 +516,47 @@ reap_interrupted_child() {
         fi
         CHILD_PID=""
     fi
-    rm -f "$CLIENT_PID_FILE"
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
+}
+
+wait_for_child() {
+    _wfc_pid=$CHILD_PID
+    WAIT_RC=0
+    while :; do
+        service_log_tick
+        if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+            return 0
+        fi
+        wait "$_wfc_pid" 2>/dev/null
+        WAIT_RC=$?
+        if [ "$LOG_TICK" = 1 ]; then
+            service_log_tick
+        fi
+        if pid_alive "$_wfc_pid"; then
+            # Interrupted by a trapped signal while the client still runs.
+            if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
+                return 0
+            fi
+            continue
+        fi
+        if [ "$WAIT_RC" -gt 128 ]; then
+            wait "$_wfc_pid" 2>/dev/null
+            _wfc_rc2=$?
+            if [ "$_wfc_rc2" -ne 127 ]; then
+                WAIT_RC=$_wfc_rc2
+            fi
+        fi
+        return 0
+    done
 }
 
 cleanup() {
-    trap '' HUP INT TERM USR1
+    trap '' HUP INT TERM USR1 USR2
+    if [ -n "$TIMER_PID" ]; then
+        kill "$TIMER_PID" 2>/dev/null || true
+        wait "$TIMER_PID" 2>/dev/null || true
+    fi
+    TIMER_PID=""
     if [ -n "$SLEEP_PID" ]; then
         kill "$SLEEP_PID" 2>/dev/null || true
     fi
@@ -263,13 +566,13 @@ cleanup() {
         wait "$CHILD_PID" 2>/dev/null || true
     fi
     CHILD_PID=""
-    rm -f "$CLIENT_PID_FILE" "$ROTATE_REQ"
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ"
     STATE="stopped"
     write_state
     if read_pid "$SUP_PID_FILE"; then
         _cl_self=$_rp
         if [ "$_cl_self" = "$$" ]; then
-            rm -f "$SUP_PID_FILE"
+            rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
         fi
     fi
     log_msg "stopped"
@@ -284,9 +587,9 @@ mkdir -p "$RUN_DIR" "$LOG_DIR" || {
 chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
 
 # Direct invocation guard. The init script is the normal serialization point.
-if read_pid "$SUP_PID_FILE"; then
-    _old_sup=$_rp
-    if pid_alive "$_old_sup" && cmd_matches "$_old_sup" "$SUPERVISOR_SELF"; then
+if pid_record_read "$SUP_PID_FILE"; then
+    _old_sup=$REC_PID
+    if cmd_matches_name "$_old_sup" "psiphon-supervisor"; then
         echo "psiphon-supervisor: already running (PID $_old_sup)" >&2
         exit 0
     fi
@@ -300,20 +603,21 @@ if [ -r "$GEN_FILE" ]; then
 fi
 
 rm -f "$ROTATE_REQ"
+SUP_STARTED="$(date +%s)"
 
 trap 'on_stop' INT TERM
 trap 'on_rotate' USR1
+trap 'on_log_tick' USR2
 trap '' HUP
 
-_sup_tmp="$SUP_PID_FILE.tmp.$$"
-if printf '%s\n' "$$" > "$_sup_tmp" 2>/dev/null && mv -f "$_sup_tmp" "$SUP_PID_FILE" 2>/dev/null; then
-    :
-else
-    rm -f "$_sup_tmp" 2>/dev/null || true
+if ! write_pid_record "$SUP_PID_FILE" "$$"; then
     echo "psiphon-supervisor: cannot write $SUP_PID_FILE" >&2
     exit 1
 fi
 
+load_log_settings
+rotate_logs
+schedule_log_timer
 write_state
 log_msg "started: generation=$GENERATION"
 
@@ -341,8 +645,7 @@ while [ "$STOP" = 0 ]; do
         continue
     fi
 
-    wait "$CHILD_PID"
-    WAIT_RC=$?
+    wait_for_child
 
     if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
         reap_interrupted_child
@@ -352,9 +655,9 @@ while [ "$STOP" = 0 ]; do
         continue
     fi
 
-    # No stop/rotate request: wait returned because the client exited.
+    # No stop/rotate request: wait_for_child returned because the client exited.
     CHILD_PID=""
-    rm -f "$CLIENT_PID_FILE"
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
     LAST_EXIT="$WAIT_RC"
     RESTARTS=$((RESTARTS + 1))
 

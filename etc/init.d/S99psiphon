@@ -14,14 +14,42 @@
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+TMPBASE="$ROOT/tmp"
 
 PATH="$PREFIX/sbin:$PREFIX/bin:/opt/sbin:/opt/bin:/sbin:/usr/sbin:/bin:/usr/bin"
 export PATH
 
 CR="$(printf '\r')"
 
+REAL_PREFIX="$PREFIX"
+if [ -d "$PREFIX" ]; then
+    _init_real="$(CDPATH='' cd -P "$PREFIX" 2>/dev/null && pwd)" || _init_real=""
+    [ -n "$_init_real" ] && REAL_PREFIX="$_init_real"
+fi
+
+OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+OPS_LOCK_OWNED=0
+OPS_LOCK_TOKEN=""
+PSIPHON_LOCK_LABEL="${PSIPHON_LOCK_LABEL:-psiphon}"
+INIT_LOCK_PREHELD=0
+if [ -n "${PSIPHON_LOCK_HELD:-}" ] && [ "${PSIPHON_LOCK_HELD:-0}" != "0" ] && \
+   [ -L "$OPS_LOCK" ] && \
+   [ "$(readlink "$OPS_LOCK" 2>/dev/null || true)" = "$PSIPHON_LOCK_HELD" ]; then
+    INIT_LOCK_PREHELD=1
+fi
+
 RUN_DIR="$ROOT/tmp/psiphon/run"
 LOG_DIR="$ROOT/tmp/psiphon/log"
+LIB_DIR="$PREFIX/lib/psiphon"
+CURRENT_FILE="$LIB_DIR/current"
+TRANSACTION_FILE="$LIB_DIR/.transaction"
+BIN_DIR="$PREFIX/bin"
+SBIN_DIR="$PREFIX/sbin"
+INIT_DEST="$PREFIX/etc/init.d/S99psiphon"
+TEMPLATE_LINK="$PREFIX/etc/psiphon/psiphon.config.in"
+SETTINGS_DIR="$PREFIX/etc/psiphon"
+CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
+DATA_DIR="$PREFIX/var/lib/psiphon/data"
 SUPERVISOR_BIN="$PREFIX/sbin/psiphon-supervisor"
 WATCHDOGD_BIN="$PREFIX/sbin/psiphon-watchdogd"
 RUN_CMD="$PREFIX/sbin/psiphon-run"
@@ -34,10 +62,6 @@ CLIENT_PID_FILE="$RUN_DIR/client.pid"
 ROTATE_REQ="$RUN_DIR/rotate.request"
 WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
 WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
-
-SUPERVISOR_PATTERN="$PREFIX/sbin/psiphon-supervisor"
-WATCHDOGD_PATTERN="$PREFIX/sbin/psiphon-watchdogd"
-CLIENT_PATTERN="$PREFIX/sbin/psiphon-tunnel-core"
 
 read_pid() {
     _rp=""
@@ -75,17 +99,335 @@ pid_alive() {
     return 0
 }
 
-cmd_matches() {
-    _cm_pid=$1
-    _cm_pat=$2
-    case "$_cm_pid" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    if [ -r "/proc/$_cm_pid/cmdline" ]; then
-        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+read_token_file() {
+    _rtf_val=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rtf_val < "$1" || [ -n "$_rtf_val" ] || {
+        _rtf_val=""
+        return 1
+    }
+    _rtf_val="${_rtf_val%"$CR"}"
+    [ -n "$_rtf_val" ] || return 1
+    printf '%s\n' "$_rtf_val"
+}
+
+pid_record_read() {
+    REC_PID=""
+    read_pid "$1" || return 1
+    REC_PID=$_rp
+    pid_alive "$REC_PID" || return 1
+    if [ -r "$1.start" ]; then
+        _prr_tok="$(read_token_file "$1.start" 2>/dev/null || true)"
+        if [ -n "$_prr_tok" ]; then
+            _prr_cur="$(proc_identity "$REC_PID" 2>/dev/null || true)"
+            [ -n "$_prr_cur" ] && [ "$_prr_cur" = "$_prr_tok" ] || {
+                REC_PID=""
+                return 1
+            }
+        fi
+    fi
+    return 0
+}
+
+cmd_matches_name() {
+    _cmn_pid=$1
+    _cmn_name=$2
+    case "$_cmn_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_cmn_pid/cmdline" ]; then
+        tr '\0' '\n' < "/proc/$_cmn_pid/cmdline" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+            function vpath(t, base, rest, slash, ver, tail) {
+                if (index(t, base) != 1) return 0
+                rest = substr(t, length(base) + 1)
+                slash = index(rest, "/")
+                if (slash <= 1) return 0
+                ver = substr(rest, 1, slash - 1)
+                tail = substr(rest, slash + 1)
+                if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+                return tail == "sbin/" n
+            }
+            function okpath(t) {
+                if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+                if (vpath(t, p "/lib/psiphon/")) return 1
+                if (vpath(t, rp "/lib/psiphon/")) return 1
+                return 0
+            }
+            function is_shell(t) {
+                return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+            }
+            { tok[NR] = $0 }
+            END {
+                found = 0
+                if (okpath(tok[1])) found = 1
+                if (is_shell(tok[1]) && okpath(tok[2])) found = 1
+                if (tok[1] ~ /(^|\/)busybox$/ && tok[2] == "sh" && okpath(tok[3])) found = 1
+                exit(found ? 0 : 1)
+            }
+        ' >/dev/null 2>&1
         return $?
     fi
-    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+    ps -o command= -p "$_cmn_pid" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+        function vpath(t, base, rest, slash, ver, tail) {
+            if (index(t, base) != 1) return 0
+            rest = substr(t, length(base) + 1)
+            slash = index(rest, "/")
+            if (slash <= 1) return 0
+            ver = substr(rest, 1, slash - 1)
+            tail = substr(rest, slash + 1)
+            if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+            return tail == "sbin/" n
+        }
+        function okpath(t) {
+            if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+            if (vpath(t, p "/lib/psiphon/")) return 1
+            if (vpath(t, rp "/lib/psiphon/")) return 1
+            return 0
+        }
+        function is_shell(t) {
+            return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+        }
+        {
+            if (okpath($1)) found = 1
+            if (is_shell($1) && okpath($2)) found = 1
+            if ($1 ~ /(^|\/)busybox$/ && $2 == "sh" && okpath($3)) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    ' >/dev/null 2>&1
+}
+
+cmd_matches_any_project() {
+    _cmap_pid=$1
+    case "$_cmap_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_cmap_pid/cmdline" ]; then
+        tr '\0' '\n' < "/proc/$_cmap_pid/cmdline" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" '
+            function known(n) {
+                return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
+                       n == "psiphon-watchdog" || n == "psiphon-run" || \
+                       n == "psiphon-tunnel-core"
+            }
+            function projpath(t, sp, lp, rest, slash, ver, tail) {
+                if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
+                if (index(t, lp) == 1) {
+                    rest = substr(t, length(lp) + 1)
+                    slash = index(rest, "/")
+                    if (slash <= 1) return 0
+                    ver = substr(rest, 1, slash - 1)
+                    tail = substr(rest, slash + 1)
+                    if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+                    if (index(tail, "sbin/") != 1) return 0
+                    return known(substr(tail, 6))
+                }
+                return 0
+            }
+            function proj(t) {
+                return projpath(t, p "/sbin/", p "/lib/psiphon/") || \
+                       projpath(t, rp "/sbin/", rp "/lib/psiphon/")
+            }
+            function is_shell(t) {
+                return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+            }
+            { tok[NR] = $0 }
+            END {
+                found = 0
+                if (proj(tok[1])) found = 1
+                if (is_shell(tok[1]) && proj(tok[2])) found = 1
+                if (tok[1] ~ /(^|\/)busybox$/ && tok[2] == "sh" && proj(tok[3])) found = 1
+                exit(found ? 0 : 1)
+            }
+        ' >/dev/null 2>&1
+        return $?
+    fi
+    ps -o command= -p "$_cmap_pid" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" '
+        function known(n) {
+            return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
+                   n == "psiphon-watchdog" || n == "psiphon-run" || \
+                   n == "psiphon-tunnel-core"
+        }
+        function projpath(t, sp, lp, rest, slash, ver, tail) {
+            if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
+            if (index(t, lp) == 1) {
+                rest = substr(t, length(lp) + 1)
+                slash = index(rest, "/")
+                if (slash <= 1) return 0
+                ver = substr(rest, 1, slash - 1)
+                tail = substr(rest, slash + 1)
+                if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+                if (index(tail, "sbin/") != 1) return 0
+                return known(substr(tail, 6))
+            }
+            return 0
+        }
+        function proj(t) {
+            return projpath(t, p "/sbin/", p "/lib/psiphon/") || \
+                   projpath(t, rp "/sbin/", rp "/lib/psiphon/")
+        }
+        function is_shell(t) {
+            return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+        }
+        {
+            if (proj($1)) found = 1
+            if (is_shell($1) && proj($2)) found = 1
+            if ($1 ~ /(^|\/)busybox$/ && $2 == "sh" && proj($3)) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    ' >/dev/null 2>&1
+}
+
+ops_lock_read_owner() {
+    OPS_OWNER_PID=""
+    OPS_OWNER_START=""
+    OPS_OWNER_OP=""
+    if [ -L "$OPS_LOCK" ]; then
+        _olo_raw="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
+        case "$_olo_raw" in
+            *'|'*'|'*)
+                OPS_OWNER_PID=${_olo_raw%%|*}
+                _olo_rest=${_olo_raw#*|}
+                OPS_OWNER_START=${_olo_rest%%|*}
+                OPS_OWNER_OP=${_olo_rest#*|}
+                ;;
+        esac
+    elif [ -d "$OPS_LOCK" ]; then
+        if [ -r "$OPS_LOCK/pid" ]; then
+            IFS= read -r OPS_OWNER_PID < "$OPS_LOCK/pid" || true
+        fi
+        if [ -r "$OPS_LOCK/start" ]; then
+            IFS= read -r OPS_OWNER_START < "$OPS_LOCK/start" || true
+        fi
+        if [ -r "$OPS_LOCK/op" ]; then
+            IFS= read -r OPS_OWNER_OP < "$OPS_LOCK/op" || true
+        fi
+        OPS_OWNER_START="${OPS_OWNER_START%"$CR"}"
+        OPS_OWNER_OP="${OPS_OWNER_OP%"$CR"}"
+    fi
+    case "$OPS_OWNER_PID" in ''|*[!0-9]*) OPS_OWNER_PID="" ;; esac
+}
+
+ops_lock_acquire() {
+    _ola_op=$1
+    if [ -n "${PSIPHON_LOCK_HELD:-}" ] && [ "${PSIPHON_LOCK_HELD:-0}" != "0" ]; then
+        if [ -L "$OPS_LOCK" ] && \
+           [ "$(readlink "$OPS_LOCK" 2>/dev/null || true)" = "$PSIPHON_LOCK_HELD" ]; then
+            return 0
+        fi
+        PSIPHON_LOCK_HELD=0
+    fi
+    OPS_LOCK_OWNED=0
+    mkdir -p "$TMPBASE" 2>/dev/null || true
+    _ola_wait=${PSIPHON_LOCK_WAIT_SEC:-0}
+    case "$_ola_wait" in ''|*[!0-9]*) _ola_wait=0 ;; esac
+    _ola_deadline=$(( $(date +%s) + _ola_wait ))
+    _ola_reap_try=0
+    _ola_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _ola_tok="$$|$_ola_self|$_ola_op"
+    while :; do
+        if { [ ! -d "$OPS_LOCK" ] || [ -L "$OPS_LOCK" ]; } && \
+           ln -s "$_ola_tok" "$OPS_LOCK" 2>/dev/null; then
+            OPS_LOCK_TOKEN="$_ola_tok"
+            OPS_LOCK_OWNED=1
+            PSIPHON_LOCK_HELD="$OPS_LOCK_TOKEN"
+            export PSIPHON_LOCK_HELD
+            return 0
+        fi
+        ops_lock_read_owner
+        if [ -n "$OPS_OWNER_PID" ] && [ -n "$OPS_OWNER_START" ]; then
+            _ola_live="$(proc_identity "$OPS_OWNER_PID" 2>/dev/null || true)"
+            if [ -n "$_ola_live" ] && [ "$_ola_live" = "$OPS_OWNER_START" ]; then
+                if [ "$_ola_wait" -gt 0 ] && [ "$(date +%s)" -lt "$_ola_deadline" ]; then
+                    sleep 1 &
+                    wait $! 2>/dev/null || true
+                    continue
+                fi
+                printf '%s: another operation is already running (PID %s, %s); try again later\n' \
+                    "$PSIPHON_LOCK_LABEL" "$OPS_OWNER_PID" "${OPS_OWNER_OP:-operation}" >&2
+                return 1
+            fi
+        fi
+        _ola_before=""
+        if [ -L "$OPS_LOCK" ]; then
+            _ola_before="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
+        elif [ -d "$OPS_LOCK" ]; then
+            _ola_before="DIR"
+        fi
+        _ola_rt="$$|$_ola_self|reap"
+        if ln -s "$_ola_rt" "$OPS_LOCK.reap" 2>/dev/null; then
+            _ola_again=""
+            if [ -L "$OPS_LOCK" ]; then
+                _ola_again="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
+            elif [ -d "$OPS_LOCK" ]; then
+                _ola_again="DIR"
+            fi
+            if [ "$_ola_again" = "$_ola_before" ]; then
+                rm -rf "$OPS_LOCK" 2>/dev/null || true
+            fi
+            rm -f "$OPS_LOCK.reap" 2>/dev/null || true
+            _ola_reap_try=0
+            continue
+        fi
+        _ola_rr=""
+        if [ -L "$OPS_LOCK.reap" ]; then
+            _ola_rr="$(readlink "$OPS_LOCK.reap" 2>/dev/null || true)"
+        fi
+        _ola_rp=${_ola_rr%%|*}
+        _ola_rrest=${_ola_rr#*|}
+        _ola_rs=${_ola_rrest%%|*}
+        case "$_ola_rp" in ''|*[!0-9]*) _ola_rp="" ;; esac
+        if [ -n "$_ola_rp" ] && [ -n "$_ola_rs" ]; then
+            _ola_rlive="$(proc_identity "$_ola_rp" 2>/dev/null || true)"
+            if [ -z "$_ola_rlive" ] || [ "$_ola_rlive" != "$_ola_rs" ]; then
+                rm -f "$OPS_LOCK.reap" 2>/dev/null || true
+            fi
+        else
+            rm -rf "$OPS_LOCK.reap" 2>/dev/null || true
+        fi
+        _ola_reap_try=$((_ola_reap_try + 1))
+        if [ "$_ola_reap_try" -ge 30 ]; then
+            printf '%s: cannot acquire operation lock %s (another recovery is running)\n' \
+                "$PSIPHON_LOCK_LABEL" "$OPS_LOCK" >&2
+            return 1
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
+    done
+}
+
+ops_lock_release() {
+    if [ "$OPS_LOCK_OWNED" = "1" ]; then
+        _olr_cur=""
+        if [ -L "$OPS_LOCK" ]; then
+            _olr_cur="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
+        fi
+        if [ -n "$OPS_LOCK_TOKEN" ] && [ "$_olr_cur" = "$OPS_LOCK_TOKEN" ]; then
+            rm -f "$OPS_LOCK" 2>/dev/null || true
+        fi
+        OPS_LOCK_OWNED=0
+        unset PSIPHON_LOCK_HELD 2>/dev/null || true
+    fi
+    return 0
 }
 
 # Parse only the watchdog keys from settings.conf as data (never sourced).
@@ -122,20 +464,20 @@ load_watchdog_settings() {
     return 0
 }
 
-# Sets WD_PID to a live, cmdline-validated watchdogd PID from its PID file
-# (or, as a fallback, from the owner of the daemon lock).
+# Sets WD_PID to a live, start-token and cmdline-validated watchdogd PID from
+# its PID file (or, as a fallback, from the owner of the daemon lock).
 watchdogd_live_pid() {
     WD_PID=""
-    if read_pid "$WATCHDOGD_PID_FILE"; then
-        _wl_pid=$_rp
-        if pid_alive "$_wl_pid" && cmd_matches "$_wl_pid" "$WATCHDOGD_PATTERN"; then
+    if pid_record_read "$WATCHDOGD_PID_FILE"; then
+        _wl_pid=$REC_PID
+        if cmd_matches_name "$_wl_pid" "psiphon-watchdogd"; then
             WD_PID=$_wl_pid
             return 0
         fi
     fi
-    if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
-        _wl_pid=$_rp
-        if pid_alive "$_wl_pid" && cmd_matches "$_wl_pid" "$WATCHDOGD_PATTERN"; then
+    if pid_record_read "$WATCHDOGD_LOCK_DIR/pid"; then
+        _wl_pid=$REC_PID
+        if cmd_matches_name "$_wl_pid" "psiphon-watchdogd"; then
             WD_PID=$_wl_pid
             return 0
         fi
@@ -143,21 +485,110 @@ watchdogd_live_pid() {
     return 1
 }
 
-# Stop a process only if its PID file still names a live process whose command
-# line matches the expected path. This prevents signaling a reused PID.
+# Exact-token scan for leftover project processes (orphans included).
+collect_project_pids() {
+    if [ -d /proc ]; then
+        for _cpp_dir in /proc/[0-9]*; do
+            [ -d "$_cpp_dir" ] || continue
+            _cpp_pid=${_cpp_dir#/proc/}
+            case "$_cpp_pid" in ''|*[!0-9]*) continue ;; esac
+            [ "$_cpp_pid" = "$$" ] && continue
+            if cmd_matches_any_project "$_cpp_pid"; then
+                printf '%s\n' "$_cpp_pid"
+            fi
+        done | sort -u
+        return 0
+    fi
+    ps -eo pid=,args= 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" '
+function known(n) {
+    return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
+           n == "psiphon-watchdog" || n == "psiphon-run" || \
+           n == "psiphon-tunnel-core"
+}
+function projpath(t, sp, lp, rest, slash, ver, tail) {
+    if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
+    if (index(t, lp) == 1) {
+        rest = substr(t, length(lp) + 1)
+        slash = index(rest, "/")
+        if (slash <= 1) return 0
+        ver = substr(rest, 1, slash - 1)
+        tail = substr(rest, slash + 1)
+        if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+        if (index(tail, "sbin/") != 1) return 0
+        return known(substr(tail, 6))
+    }
+    return 0
+}
+function proj(t) {
+    return projpath(t, p "/sbin/", p "/lib/psiphon/") || \
+           projpath(t, rp "/sbin/", rp "/lib/psiphon/")
+}
+function is_shell(t) {
+    return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+}
+        {
+            pid = $1
+            if (proj($2)) { print pid; next }
+            if (is_shell($2) && proj($3)) { print pid; next }
+            if ($2 ~ /(^|\/)busybox$/ && $3 == "sh" && proj($4)) { print pid; next }
+        }
+    ' | while IFS= read -r _cpp_pid; do
+        case "$_cpp_pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$_cpp_pid" = "$$" ] && continue
+        printf '%s\n' "$_cpp_pid"
+    done | sort -u
+}
+
+stop_orphans() {
+    _so_exclude=""
+    if watchdogd_live_pid; then
+        _so_exclude=$WD_PID
+    fi
+    _so_pids=""
+    for _so_pid in $(collect_project_pids); do
+        [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
+        _so_pids="$_so_pids $_so_pid"
+    done
+    [ -n "$_so_pids" ] || return 0
+    echo "psiphon: stopping leftover project processes:$(printf '%s' "$_so_pids" | tr '\n' ' ')"
+    for _so_pid in $_so_pids; do
+        kill -TERM "$_so_pid" 2>/dev/null || true
+    done
+    _so_i=0
+    while [ "$_so_i" -lt 5 ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        _so_i=$((_so_i + 1))
+        _so_pids=""
+        for _so_pid in $(collect_project_pids); do
+            [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
+            _so_pids="$_so_pids $_so_pid"
+        done
+        [ -n "$_so_pids" ] || return 0
+    done
+    for _so_pid in $_so_pids; do
+        kill -KILL "$_so_pid" 2>/dev/null || true
+    done
+    sleep 1 &
+    wait $! 2>/dev/null || true
+    return 0
+}
+
+# Stop a process only if its PID file still names a live process whose start
+# token and exact argv token belong to this installation.
 stop_process() {
     _sp_pidfile=$1
-    _sp_pattern=$2
+    _sp_name=$2
     _sp_grace=$3
     _sp_label=$4
 
-    if ! read_pid "$_sp_pidfile"; then
-        rm -f "$_sp_pidfile"
+    if ! pid_record_read "$_sp_pidfile"; then
+        rm -f "$_sp_pidfile" "$_sp_pidfile.start" 2>/dev/null || true
         return 0
     fi
-    _sp_pid=$_rp
-    if ! pid_alive "$_sp_pid" || ! cmd_matches "$_sp_pid" "$_sp_pattern"; then
-        rm -f "$_sp_pidfile"
+    _sp_pid=$REC_PID
+    if ! cmd_matches_name "$_sp_pid" "$_sp_name"; then
+        rm -f "$_sp_pidfile" "$_sp_pidfile.start" 2>/dev/null || true
         return 0
     fi
 
@@ -178,7 +609,7 @@ stop_process() {
         done
     fi
 
-    rm -f "$_sp_pidfile"
+    rm -f "$_sp_pidfile" "$_sp_pidfile.start"
     return 0
 }
 
@@ -210,14 +641,14 @@ do_watchdog_start() {
         return 1
     }
 
-    "$WATCHDOGD_BIN" </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
+    PSIPHON_LOCK_HELD=0 "$WATCHDOGD_BIN" </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
     _spawned_wd=$!
 
     _wds_i=0
     while [ "$_wds_i" -lt 5 ]; do
-        if read_pid "$WATCHDOGD_PID_FILE"; then
-            _wd=$_rp
-            if [ "$_wd" = "$_spawned_wd" ] && pid_alive "$_wd" && cmd_matches "$_wd" "$WATCHDOGD_PATTERN"; then
+        if pid_record_read "$WATCHDOGD_PID_FILE"; then
+            _wd=$REC_PID
+            if [ "$_wd" = "$_spawned_wd" ] && cmd_matches_name "$_wd" "psiphon-watchdogd"; then
                 echo "psiphon: watchdogd started (PID $_wd)"
                 return 0
             fi
@@ -238,16 +669,16 @@ do_watchdog_start() {
 
 do_watchdog_stop() {
     WD_PID=""
-    if read_pid "$WATCHDOGD_PID_FILE"; then
-        _wd_pid=$_rp
-        if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+    if pid_record_read "$WATCHDOGD_PID_FILE"; then
+        _wd_pid=$REC_PID
+        if cmd_matches_name "$_wd_pid" "psiphon-watchdogd"; then
             WD_PID=$_wd_pid
         fi
     fi
     if [ -z "$WD_PID" ]; then
-        if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
-            _wd_pid=$_rp
-            if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+        if pid_record_read "$WATCHDOGD_LOCK_DIR/pid"; then
+            _wd_pid=$REC_PID
+            if cmd_matches_name "$_wd_pid" "psiphon-watchdogd"; then
                 WD_PID=$_wd_pid
             fi
         fi
@@ -279,15 +710,15 @@ do_watchdog_stop() {
         return 1
     fi
 
-    rm -f "$WATCHDOGD_PID_FILE"
-    if read_pid "$WATCHDOGD_LOCK_DIR/pid"; then
-        _wd_pid=$_rp
-        if pid_alive "$_wd_pid" && cmd_matches "$_wd_pid" "$WATCHDOGD_PATTERN"; then
+    rm -f "$WATCHDOGD_PID_FILE" "$WATCHDOGD_PID_FILE.start"
+    if pid_record_read "$WATCHDOGD_LOCK_DIR/pid"; then
+        _wd_pid=$REC_PID
+        if cmd_matches_name "$_wd_pid" "psiphon-watchdogd"; then
             # A daemon (re)appeared; never remove a live owner's lock.
             return 0
         fi
     fi
-    if [ -d "$WATCHDOGD_LOCK_DIR" ] || [ -f "$WATCHDOGD_LOCK_DIR" ]; then
+    if [ -d "$WATCHDOGD_LOCK_DIR" ] || [ -f "$WATCHDOGD_LOCK_DIR" ] || [ -L "$WATCHDOGD_LOCK_DIR" ]; then
         rm -rf "$WATCHDOGD_LOCK_DIR" 2>/dev/null || true
     fi
     return 0
@@ -301,6 +732,7 @@ do_watchdog_restart() {
 }
 
 do_start() {
+    init_recover_transaction || return 1
     mkdir -p "$RUN_DIR" "$LOG_DIR" || {
         echo "psiphon: cannot create $RUN_DIR or $LOG_DIR" >&2
         return 1
@@ -308,29 +740,31 @@ do_start() {
     chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
 
     _sup_ok=0
-    if read_pid "$SUP_PID_FILE"; then
-        _sup=$_rp
-        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+    if pid_record_read "$SUP_PID_FILE"; then
+        _sup=$REC_PID
+        if cmd_matches_name "$_sup" "psiphon-supervisor"; then
             echo "psiphon: already running (supervisor PID $_sup)"
             _sup_ok=1
         fi
     fi
 
     if [ "$_sup_ok" = 0 ]; then
-        rm -f "$SUP_PID_FILE"
+        rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
 
         # If an earlier supervisor was killed hard, its client can survive with
         # a valid client.pid. Stop that orphan before starting a fresh supervisor.
-        if read_pid "$CLIENT_PID_FILE"; then
-            _cli=$_rp
-            if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+        if pid_record_read "$CLIENT_PID_FILE"; then
+            _cli=$REC_PID
+            if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
+               cmd_matches_name "$_cli" "psiphon-run"; then
                 echo "psiphon: found orphan client (PID $_cli); stopping it"
-                stop_process "$CLIENT_PID_FILE" "$CLIENT_PATTERN" 10 "client"
+                stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
             else
-                rm -f "$CLIENT_PID_FILE"
+                rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
             fi
         fi
-        rm -f "$CLIENT_PID_FILE" "$ROTATE_REQ"
+        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ"
+        stop_orphans
 
         [ -x "$SUPERVISOR_BIN" ] || {
             echo "psiphon: missing executable $SUPERVISOR_BIN" >&2
@@ -353,15 +787,15 @@ do_start() {
             return 1
         }
 
-        "$SUPERVISOR_BIN" </dev/null >> "$LOG_DIR/supervisor.log" 2>&1 &
+        PSIPHON_LOCK_HELD=0 "$SUPERVISOR_BIN" </dev/null >> "$LOG_DIR/supervisor.log" 2>&1 &
         _spawned=$!
 
         _i=0
         _sup_started=0
         while [ "$_i" -lt 5 ]; do
-            if read_pid "$SUP_PID_FILE"; then
-                _sup=$_rp
-                if [ "$_sup" = "$_spawned" ] && pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+            if pid_record_read "$SUP_PID_FILE"; then
+                _sup=$REC_PID
+                if [ "$_sup" = "$_spawned" ] && cmd_matches_name "$_sup" "psiphon-supervisor"; then
                     echo "psiphon: started (supervisor PID $_sup)"
                     _sup_started=1
                     break
@@ -391,42 +825,46 @@ do_stop() {
     _stop_rc=0
     do_watchdog_stop || _stop_rc=1
 
-    if read_pid "$SUP_PID_FILE"; then
-        _sup=$_rp
-        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+    if pid_record_read "$SUP_PID_FILE"; then
+        _sup=$REC_PID
+        if cmd_matches_name "$_sup" "psiphon-supervisor"; then
             echo "psiphon: stopping (supervisor PID $_sup)"
-            stop_process "$SUP_PID_FILE" "$SUPERVISOR_PATTERN" 15 "supervisor"
+            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 15 "supervisor"
         else
-            rm -f "$SUP_PID_FILE"
+            rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
         fi
     fi
 
     # The supervisor normally takes the client down with it. This also catches
     # the case where the supervisor had already died or was killed on timeout.
-    if read_pid "$CLIENT_PID_FILE"; then
-        _cli=$_rp
-        if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+    if pid_record_read "$CLIENT_PID_FILE"; then
+        _cli=$REC_PID
+        if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
+           cmd_matches_name "$_cli" "psiphon-run"; then
             echo "psiphon: stopping orphan client (PID $_cli)"
-            stop_process "$CLIENT_PID_FILE" "$CLIENT_PATTERN" 10 "client"
+            stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
         else
-            rm -f "$CLIENT_PID_FILE"
+            rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
         fi
     fi
 
-    rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$CLIENT_PID_FILE"
+    stop_orphans
+    rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$SUP_PID_FILE.start" \
+        "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
     echo "psiphon: stopped"
     return "$_stop_rc"
 }
 
 do_status() {
     _st_rc=1
-    if read_pid "$SUP_PID_FILE"; then
-        _sup=$_rp
-        if pid_alive "$_sup" && cmd_matches "$_sup" "$SUPERVISOR_PATTERN"; then
+    if pid_record_read "$SUP_PID_FILE"; then
+        _sup=$REC_PID
+        if cmd_matches_name "$_sup" "psiphon-supervisor"; then
             echo "psiphon: running (supervisor PID $_sup)"
-            if read_pid "$CLIENT_PID_FILE"; then
-                _cli=$_rp
-                if pid_alive "$_cli" && cmd_matches "$_cli" "$CLIENT_PATTERN"; then
+            if pid_record_read "$CLIENT_PID_FILE"; then
+                _cli=$REC_PID
+                if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
+                   cmd_matches_name "$_cli" "psiphon-run"; then
                     echo "client: running (PID $_cli)"
                 else
                     echo "client: not running"
@@ -447,6 +885,169 @@ do_status() {
     fi
     return "$_st_rc"
 }
+
+init_write_current() {
+    _iwc_ver=$1
+    mkdir -p "$LIB_DIR" 2>/dev/null || return 1
+    _iwc_tmp="$CURRENT_FILE.tmp.$$"
+    printf '%s\n' "$_iwc_ver" > "$_iwc_tmp" 2>/dev/null || { rm -f "$_iwc_tmp"; return 1; }
+    chmod 644 "$_iwc_tmp" 2>/dev/null || { rm -f "$_iwc_tmp"; return 1; }
+    mv -f "$_iwc_tmp" "$CURRENT_FILE" 2>/dev/null || { rm -f "$_iwc_tmp"; return 1; }
+    sync 2>/dev/null || true
+    return 0
+}
+
+init_link_one() {
+    _ilo_dest=$1
+    _ilo_target=$2
+    _ilo_dir="${_ilo_dest%/*}"
+    [ "$_ilo_dir" = "$_ilo_dest" ] && _ilo_dir="."
+    mkdir -p "$_ilo_dir" 2>/dev/null || return 1
+    _ilo_tmp="$_ilo_dest.tmp.$$"
+    rm -f "$_ilo_tmp" 2>/dev/null || true
+    ln -s "$_ilo_target" "$_ilo_tmp" 2>/dev/null || { rm -f "$_ilo_tmp"; return 1; }
+    mv -f "$_ilo_tmp" "$_ilo_dest" 2>/dev/null || { rm -f "$_ilo_tmp"; return 1; }
+    return 0
+}
+
+init_link_links_for() {
+    _ill_ver=$1
+    _ill_base="$LIB_DIR/$_ill_ver"
+    init_link_one "$BIN_DIR/psiphon" "$_ill_base/bin/psiphon" || return 1
+    init_link_one "$SBIN_DIR/psiphon-run" "$_ill_base/sbin/psiphon-run" || return 1
+    init_link_one "$SBIN_DIR/psiphon-supervisor" "$_ill_base/sbin/psiphon-supervisor" || return 1
+    init_link_one "$SBIN_DIR/psiphon-watchdog" "$_ill_base/sbin/psiphon-watchdog" || return 1
+    init_link_one "$SBIN_DIR/psiphon-watchdogd" "$_ill_base/sbin/psiphon-watchdogd" || return 1
+    init_link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ill_base/sbin/psiphon-tunnel-core" || return 1
+    init_link_one "$INIT_DEST" "$_ill_base/etc/init.d/S99psiphon" || return 1
+    init_link_one "$TEMPLATE_LINK" "$_ill_base/etc/psiphon/psiphon.config.in" || return 1
+    return 0
+}
+
+init_valid_version() {
+    _ivv_ver=$1
+    case "$_ivv_ver" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
+    [ -d "$LIB_DIR/$_ivv_ver" ] || return 1
+    [ -f "$LIB_DIR/$_ivv_ver/manifest" ] || return 1
+    [ -f "$LIB_DIR/$_ivv_ver/bin/psiphon" ] || return 1
+    return 0
+}
+
+init_recover_transaction() {
+    if [ "$INIT_LOCK_PREHELD" = "1" ]; then
+        return 0
+    fi
+    [ -f "$TRANSACTION_FILE" ] || return 0
+    _irt_op=""
+    _irt_phase=""
+    _irt_from=""
+    _irt_to=""
+    _irt_backup=""
+    _irt_settings_existed="1"
+    _irt_data_existed="1"
+    while IFS= read -r _irt_line || [ -n "$_irt_line" ]; do
+        _irt_line="${_irt_line%"$CR"}"
+        case "$_irt_line" in
+            op=*) _irt_op=${_irt_line#op=} ;;
+            phase=*) _irt_phase=${_irt_line#phase=} ;;
+            from=*) _irt_from=${_irt_line#from=} ;;
+            to=*) _irt_to=${_irt_line#to=} ;;
+            backup=*) _irt_backup=${_irt_line#backup=} ;;
+            settings_existed=*) _irt_settings_existed=${_irt_line#settings_existed=} ;;
+            data_existed=*) _irt_data_existed=${_irt_line#data_existed=} ;;
+            *) ;;
+        esac
+    done < "$TRANSACTION_FILE"
+    case "$_irt_from" in
+        '') ;;
+        .*|*[!0-9A-Za-z._-]*) _irt_bad=1 ;;
+    esac
+    case "$_irt_to" in
+        '') ;;
+        .*|*[!0-9A-Za-z._-]*) _irt_bad=1 ;;
+    esac
+    case "$_irt_backup" in
+        '') ;;
+        .old.*|.backup.*)
+            case "$_irt_backup" in */*|*..*) _irt_bad=1 ;; esac
+            ;;
+        *) _irt_bad=1 ;;
+    esac
+    if [ "${_irt_bad:-0}" = 1 ]; then
+        echo "psiphon: refusing invalid transaction metadata" >&2
+        return 1
+    fi
+    if [ "$_irt_phase" = "committed" ]; then
+        if ! init_valid_version "$_irt_to"; then
+            echo "psiphon: cannot finish committed transaction: target version $_irt_to is missing" >&2
+            return 1
+        fi
+        if ! init_write_current "$_irt_to"; then
+            echo "psiphon: cannot finish committed transaction: cannot write $CURRENT_FILE" >&2
+            return 1
+        fi
+        if ! init_link_links_for "$_irt_to"; then
+            echo "psiphon: cannot finish committed transaction: cannot update stable symlinks" >&2
+            return 1
+        fi
+        if [ -n "$_irt_backup" ] && [ -d "$LIB_DIR/$_irt_backup" ]; then
+            rm -rf "${LIB_DIR:?}/${_irt_backup:?}" 2>/dev/null || true
+        fi
+        rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+        sync 2>/dev/null || true
+        return 0
+    fi
+    if [ -n "$_irt_from" ]; then
+        if [ -n "$(collect_project_pids)" ]; then
+            stop_orphans >/dev/null 2>&1 || true
+        fi
+        if [ "$_irt_op" = "rollback" ]; then
+            :
+        elif [ -n "$_irt_backup" ] && [ -d "$LIB_DIR/$_irt_backup" ]; then
+            rm -rf "${LIB_DIR:?}/${_irt_to:?}" 2>/dev/null || true
+            mv "$LIB_DIR/$_irt_backup" "$LIB_DIR/$_irt_to" 2>/dev/null || true
+        elif [ -z "$_irt_backup" ] && [ "$_irt_to" != "$_irt_from" ] && [ -n "$_irt_to" ]; then
+            rm -rf "${LIB_DIR:?}/${_irt_to:?}" 2>/dev/null || true
+        fi
+        if init_valid_version "$_irt_from"; then
+            init_write_current "$_irt_from" || return 1
+            init_link_links_for "$_irt_from" || return 1
+            rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+            echo "psiphon: recovered unfinished ${_irt_op:-update}; restored $_irt_from"
+            sync 2>/dev/null || true
+        else
+            echo "psiphon: unfinished ${_irt_op:-update} transaction references missing version $_irt_from" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [ -n "$_irt_to" ]; then
+        rm -rf "${LIB_DIR:?}/${_irt_to:?}" 2>/dev/null || true
+    fi
+    rm -f "$CURRENT_FILE" "$INIT_DEST" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
+    if [ "$_irt_settings_existed" = "0" ]; then
+        rm -f "$SETTINGS" 2>/dev/null || true
+        rmdir "$SETTINGS_DIR" 2>/dev/null || true
+    fi
+    if [ "$_irt_data_existed" = "0" ]; then
+        rm -rf "$DATA_DIR" 2>/dev/null || true
+        rmdir "$PREFIX/var/lib/psiphon" 2>/dev/null || true
+    fi
+    rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+    sync 2>/dev/null || true
+    return 0
+}
+
+trap 'ops_lock_release' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+case "${1:-}" in
+    start|stop|restart|watchdog-start|watchdog-stop|watchdog-restart)
+        ops_lock_acquire "$1" || exit 1
+        ;;
+esac
 
 case "${1:-}" in
     start) do_start ;;

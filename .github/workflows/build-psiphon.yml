@@ -589,6 +589,8 @@ jobs:
             mkdir -p "$root/bin" "$root/sbin" "$root/etc/init.d" "$root/etc/psiphon"
 
             cp project/bin/psiphon "$root/bin/psiphon"
+            mkdir -p "$root/lib"
+            cp project/lib/*.sh "$root/lib/"
             cp project/sbin/psiphon-run "$root/sbin/psiphon-run"
             cp project/sbin/psiphon-supervisor "$root/sbin/psiphon-supervisor"
             cp project/sbin/psiphon-watchdog "$root/sbin/psiphon-watchdog"
@@ -616,7 +618,7 @@ jobs:
           SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
           EOF
 
-            chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest"
+            chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest" "$root"/lib/*.sh
             chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
 
             tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
@@ -624,6 +626,12 @@ jobs:
             tar -tzf "dist/${name}.tar.gz" > "build/${name}.files"
             for rel in \
               bin/psiphon \
+              lib/ui.sh \
+              lib/i18n.sh \
+              lib/countries.sh \
+              lib/tui.sh \
+              lib/report.sh \
+              lib/speedtest.sh \
               sbin/psiphon-run \
               sbin/psiphon-supervisor \
               sbin/psiphon-watchdog \
@@ -714,7 +722,7 @@ jobs:
       - name: POSIX dash syntax check
         run: |
           set -eu
-          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* scripts/*.sh tests/*.sh; do
+          for f in install.sh uninstall.sh bin/psiphon lib/*.sh etc/init.d/S99psiphon sbin/* scripts/*.sh tools/*.sh tests/*.sh; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing shell script: $f" >&2
               exit 1
@@ -725,7 +733,7 @@ jobs:
       - name: Shellcheck production and test scripts
         run: |
           set -eu
-          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* scripts/*.sh tests/*.sh; do
+          for f in install.sh uninstall.sh bin/psiphon lib/*.sh etc/init.d/S99psiphon sbin/* scripts/*.sh tools/*.sh tests/*.sh; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing shell script: $f" >&2
               exit 1

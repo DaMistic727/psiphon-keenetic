@@ -1,0 +1,12 @@
++- Speed test ------------------------------+
+| Path         HTTPS via SOCKS5             |
+| Target       127.0.0.1:10810              |
+| Status       * Connected                  |
++-------------------------------------------+
+
+  1  1 MiB
+  2  5 MiB  (default)
+  3  10 MiB
+  4  Back
+
+  > Select test size: 

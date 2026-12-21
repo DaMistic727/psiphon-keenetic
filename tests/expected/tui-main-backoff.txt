@@ -1,0 +1,27 @@
+ psiphon-keenetic                      v0.2.0
+
+╭─ Connection ──────────────────────────────╮
+│ Status       ! Waiting to retry           │
+│ Region       Requested NL                 │
+│ Exit IP      —                            │
+│ SOCKS5       127.0.0.1:10810              │
+│ Uptime       —                            │
+│ Reason       Psiphon client exited        │
+│              (client-exit-1)              │
+│ Action       Check Logs (3) or System     │
+│              diagnostics (4)              │
+╰───────────────────────────────────────────╯
+╭─ System ──────────────────────────────────╮
+│ Memory RSS   —                            │
+│ Watchdog     ✓ Active                     │
+╰───────────────────────────────────────────╯
+
+  1  Connection
+  2  Settings
+  3  Diagnostics
+  4  Update
+  5  Uninstall
+
+  0  Exit
+
+  ❯ Select action: 

@@ -1,0 +1,436 @@
+#!/bin/sh
+# shellcheck disable=SC1091  # sourcing test helpers
+# shellcheck disable=SC2016  # python snippets
+# Coverage (v0.2.0 backend): status --kv parity/safety, config schema/set
+# validation/locking/atomic write, autostart command, regions freshness and
+# generation, export formats, logs sanitization/live follow, speedtest over
+# SOCKS5 only, and diagnostic report local generation with masking.
+
+TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$TESTS_DIR/lib.sh"
+
+run_cli() {
+    "$CLI_BIN" "$@" > "$ROOT/out" 2> "$ROOT/err"
+    WD_RC=$?
+    return 0
+}
+
+setup_running_stack() {
+    reset_runtime
+    apply_fast_settings
+    install_fake_client
+    install_mock_supervisor
+    seed_net_tcp loopback
+    curl_conf_reset
+    start_mock_stack
+}
+
+seed_fresh_ok_state() {
+    _sfok_now=$(date +%s)
+    seed_core_state \
+        state="${1:-OK}" last_result=ok last_reason=ok \
+        last_check="$_sfok_now" last_success="$_sfok_now" \
+        last_exit_ip=203.0.113.9 last_country=US \
+        last_google_country=US last_google_check=0 \
+        slow_fail_count=0 generation="${2:-1}" \
+        rotation_performed=0 rotation_suppressed=0 \
+        last_rotation_at=0 last_wan_ok="$_sfok_now" updated="$_sfok_now"
+}
+
+assert_no_ansi() {
+    _ana_desc=$1
+    _ana_file=$2
+    if LC_ALL=C grep -q "$(printf '\033')" "$_ana_file" 2>/dev/null; then
+        fail "$_ana_desc (contains ESC)"
+    else
+        pass "$_ana_desc"
+    fi
+}
+
+json_ok() {
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" >/dev/null 2>&1
+}
+
+printf '\n--- status --kv: same source, safe parsing, stopped/malformed ---\n'
+setup_running_stack
+seed_fresh_ok_state OK 1
+run_cli status --kv
+assert_rc "status --kv CONNECTED exits 0" 0 "$WD_RC"
+assert_no_ansi "status --kv has no ANSI" "$ROOT/out"
+_kv=$(cat "$ROOT/out")
+assert_contains "kv state" "$_kv" "state=CONNECTED"
+assert_contains "kv service running" "$_kv" "service.running=1"
+assert_contains "kv tunnel exit ip" "$_kv" "tunnel.exit_ip=203.0.113.9"
+assert_contains "kv tunnel country" "$_kv" "tunnel.country=US"
+assert_contains "kv version project field" "$_kv" "version.project="
+assert_contains "kv config valid" "$_kv" "config.valid=1"
+run_cli status --json
+_kv_json=$(cat "$ROOT/out")
+if json_ok "$ROOT/out"; then pass "status --json remains valid"; else fail "status --json remains valid"; fi
+_py=$(python3 - "$_kv_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(d["state"], d["tunnel"]["exit_ip"], d["tunnel"]["country"])
+PY
+)
+assert_eq "kv/json parity state+exit+country" "CONNECTED 203.0.113.9 US" "$_py"
+run_cli status --json --kv
+assert_rc "status rejects --json --kv combination" 2 "$WD_RC"
+
+reset_runtime
+apply_fast_settings
+seed_net_tcp no
+run_cli status --kv
+assert_rc "stopped status --kv returns 1" 1 "$WD_RC"
+assert_contains "stopped kv state" "$(cat "$ROOT/out")" "state=STOPPED"
+assert_contains "stopped kv service not running" "$(cat "$ROOT/out")" "service.running=0"
+assert_no_ansi "stopped status --kv no ANSI" "$ROOT/out"
+
+reset_runtime
+apply_fast_settings
+install_fake_client
+install_mock_supervisor
+seed_net_tcp loopback
+start_mock_stack
+cat > "$SETTINGS" <<'EOF'
+SOCKS_PORT=notaport
+AUTOSTART_ENABLED=maybe
+EOF
+seed_fresh_ok_state OK 1
+run_cli status --kv
+assert_rc "malformed settings status --kv exits 0 while supervisor alive" 0 "$WD_RC"
+assert_contains "malformed settings config.valid=0" "$(cat "$ROOT/out")" "config.valid=0"
+
+printf '\n--- config schema / set / validation / atomic write ---\n'
+reset_runtime
+cat > "$SETTINGS" <<'EOF'
+# sentinel comment
+SOCKS_PORT=10810
+HTTP_ENABLED=0
+HTTP_PORT=8080
+AUTOSTART_ENABLED=1
+EOF
+chmod 600 "$SETTINGS"
+run_cli config schema
+assert_rc "config schema exits 0" 0 "$WD_RC"
+assert_no_ansi "config schema has no ANSI" "$ROOT/out"
+_schema=$(cat "$ROOT/out")
+assert_contains "schema has SOCKS_PORT range" "$_schema" "SOCKS_PORT	10810	10810	1..65535	restart-service	1"
+assert_contains "schema has AUTOSTART_ENABLED" "$_schema" "AUTOSTART_ENABLED	1	1	0|1	boot-only	1"
+assert_contains "schema has WATCHDOG defaults" "$_schema" "CHECK_INTERVAL_SEC	300	300	1..86400	next-check	1"
+
+run_cli config set SOCKS_PORT 10811
+assert_rc "config set SOCKS_PORT valid exits 0" 0 "$WD_RC"
+assert_contains "config set reports saved" "$(cat "$ROOT/out")" "saved=1"
+assert_contains "config set reports effect" "$(cat "$ROOT/out")" "effect=restart-service"
+assert_file_contains "config set preserves comments" "$SETTINGS" "# sentinel comment"
+assert_eq "config set writes value" "10811" "$(kv_get "$SETTINGS" SOCKS_PORT)"
+assert_file_mode "config set keeps mode 600" "$SETTINGS" "-rw-------"
+
+run_cli config set SOCKS_PORT 99999
+assert_rc "config set invalid range exits 2" 2 "$WD_RC"
+assert_eq "invalid range does not modify file" "10811" "$(kv_get "$SETTINGS" SOCKS_PORT)"
+
+run_cli config set HTTP_ENABLED 1
+run_cli config set HTTP_PORT 10811
+assert_rc "config set port conflict rejected" 2 "$WD_RC"
+assert_contains "port conflict message" "$(cat "$ROOT/err")" "must differ"
+
+run_cli config set LOG_KEEP_KB 999
+assert_rc "config set LOG_KEEP > LOG_MAX rejected" 2 "$WD_RC"
+run_cli config set LOG_KEEP_KB 0
+assert_rc "config set LOG_KEEP 0 rejected" 2 "$WD_RC"
+
+run_cli config set DENY_REGIONS "ru by de"
+assert_rc "config set DENY_REGIONS accepts lowercase and normalizes" 0 "$WD_RC"
+assert_eq "DENY_REGIONS uppercased" "RU BY DE" "$(kv_get "$SETTINGS" DENY_REGIONS)"
+
+run_cli config set NOT_A_KEY 1
+assert_rc "config set unknown key rejected" 2 "$WD_RC"
+run_cli config set EGRESS_REGION NL
+assert_rc "config set EGRESS_REGION rejected" 2 "$WD_RC"
+run_cli config set BULK_TEST_MB 33
+assert_rc "config set BULK_TEST_MB out of range rejected" 2 "$WD_RC"
+
+printf '\n--- autostart command ---\n'
+reset_runtime
+run_cli autostart status
+assert_contains "autostart default enabled" "$(cat "$ROOT/out")" "enabled=1"
+assert_contains "autostart mechanism reported" "$(cat "$ROOT/out")" "mechanism=entware-rc.unslung"
+run_cli autostart off
+assert_rc "autostart off exits 0" 0 "$WD_RC"
+assert_eq "autostart off persists 0" "0" "$(kv_get "$SETTINGS" AUTOSTART_ENABLED)"
+run_cli autostart status
+assert_contains "autostart off reported" "$(cat "$ROOT/out")" "enabled=0"
+# Missing key in an old configuration must keep prior behavior (enabled).
+cat > "$SETTINGS" <<'EOF'
+SOCKS_PORT=10810
+WATCHDOG_ENABLED=1
+EOF
+run_cli autostart status
+assert_contains "old config without AUTOSTART stays enabled" "$(cat "$ROOT/out")" "enabled=1"
+
+# Boot-time (rc.unslung sourced) start is skipped when autostart=0, while a
+# manual direct init invocation still attempts to start.
+reset_runtime
+run_cli autostart off
+_boot_log="$ROOT/boot.log"
+# Simulate Entware rc.unslung sourcing S99psiphon with ACTION=start and $0=rc.unslung.
+"$TEST_SHELL_BIN" -c 'i=$1; set -- start ""; . "$i"' rc.unslung "$INIT_BIN" > "$_boot_log" 2>&1
+_boot_rc=$?
+assert_eq "boot-sourced start with autostart=0 returns cleanly" "0" "$_boot_rc"
+assert_file_absent "boot-sourced disabled start creates no supervisor.pid" "$RUN_DIR/supervisor.pid"
+if grep -F -q 'missing executable' "$_boot_log"; then
+    fail "boot-sourced disabled start skipped before start logic"
+else
+    pass "boot-sourced disabled start skipped before start logic"
+fi
+# Direct manual start must not be blocked by the autostart guard; with no
+# tunnel-core binary installed it reaches the manual start validation error.
+"$TEST_SHELL_BIN" "$INIT_BIN" start > "$ROOT/manual.out" 2>&1
+_manual_rc=$?
+if [ "$_manual_rc" = 0 ] && grep -F -q 'started' "$ROOT/manual.out"; then
+    pass "manual init start works when autostart=0"
+else
+    fail "manual init start not working (rc=$_manual_rc: $(head -n 1 "$ROOT/manual.out"))"
+fi
+_init_out=$("$TEST_SHELL_BIN" "$INIT_BIN" status 2>&1 || true)
+assert_contains "init status usable with autostart=0" "$_init_out" "running"
+"$TEST_SHELL_BIN" "$INIT_BIN" stop >/dev/null 2>&1 || true
+assert_eq "autostart setting still 0 after manual start" "0" "$(kv_get "$SETTINGS" AUTOSTART_ENABLED)"
+
+printf '\n--- regions freshness and generation ---\n'
+reset_runtime
+_now_iso=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '2026-12-22T00:00:00Z')
+_now_epoch=$(date +%s)
+mkdir -p "$RUN_DIR"
+printf '3\n' > "$RUN_DIR/generation"
+cat > "$RUN_DIR/supervisor.state" <<EOF
+state=running
+generation=3
+restarts=0
+last_exit=
+backoff=0
+started=$((_now_epoch - 60))
+client_started=$((_now_epoch - 30))
+updated=$_now_epoch
+EOF
+printf '%s\n' "{\"noticeType\":\"AvailableEgressRegions\",\"timestamp\":\"$_now_iso\",\"data\":{\"regions\":[\"DE\",\"NL\",\"US\",\"bad\",\"XX1\"]}}" > "$LOG_DIR/client.log"
+run_cli regions
+assert_rc "regions exits 0" 0 "$WD_RC"
+_reg_out=$(cat "$ROOT/out")
+assert_contains "fresh regions confirmed" "$_reg_out" "confirmed=1"
+assert_contains "fresh regions generation matches" "$_reg_out" "generation=3"
+assert_contains "fresh regions stale=0" "$_reg_out" "stale=0"
+assert_contains "fresh regions validated list" "$_reg_out" "regions=DE NL US"
+if printf '%s\n' "$_reg_out" | grep -F -q "bad"; then fail "regions filters invalid codes"; else pass "regions filters invalid codes"; fi
+
+# Old notice from prior generation -> stale, applicability must be rejected.
+cat > "$RUN_DIR/supervisor.state" <<EOF
+state=running
+generation=3
+restarts=0
+last_exit=
+backoff=0
+started=$((_now_epoch - 10))
+client_started=$((_now_epoch + 50))
+updated=$_now_epoch
+EOF
+run_cli regions
+assert_contains "notice older than current client is stale" "$(cat "$ROOT/out")" "stale=1"
+assert_contains "stale regions do not report current generation" "$(cat "$ROOT/out")" "generation=0"
+
+rm -f "$LOG_DIR/client.log"
+run_cli regions
+assert_contains "missing notice is unconfirmed" "$(cat "$ROOT/out")" "confirmed=0"
+assert_contains "missing notice stale=1" "$(cat "$ROOT/out")" "stale=1"
+
+printf '\n--- export configuration ---\n'
+reset_runtime
+cat > "$SETTINGS" <<'EOF'
+EGRESS_REGION=""
+DEVICE_REGION=""
+SOCKS_PORT=10810
+HTTP_ENABLED=0
+HTTP_PORT=8080
+SSH_CHANNEL_WINDOW=32
+GOMEMLIMIT="64MiB"
+WATCHDOG_ENABLED=1
+WATCHDOG_MODE=daemon
+AUTOSTART_ENABLED=1
+EOF
+run_cli export socks5
+assert_eq "export socks5 URI" "socks5://127.0.0.1:10810" "$(cat "$ROOT/out")"
+run_cli export http
+assert_rc "export http disabled errors" 1 "$WD_RC"
+run_cli export sing-box
+if json_ok "$ROOT/out"; then pass "export sing-box valid JSON"; else fail "export sing-box valid JSON"; fi
+assert_contains "sing-box socks outbound present" "$(cat "$ROOT/out")" '"type": "socks"'
+assert_contains "sing-box no http outbound when disabled" "$(cat "$ROOT/out")" '"server_port": 10810'
+if grep -F -q 'psiphon-http' "$ROOT/out"; then fail "sing-box omits disabled HTTP"; else pass "sing-box omits disabled HTTP"; fi
+run_cli export xray
+if json_ok "$ROOT/out"; then pass "export xray valid JSON"; else fail "export xray valid JSON"; fi
+assert_no_ansi "export xray has no ANSI" "$ROOT/out"
+awk '{ if ($0 == "HTTP_ENABLED=0") print "HTTP_ENABLED=1"; else print }' "$SETTINGS" > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+run_cli export http
+assert_eq "export http URI when enabled" "http://127.0.0.1:8080" "$(cat "$ROOT/out")"
+run_cli export sing-box
+assert_contains "sing-box includes HTTP when enabled" "$(cat "$ROOT/out")" 'psiphon-http'
+if json_ok "$ROOT/out"; then pass "sing-box with HTTP valid JSON"; else fail "sing-box with HTTP valid JSON"; fi
+run_cli export xray
+assert_contains "xray includes HTTP when enabled" "$(cat "$ROOT/out")" 'psiphon-http'
+if json_ok "$ROOT/out"; then pass "xray with HTTP valid JSON"; else fail "xray with HTTP valid JSON"; fi
+
+printf '\n--- logs sanitization and follow ---\n'
+reset_runtime
+mkdir -p "$LOG_DIR"
+printf '\033[31mred\033[0m plain\007 line\n' > "$LOG_DIR/client.log"
+printf 'watchdog plain\n' > "$LOG_DIR/watchdog.log"
+run_cli logs 10
+assert_rc "logs legacy invocation still exits 0" 0 "$WD_RC"
+assert_contains "logs prints client header" "$(cat "$ROOT/out")" "client.log (last 10 lines)"
+assert_contains "logs prints sanitized text" "$(cat "$ROOT/out")" "red plain line"
+assert_no_ansi "logs output strips ANSI" "$ROOT/out"
+if grep -F -q 'plain line' "$ROOT/out"; then pass "logs sanitized line present"; else fail "logs sanitized line present"; fi
+
+# --follow: initial tail + appended line + truncation handling.
+_follow_out="$ROOT/follow.out"
+"$CLI_BIN" logs --follow client 2 > "$_follow_out" 2>/dev/null &
+_follow_pid=$!
+track_pid "$_follow_pid"
+sleep 1.2
+printf 'appended line\n' >> "$LOG_DIR/client.log"
+sleep 1.2
+kill -TERM "$_follow_pid" 2>/dev/null || true
+wait "$_follow_pid" 2>/dev/null || true
+if grep -F -q 'appended line' "$_follow_out"; then
+    pass "logs --follow streams appended lines"
+else
+    fail "logs --follow streams appended lines: $(tr '\n' '|' < "$_follow_out")"
+fi
+# Truncation/rotation in place: after truncate, new content must be shown.
+: > "$LOG_DIR/client.log"
+_follow_out2="$ROOT/follow2.out"
+"$CLI_BIN" logs --follow client 0 > "$_follow_out2" 2>/dev/null &
+_follow_pid=$!
+track_pid "$_follow_pid"
+printf 'before rotate\n' >> "$LOG_DIR/client.log"
+sleep 1.2
+printf 'after truncate\n' > "$LOG_DIR/client.log"
+sleep 1.2
+kill -TERM "$_follow_pid" 2>/dev/null || true
+wait "$_follow_pid" 2>/dev/null || true
+if grep -F -q 'after truncate' "$_follow_out2"; then
+    pass "logs --follow handles in-place truncation"
+else
+    fail "logs --follow handles in-place truncation: $(tr '\n' '|' < "$_follow_out2")"
+fi
+
+printf '\n--- speedtest over local SOCKS5 only ---\n'
+setup_running_stack
+seed_fresh_ok_state OK 1
+cat > "$ROOT/mockcurl/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$MOCK_CURL_DIR/speedtest.log"
+_fmt=""
+_out=""
+_has_socks=0
+for arg in "$@"; do
+    case "$arg" in
+        *--socks5-hostname*) _has_socks=1 ;;
+        socks5-hostname) ;;
+        127.0.0.1:10810) _has_socks=1 ;;
+        *speed.cloudflare.com*) _out="url" ;;
+    esac
+done
+# The real invocation passes --socks5-hostname and its value separately.
+case " $* " in
+    *" --socks5-hostname 127.0.0.1:10810 "*) _has_socks=1 ;;
+esac
+if [ "$_has_socks" != 1 ]; then
+    printf 'direct call forbidden\n' >&2
+    exit 97
+fi
+_prev=""
+for arg in "$@"; do
+    if [ "$_prev" = "--socks5-hostname" ] && [ "$arg" != "127.0.0.1:10810" ]; then
+        printf 'wrong socks target\n' >&2
+        exit 97
+    fi
+    _prev=$arg
+done
+case " $* " in
+    *"bytes=0"*) printf '200 0.142000' ;;
+    *"bytes=1048576"*) printf '200 1048576 0.200000 1.400000' ;;
+    *) printf '200 100 0.1 0.2' ;;
+esac
+exit 0
+EOF
+chmod 755 "$ROOT/mockcurl/curl"
+: > "$MOCK_CURL_DIR/speedtest.log"
+run_cli speedtest --size 1
+assert_rc "speedtest 1 MiB exits 0" 0 "$WD_RC"
+assert_contains "speedtest result uses HTTPS TTFB label" "$(cat "$ROOT/out")" "HTTPS TTFB"
+assert_contains "speedtest reports median latency" "$(cat "$ROOT/out")" "142 ms (median of 3)"
+assert_contains "speedtest reports completed" "$(cat "$ROOT/out")" "Completed"
+if grep -F -q -- '--socks5-hostname 127.0.0.1:10810' "$MOCK_CURL_DIR/speedtest.log"; then
+    pass "speedtest always uses local SOCKS5"
+else
+    fail "speedtest missing --socks5-hostname: $(head -n 1 "$MOCK_CURL_DIR/speedtest.log")"
+fi
+if grep -F -q 'bytes=1048576' "$MOCK_CURL_DIR/speedtest.log"; then
+    pass "speedtest requests selected download size"
+else
+    fail "speedtest did not request selected size"
+fi
+run_cli speedtest --size 1 --json
+assert_rc "speedtest --json exits 0" 0 "$WD_RC"
+if json_ok "$ROOT/out"; then pass "speedtest --json valid JSON"; else fail "speedtest --json valid JSON"; fi
+assert_no_ansi "speedtest --json has no ANSI" "$ROOT/out"
+assert_contains "speedtest --json ok true" "$(cat "$ROOT/out")" '"ok":true'
+assert_contains "speedtest --json latency" "$(cat "$ROOT/out")" '"latency_ms_median":142'
+
+reset_runtime
+apply_fast_settings
+seed_net_tcp no
+: > "$MOCK_CURL_DIR/speedtest.log"
+run_cli speedtest --size 1
+assert_rc "speedtest refuses when not connected" 1 "$WD_RC"
+assert_contains "speedtest refusal reason" "$(cat "$ROOT/err")" "requires a connected verified tunnel"
+if [ -s "$MOCK_CURL_DIR/speedtest.log" ]; then fail "speedtest refused without curl call"; else pass "speedtest refused without curl call"; fi
+
+printf '\n--- diagnostic report masking / local-only ---\n'
+setup_running_stack
+seed_fresh_ok_state OK 1
+cat > "$LOG_DIR/client.log" <<'EOF'
+normal line 203.0.113.9
+loopback 127.0.0.1 stays
+mac aa:bb:cc:dd:ee:ff
+{"noticeType":"ClientAddress","address":"203.0.113.9:5555"}
+token=supersecret123 url=https://example.test/?token=abc&x=1
+Authorization: Bearer verysecret
+EOF
+_rpt_out="$ROOT/report/diag.txt"
+run_cli report --output "$_rpt_out"
+assert_rc "report exits 0" 0 "$WD_RC"
+if [ -f "$_rpt_out" ]; then pass "report file created"; else fail "report file created"; fi
+assert_file_mode "report file mode 600" "$_rpt_out" "-rw-------"
+assert_file_contains "report header local-only" "$_rpt_out" "Generated locally; not uploaded"
+assert_file_contains "report masks public IP" "$_rpt_out" "203.0.*.*"
+assert_file_contains "report preserves loopback" "$_rpt_out" "127.0.0.1"
+assert_file_contains "report masks MAC" "$_rpt_out" "xx:xx:xx:xx:xx:xx"
+if grep -F -q '203.0.113.9' "$_rpt_out"; then fail "report hides raw public IP"; else pass "report hides raw public IP"; fi
+if grep -F -q 'aa:bb:cc:dd:ee:ff' "$_rpt_out"; then fail "report hides raw MAC"; else pass "report hides raw MAC"; fi
+if grep -F -q 'ClientAddress' "$_rpt_out"; then fail "report drops ClientAddress lines"; else pass "report drops ClientAddress lines"; fi
+if grep -F -q 'supersecret123' "$_rpt_out" || grep -F -q 'verysecret' "$_rpt_out"; then
+    fail "report masks tokens/authorization"
+else
+    pass "report masks tokens/authorization"
+fi
+assert_no_ansi "report contains no ESC sequences" "$_rpt_out"
+run_cli report --output "$_rpt_out"
+assert_rc "report refuses existing output without --force" 1 "$WD_RC"
+run_cli report --output "$_rpt_out" --force
+assert_rc "report overwrites with --force" 0 "$WD_RC"
+
+finish_tests

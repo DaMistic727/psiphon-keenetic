@@ -1,0 +1,206 @@
+#!/bin/sh
+# shellcheck disable=SC2034
+# Local diagnostic report generation with sensitive-data masking.
+# Requires lib/ui.sh (ui_sanitize_stream) and backend variables/functions from
+# bin/psiphon; never performs network requests.
+
+report_mask_stream() {
+    _rms_sq=$(printf "'")
+    LC_ALL=C awk -v sq="$_rms_sq" '
+        function mask_ipv4(s,    out, m, o) {
+            out = ""
+            while (match(s, /[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?/)) {
+                m = substr(s, RSTART, RLENGTH)
+                out = out substr(s, 1, RSTART - 1)
+                if (m == "127.0.0.1") {
+                    out = out m
+                } else {
+                    split(m, o, ".")
+                    out = out o[1] "." o[2] ".*.*"
+                }
+                s = substr(s, RSTART + RLENGTH)
+            }
+            return out s
+        }
+        function mask_mac(s,    out, m) {
+            out = ""
+            while (match(s, /[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]/)) {
+                out = out substr(s, 1, RSTART - 1) "xx:xx:xx:xx:xx:xx"
+                s = substr(s, RSTART + RLENGTH)
+            }
+            return out s
+        }
+        function mask_ipv6_token(t,    n, parts, c) {
+            if (t == "::1" || t == "::") return t
+            if (index(t, ":") == 0) return t
+            if (t ~ /^[0-9]+:[0-9]+:[0-9]+$/) return t
+            if (t !~ /^[0-9A-Fa-f:]+$/) return t
+            c = gsub(/:/, ":", t)
+            if (c < 2) return t
+            n = split(t, parts, ":")
+            if (n >= 2 && parts[1] != "" && parts[2] != "") return parts[1] ":" parts[2] "::..."
+            if (parts[1] != "") return parts[1] "::..."
+            return "::..."
+        }
+        function mask_ipv6(s,    out, m, tok) {
+            out = ""
+            while (match(s, /[0-9A-Fa-f:]{4,}/)) {
+                m = substr(s, RSTART, RLENGTH)
+                tok = mask_ipv6_token(m)
+                out = out substr(s, 1, RSTART - 1) tok
+                s = substr(s, RSTART + RLENGTH)
+            }
+            return out s
+        }
+        function sep_pos(rest,    j, c) {
+            j = 1
+            while (j <= length(rest)) {
+                c = substr(rest, j, 1)
+                if (c == " " || c == "\"" || c == sq) { j++; continue }
+                if (c == ":" || c == "=") return j
+                return 0
+            }
+            return 0
+        }
+        function mask_kv(s, key,    low, idx, pre, rest, j, v, out) {
+            out = ""
+            low = tolower(s)
+            while ((idx = index(low, key)) > 0) {
+                pre = substr(s, 1, idx - 1)
+                rest = substr(s, idx + length(key))
+                j = sep_pos(rest)
+                if (j > 0) {
+                    j++
+                    while (j <= length(rest) && substr(rest, j, 1) == " ") j++
+                    v = j
+                    while (v <= length(rest) && substr(rest, v, 1) !~ /[ ,&;}\]"]/) v++
+                    if (v > j) {
+                        out = out pre key "=***"
+                        s = substr(rest, v)
+                        low = tolower(s)
+                        continue
+                    }
+                }
+                out = out pre key
+                s = substr(s, idx + length(key))
+                low = tolower(s)
+            }
+            return out s
+        }
+        {
+            line = $0
+            if (index(line, "ClientAddress") > 0) next
+            line = mask_mac(line)
+            line = mask_ipv4(line)
+            line = mask_ipv6(line)
+            low = tolower(line)
+            if (low ~ /"?(authorization|proxy-authorization)"?[ ]*:/) {
+                sub(/:.*/, ": ***", line)
+            }
+            line = mask_kv(line, "token")
+            line = mask_kv(line, "password")
+            line = mask_kv(line, "secret")
+            line = mask_kv(line, "key")
+            print line
+        }
+    '
+}
+
+report_sanitize_mask() {
+    if [ "${UI_INITIALIZED:-0}" = 1 ]; then
+        ui_sanitize_stream | report_mask_stream
+    else
+        report_mask_stream
+    fi
+}
+
+report_emit_section() {
+    _res_title=$1
+    printf '%s\n' "== $_res_title =="
+}
+
+# Usage: report_generate OUTPUT_FILE FORCE(0|1)
+report_generate() {
+    _rg_out=$1
+    _rg_force=${2:-0}
+    if [ -z "$_rg_out" ]; then
+        echo "psiphon: report output path is required" >&2
+        return 1
+    fi
+    case "$_rg_out" in
+        *'
+'*|*"$CR"*) echo "psiphon: invalid report output path" >&2; return 1 ;;
+    esac
+    if [ -e "$_rg_out" ] && [ "$_rg_force" != 1 ]; then
+        echo "psiphon: report already exists: $_rg_out" >&2
+        return 1
+    fi
+    _rg_dir=${_rg_out%/*}
+    if [ "$_rg_dir" = "$_rg_out" ]; then
+        _rg_dir=.
+    fi
+    if ! (umask 077; mkdir -p "$_rg_dir") 2>/dev/null; then
+        echo "psiphon: cannot create report directory: $_rg_dir" >&2
+        return 1
+    fi
+    _rg_tmp="${_rg_out}.tmp.$$"
+    if ! (umask 077; : > "$_rg_tmp") 2>/dev/null; then
+        echo "psiphon: cannot write report file: $_rg_out" >&2
+        return 1
+    fi
+    REPORT_TMP="$_rg_tmp"
+    {
+        printf 'psiphon-keenetic diagnostic report\n'
+        printf 'Generated locally; not uploaded to any service.\n'
+        printf 'UTC generated: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
+        printf '\n'
+
+        report_emit_section "version"
+        if read_installed_version 2>/dev/null; then
+            printf 'installed=%s\n' "$CLI_INSTALLED_VER"
+        fi
+        load_settings 2>/dev/null || true
+        printf 'config.valid=%s\n' "$(settings_validation_check >/dev/null 2>&1 && printf 1 || printf 0)"
+        printf '\n'
+
+        report_emit_section "status"
+        _rg_status=$(compute_status 2>/dev/null || true; compute_status_extras 2>/dev/null || true; print_status_kv 2>/dev/null || true)
+        printf '%s\n' "$_rg_status" | report_sanitize_mask
+        printf '\n'
+
+        report_emit_section "settings"
+        _rg_schema=$(load_settings 2>/dev/null || true; config_schema_print 2>/dev/null || true)
+        printf '%s\n' "$_rg_schema" | report_sanitize_mask
+        printf '\n'
+
+        report_emit_section "doctor"
+        _rg_doctor=$(do_doctor 2>&1 || true)
+        printf '%s\n' "$_rg_doctor" | report_sanitize_mask
+        printf '\n'
+
+        report_emit_section "logs"
+        for _rg_lf in "$CLIENT_LOG" "$SUPERVISOR_LOG" "$WATCHDOG_LOG"; do
+            printf -- '-- %s (last 100 lines) --\n' "$_rg_lf"
+            if [ -r "$_rg_lf" ]; then
+                tail -n 100 "$_rg_lf" 2>/dev/null | report_sanitize_mask
+            else
+                printf '(missing)\n'
+            fi
+        done
+    } > "$_rg_tmp" 2>/dev/null || {
+        rm -f "$_rg_tmp" 2>/dev/null || true
+        REPORT_TMP=""
+        echo "psiphon: failed to write report" >&2
+        return 1
+    }
+    chmod 600 "$_rg_tmp" 2>/dev/null || true
+    if ! mv -f "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+        rm -f "$_rg_tmp" 2>/dev/null || true
+        REPORT_TMP=""
+        echo "psiphon: cannot install report file: $_rg_out" >&2
+        return 1
+    fi
+    REPORT_TMP=""
+    printf 'psiphon: report saved to %s\n' "$_rg_out"
+    return 0
+}

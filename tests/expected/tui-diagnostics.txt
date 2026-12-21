@@ -1,0 +1,14 @@
+╭─ Diagnostics ─────────────────────────────╮
+│ Status       ● Connected                  │
+│ Last check   8 s ago                      │
+│ Listener     127.0.0.1:10810 (loopback)   │
+╰───────────────────────────────────────────╯
+
+  1  Connection check
+  2  Speed test
+  3  Logs
+  4  System diagnostics
+  5  Export diagnostic report
+  6  Back
+
+  ❯ Select action: 

@@ -398,6 +398,8 @@ install_script() {
 install_production_files() {
     mkdir -p "$PREFIX/bin" "$PREFIX/sbin" "$PREFIX/etc/init.d" "$PREFIX/etc/psiphon" \
         "$PREFIX/var/lib/psiphon/data"
+    mkdir -p "$ROOT/lib"
+    cp "$REPO_DIR"/lib/*.sh "$ROOT/lib/" 2>/dev/null || true
     install_script "$REPO_DIR/bin/psiphon" "$PREFIX/bin/psiphon"
     install_script "$REPO_DIR/etc/init.d/S99psiphon" "$PREFIX/etc/init.d/S99psiphon"
     install_script "$REPO_DIR/sbin/psiphon-run" "$PREFIX/sbin/psiphon-run"
@@ -427,6 +429,7 @@ install_mock_core() {
 
 export_test_env() {
     export PSIPHON_ROOT="$ROOT"
+    export PSIPHON_LIB_DIR="$ROOT/lib"
     export PSIPHON_NET_TCP_FILE="$ROOT/net_tcp"
     export PATH="$ROOT/mockcurl:$BASE_PATH"
     export MOCK_CURL_DIR="$ROOT/mockcurl"

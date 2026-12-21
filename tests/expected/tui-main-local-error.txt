@@ -1,0 +1,25 @@
+ psiphon-keenetic                      v0.2.0
+
+╭─ Connection ──────────────────────────────╮
+│ Status       × Local error                │
+│ Region       Requested NL                 │
+│ Exit IP      —                            │
+│ SOCKS5       127.0.0.1:10810              │
+│ Uptime       10s                          │
+│ Reason       TLS error (curl-rc-60)       │
+│ Action       Run System diagnostics (4)   │
+╰───────────────────────────────────────────╯
+╭─ System ──────────────────────────────────╮
+│ Memory RSS   —                            │
+│ Watchdog     ✓ Active                     │
+╰───────────────────────────────────────────╯
+
+  1  Connection
+  2  Settings
+  3  Diagnostics
+  4  Update
+  5  Uninstall
+
+  0  Exit
+
+  ❯ Select action: 

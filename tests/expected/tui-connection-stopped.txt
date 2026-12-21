@@ -1,0 +1,12 @@
+╭─ Connection ──────────────────────────────╮
+│ Status       ○ Stopped                    │
+│ Region       Auto                         │
+│ Exit IP      —                            │
+╰───────────────────────────────────────────╯
+
+  1  Start
+  2  Reconnect
+  3  Select region
+  4  Back
+
+  ❯ Select action: 

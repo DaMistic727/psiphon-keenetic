@@ -12,7 +12,7 @@ TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 . "$TESTS_DIR/lib_p3.sh"
 
-PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh tools/sync-ui.sh"
 WORKFLOW_FILES=".github/workflows/build-psiphon.yml"
 
 REL_TESTS=""
@@ -147,7 +147,8 @@ audit_paths() {
 }
 
 printf '\n--- forbidden bashisms and non-POSIX tools (production + install.sh) ---\n'
-audit_paths "production: no bash [[ ]]" '\[\[|\]\]' $PROD_FILES
+audit_paths "production: no bash [[ ]]" \
+    '(^|[[:space:];|&])\[\[([[:space:]]|\$)|[[:space:]]\]\]([[:space:];|&)]|$)' $PROD_FILES
 audit_paths "production: no local keyword" \
     '(^|[^A-Za-z0-9_])local[[:space:]]+[A-Za-z_]' $PROD_FILES
 audit_paths "production: no process substitution" '[<>]\(' $PROD_FILES
@@ -195,7 +196,8 @@ p3_audit_no_private_base "/bin/dash" \
     "tests: do not hardcode a /bin/dash runtime dependency"
 
 printf '\n--- forbidden bashisms and tools in workflow shell blocks ---\n'
-audit_paths "workflow: no bash [[ ]]" '\[\[|\]\]' $WORKFLOW_FILES
+audit_paths "workflow: no bash [[ ]]" \
+    '(^|[[:space:];|&])\[\[([[:space:]]|\$)|[[:space:]]\]\]([[:space:];|&)]|$)' $WORKFLOW_FILES
 audit_paths "workflow: no local keyword" \
     '(^|[^A-Za-z0-9_])local[[:space:]]+[A-Za-z_]' $WORKFLOW_FILES
 audit_paths "workflow: no process substitution" '[<>]\(' $WORKFLOW_FILES

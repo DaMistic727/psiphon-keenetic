@@ -197,6 +197,8 @@ p3_build_archive() {
         "$_pba_root/etc/psiphon"
 
     cp "$REPO_DIR/bin/psiphon" "$_pba_root/bin/psiphon" || return 1
+    mkdir -p "$_pba_root/lib" || return 1
+    cp "$REPO_DIR"/lib/*.sh "$_pba_root/lib/" || return 1
     for _pba_s in psiphon-run psiphon-supervisor psiphon-watchdog psiphon-watchdogd; do
         cp "$REPO_DIR/sbin/$_pba_s" "$_pba_root/sbin/$_pba_s" || return 1
     done
@@ -239,6 +241,7 @@ p3_build_archive() {
 
     chmod 644 "$_pba_root/etc/psiphon/settings.conf" \
         "$_pba_root/etc/psiphon/psiphon.config.in" \
+        "$_pba_root"/lib/*.sh \
         "$_pba_root/LICENSE" "$_pba_root/VERSION" "$_pba_root/manifest"
     chmod 755 "$_pba_root/bin/psiphon" "$_pba_root/sbin/psiphon-run" \
         "$_pba_root/sbin/psiphon-supervisor" "$_pba_root/sbin/psiphon-watchdog" \
@@ -430,6 +433,12 @@ p3_assert_active_layout() {
         fi
     done
     for _paal_rel in \
+        lib/ui.sh \
+        lib/i18n.sh \
+        lib/countries.sh \
+        lib/tui.sh \
+        lib/report.sh \
+        lib/speedtest.sh \
         etc/psiphon/settings.conf \
         etc/psiphon/psiphon.config.in \
         LICENSE \

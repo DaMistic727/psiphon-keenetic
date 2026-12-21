@@ -1,0 +1,29 @@
+╭─ Edit · SOCKS5 port ──────────────────────╮
+│ Key          SOCKS_PORT                   │
+│ Current      10810                        │
+│ Allowed      1..65535                     │
+│ Default      10810                        │
+│ Applies      Restart service              │
+╰───────────────────────────────────────────╯
+
+╭─ Diagnostic report ───────────────────────╮
+│ Output       Local file only              │
+│ Privacy      IPs, MAC, tokens masked      │
+│ Upload       Never                        │
+│ Reason       wan-probe-failed (Upstream   │
+│              network unavailable)         │
+╰───────────────────────────────────────────╯
+
+  ✓ Saved
+  ! Restart required
+  × Operation failed
+  · Local file only
+
+  1  SOCKS5 port  10810
+  2  Watchdog  Enabled
+
+  [━━━━━━━━━━──────────────] 42%
+  [━━━━━━━━━━━━━━━━━━━━━━━━] 100%
+
+uptime: 2h 14m 08s | 1m 08s | 8s
+mib: 48.2 MiB | bytes: 5.0 MiB

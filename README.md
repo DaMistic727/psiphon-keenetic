@@ -42,8 +42,10 @@ psiphon check
 ## Основные команды
 
 ```sh
+psiphon menu                # интерактивное меню TUI (или psiphon без аргументов в TTY)
 psiphon status              # состояние сервиса, туннеля, памяти, watchdog
 psiphon status --json       # то же в стабильном JSON (schema_version=1)
+psiphon status --kv         # построчный key=value для TUI (docs/status-kv.md)
 psiphon status --strict     # exit 0 только при подтверждённом CONNECTED
 psiphon check               # ручная проверка туннеля (без ротации)
 psiphon check --rotate      # проверка с разрешённой ротацией при отказе
@@ -56,6 +58,13 @@ psiphon logs 50             # последние 50 строк логов кли
 psiphon watchdog on|off     # включить/выключить фоновый watchdog
 psiphon watchdog once       # один цикл watchdog (для cron)
 psiphon doctor              # диагностика окружения, памяти, конфига, процессов
+psiphon speedtest --size 5  # HTTPS-тест через локальный SOCKS5 (TTFB + скорость)
+psiphon report --output /tmp/report.txt  # локальный отчёт с маскированием
+psiphon regions             # подтверждённые регионы Psiphon Core (свежесть/generation)
+psiphon config schema       # параметры, диапазоны, значения по умолчанию
+psiphon config set KEY VAL  # валидированное атомарное изменение настройки
+psiphon autostart status    # автозапуск через Entware rc.unslung (on|off)
+psiphon export socks5       # socks5|http|sing-box|xray
 psiphon update --check      # проверить наличие обновления без установки
 psiphon update              # обновиться до последнего релиза
 psiphon rollback            # вернуться к предыдущей рабочей версии
@@ -64,6 +73,18 @@ psiphon uninstall           # то же самое; --keep-config сохрани
 ```
 
 *Если команда `psiphon` не найдена, используйте полный путь `/opt/bin/psiphon` или добавьте `/opt/bin` в `PATH`.*
+
+### TUI
+
+`psiphon menu` (или `psiphon` без аргументов в интерактивном терминале) открывает
+минималистичное меню: `Connection`, `Settings`, `Diagnostics`, `Update`,
+`Uninstall`. Переменные окружения: `PSIPHON_TUI_ALTSCREEN=0` отключает
+alternate screen, `PSIPHON_PLAIN=1` — управляющие последовательности,
+`NO_COLOR=1` — цвета (рамки остаются), `PSIPHON_ASCII=1` — ASCII-глифы,
+`PSIPHON_LANG=ru` — русский язык. Машинный формат `status --kv` описан в
+`docs/status-kv.md`. TUI не выполняет сетевых запросов при навигации: только
+явные действия (check, speedtest, update --check/update, region/rotate) и
+существующий watchdog обращаются к сети.
 
 ### Состояния сервиса и туннеля
 

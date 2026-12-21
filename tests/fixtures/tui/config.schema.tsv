@@ -1,0 +1,23 @@
+SOCKS_PORT	10810	10810	1..65535	restart-service	1
+HTTP_ENABLED	0	0	0|1	restart-service	1
+HTTP_PORT	8080	8080	1..65535	restart-service	1
+SSH_CHANNEL_WINDOW	32	32	1..128	restart-service	1
+GOMEMLIMIT	64MiB	64MiB	off or N[B|KiB|MiB|GiB|TiB]	restart-service	1
+WATCHDOG_ENABLED	1	1	0|1	watchdog-immediate	1
+WATCHDOG_MODE	daemon	daemon	daemon|cron	watchdog-immediate	1
+WATCHDOG_PROFILE	lite	lite	lite|google	next-check	1
+CHECK_INTERVAL_SEC	300	300	1..86400	next-check	1
+RETRY_INTERVAL_SEC	60	60	1..86400	next-check	1
+STARTUP_GRACE_SEC	90	90	1..3600	next-check	1
+DENY_REGIONS	RU BY IR SY CU KP CN VE	RU BY IR SY CU KP CN VE	space-separated CC or empty	next-check	1
+FAIL_THRESHOLD	2	2	1..10	next-check	1
+BULK_TEST_MB	0	0	0..32	next-check	1
+MIN_THROUGHPUT_KBPS	800	800	1..1000000	next-check	1
+GOOGLE_CHECK_INTERVAL_SEC	3600	3600	0..86400	next-check	1
+ROTATE_TIMEOUT_SEC	20	20	1..300	next-check	1
+TUNNEL_READY_TIMEOUT_SEC	90	90	1..300	next-check	1
+POST_ROTATE_POLL_SEC	3	3	1..30	next-check	1
+MAX_ROTATIONS_PER_HOUR	6	6	0..100	next-check	1
+LOG_MAX_KB	256	256	1..1048576	next-rotation	1
+LOG_KEEP_KB	128	128	1..1048576	next-rotation	1
+AUTOSTART_ENABLED	1	1	0|1	boot-only	1

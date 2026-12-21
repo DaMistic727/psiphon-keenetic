@@ -9,7 +9,7 @@
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 
-PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh tools/sync-ui.sh"
 
 SYNTAX_SH="$TEST_SHELL_BIN"
 pass "syntax check shell available ($SYNTAX_SH)"
@@ -88,7 +88,7 @@ audit_no_match() {
 }
 
 printf '\n--- POSIX/BusyBox forbidden constructs (production) ---\n'
-audit_no_match "no bash [[ ]] tests" '\[\[|\]\]' $PROD_FILES
+audit_no_match "no bash [[ ]] tests" '(^|[[:space:];|&])\[\[([[:space:]]|\$)|' '[[:space:]]\]\]([[:space:];|&)]|$)' $PROD_FILES
 audit_no_match "no POSIX-incompatible local keyword" \
     '(^|[^A-Za-z0-9_])local[[:space:]]+[A-Za-z_]' $PROD_FILES
 audit_no_match "no process substitution" '[<>]\(' $PROD_FILES
@@ -105,7 +105,24 @@ audit_no_match "no GNU-only grep flags (-P/-r/-R/-o)" \
 audit_no_match "settings files are never sourced" \
     '^[[:space:]]*(source[[:space:]]|\.[[:space:]])[^)]*SETTINGS' $PROD_FILES
 # The pattern above is narrow; also assert there is no bare dot-command anywhere.
-audit_no_match "no dot-command source lines" '^[[:space:]]*\.[[:space:]]' $PROD_FILES
+# Only bin/psiphon may source the trusted local UI modules; settings and all
+# other dot-command sources remain forbidden.
+_dot_bad=""
+for _f in $PROD_FILES; do
+    awk '!/^[[:space:]]*#/ && /^[[:space:]]*\.[[:space:]]/ { print FNR ":" $0 }' \
+        "$REPO_DIR/$_f" > "$ROOT/audit.dot"
+    while IFS= read -r _dot_line || [ -n "$_dot_line" ]; do
+        case "$_f:$_dot_line" in
+            bin/psiphon:*'. "$CLI_LIB_DIR/'*) ;;
+            *) _dot_bad="$_dot_bad $_f:$_dot_line" ;;
+        esac
+    done < "$ROOT/audit.dot"
+done
+if [ -z "$_dot_bad" ]; then
+    pass "only trusted UI modules are sourced (no other dot-command sources)"
+else
+    fail "unexpected dot-command source ($_dot_bad)"
+fi
 audit_no_match "no eval of settings" \
     '(^|[^A-Za-z0-9_])eval[[:space:]]' $PROD_FILES
 

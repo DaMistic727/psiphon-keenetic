@@ -1,6 +1,7 @@
 #!/bin/sh
 # shellcheck disable=SC2034  # all Phase 2 settings keys are parsed as data
 # shellcheck disable=SC2329  # ops_lock_release is invoked via trap
+# shellcheck disable=SC1090,SC1091  # trusted local lib modules are resolved at runtime
 # /opt/bin/psiphon - control CLI for the native Psiphon service.
 #
 #   psiphon start|stop|restart|status|rotate
@@ -76,6 +77,9 @@ TRANSACTION_FILE="$LIB_DIR/.transaction"
 SETTINGS_SNAPSHOT_FILE="$LIB_DIR/.settings.prev"
 UPDATE_TMP_DIR=""
 CLI_CURL_PID=""
+REPORT_TMP=""
+SPEEDTEST_TMP_DIR=""
+LOGS_FOLLOW_TMP=""
 STATUS_STATE="UNKNOWN"
 STATUS_SERVICE_RUNNING=0
 STATUS_SERVICE_PID=""
@@ -102,6 +106,19 @@ STATUS_LAST_ERROR=""
 STATUS_RSS_KB=""
 STATUS_LISTEN_STATE="unknown"
 STATUS_NEXT_HINT="psiphon status"
+STATUS_SUP_UPTIME=""
+STATUS_CLI_UPTIME=""
+STATUS_AGE_SEC=""
+STATUS_DAEMON_RUNNING=0
+STATUS_DAEMON_PID=""
+STATUS_VERSION_PROJECT="unknown"
+STATUS_VERSION_INSTALLED=""
+STATUS_VERSION_PREVIOUS=""
+STATUS_ROLLBACK_AVAILABLE=0
+STATUS_ERROR_CLASS="none"
+STATUS_CONFIG_VALID=1
+STATUS_AUTOSTART_ENABLED=1
+STATUS_HTTP_ENABLED=0
 
 REAL_PREFIX="$PREFIX"
 if [ -d "$PREFIX" ]; then
@@ -124,7 +141,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon {start|stop|restart|status [--json] [--strict]|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|doctor}"
+    echo "usage: psiphon {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|doctor|config|autostart|export|regions|report|speedtest|menu}"
 }
 
 read_pid() {
@@ -691,6 +708,7 @@ load_settings() {
     MAX_ROTATIONS_PER_HOUR="6"
     LOG_MAX_KB="256"
     LOG_KEEP_KB="128"
+    AUTOSTART_ENABLED="1"
 
     [ -r "$SETTINGS" ] || return 1
     _ls_line=""
@@ -738,6 +756,7 @@ load_settings() {
             MAX_ROTATIONS_PER_HOUR) MAX_ROTATIONS_PER_HOUR="$_ls_val" ;;
             LOG_MAX_KB) LOG_MAX_KB="$_ls_val" ;;
             LOG_KEEP_KB) LOG_KEEP_KB="$_ls_val" ;;
+            AUTOSTART_ENABLED) AUTOSTART_ENABLED="$_ls_val" ;;
             *) ;;
         esac
     done < "$SETTINGS"
@@ -1169,36 +1188,252 @@ compute_status() {
     return 0
 }
 
-print_status_json() {
-    _psj_now="$(date +%s)"
-    _psj_sup_uptime=""
+kv_escape() {
+    _kve_s=${1:-}
+    _kve_o=""
+    _kve_bs=$(printf '\134')
+    _kve_lf=$(printf '\n')
+    _kve_tab=$(printf '\t')
+    while [ -n "$_kve_s" ]; do
+        _kve_c=${_kve_s%"${_kve_s#?}"}
+        _kve_s=${_kve_s#?}
+        if [ "$_kve_c" = "$_kve_bs" ]; then
+            _kve_o="${_kve_o}${_kve_bs}${_kve_bs}"
+        elif [ "$_kve_c" = "$_kve_lf" ]; then
+            _kve_o="${_kve_o}${_kve_bs}n"
+        elif [ "$_kve_c" = "$CR" ]; then
+            _kve_o="${_kve_o}${_kve_bs}r"
+        elif [ "$_kve_c" = "$_kve_tab" ]; then
+            _kve_o="${_kve_o}${_kve_bs}t"
+        else
+            case "$_kve_c" in
+                [[:cntrl:]]*) ;;
+                *) _kve_o="${_kve_o}${_kve_c}" ;;
+            esac
+        fi
+    done
+    KV_VALUE=$_kve_o
+}
+
+kv_emit() {
+    kv_escape "${2:-}"
+    printf '%s=%s\n' "$1" "$KV_VALUE"
+}
+
+# Silent settings validation used by status --kv and config set.
+# Sets SETTINGS_VALIDATION_ERROR and returns 1 on the first invalid value.
+settings_validation_check() {
+    SETTINGS_VALIDATION_ERROR=""
+    _svc_bad=0
+    _svc_err=""
+    _svc_check_region() {
+        _scr_v=$1
+        _scr_name=$2
+        if [ -n "$_scr_v" ]; then
+            case "$_scr_v" in
+                [A-Z][A-Z]) ;;
+                *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_scr_name must be empty or two uppercase letters" ;;
+            esac
+        fi
+    }
+    _svc_check_region "$EGRESS_REGION" EGRESS_REGION
+    _svc_check_region "$DEVICE_REGION" DEVICE_REGION
+    valid_port_value "$SOCKS_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid SOCKS_PORT"; }
+    case "$HTTP_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="HTTP_ENABLED must be 0 or 1" ;; esac
+    valid_port_value "$HTTP_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid HTTP_PORT"; }
+    if [ "$HTTP_ENABLED" = 1 ] && [ "$SOCKS_PORT" = "$HTTP_PORT" ]; then
+        _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SOCKS_PORT and HTTP_PORT must differ"
+    fi
+    case "$SSH_CHANNEL_WINDOW" in ''|*[!0-9]*|0*) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid SSH_CHANNEL_WINDOW" ;; *)
+        [ "$SSH_CHANNEL_WINDOW" -ge 1 ] 2>/dev/null && [ "$SSH_CHANNEL_WINDOW" -le 128 ] 2>/dev/null || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SSH_CHANNEL_WINDOW must be 1..128"; } ;;
+    esac
+    if [ "$GOMEMLIMIT" != "off" ]; then
+        printf '%s\n' "$GOMEMLIMIT" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$' || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid GOMEMLIMIT"; }
+    fi
+    case "$WATCHDOG_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
+    case "$WATCHDOG_MODE" in daemon|cron) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_MODE must be daemon or cron" ;; esac
+    case "$WATCHDOG_PROFILE" in lite|google) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_PROFILE must be lite or google" ;; esac
+    case "$AUTOSTART_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
+    for _svc_kv in \
+        "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
+        "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
+        "STARTUP_GRACE_SEC:$STARTUP_GRACE_SEC:1:3600" \
+        "FAIL_THRESHOLD:$FAIL_THRESHOLD:1:10" \
+        "BULK_TEST_MB:$BULK_TEST_MB:0:32" \
+        "MIN_THROUGHPUT_KBPS:$MIN_THROUGHPUT_KBPS:1:1000000" \
+        "GOOGLE_CHECK_INTERVAL_SEC:$GOOGLE_CHECK_INTERVAL_SEC:0:86400" \
+        "ROTATE_TIMEOUT_SEC:$ROTATE_TIMEOUT_SEC:1:300" \
+        "TUNNEL_READY_TIMEOUT_SEC:$TUNNEL_READY_TIMEOUT_SEC:1:300" \
+        "POST_ROTATE_POLL_SEC:$POST_ROTATE_POLL_SEC:1:30" \
+        "MAX_ROTATIONS_PER_HOUR:$MAX_ROTATIONS_PER_HOUR:0:100" \
+        "LOG_MAX_KB:$LOG_MAX_KB:1:1048576" \
+        "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576"
+    do
+        _svc_k=${_svc_kv%%:*}
+        _svc_rest=${_svc_kv#*:}
+        _svc_v=${_svc_rest%%:*}
+        _svc_mm=${_svc_rest#*:}
+        _svc_min=${_svc_mm%%:*}
+        _svc_max=${_svc_mm#*:}
+        case "$_svc_v" in
+            ''|*[!0-9]*) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be an integer" ;;
+            *)
+                [ "$_svc_v" -ge "$_svc_min" ] 2>/dev/null && [ "$_svc_v" -le "$_svc_max" ] 2>/dev/null || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be $_svc_min..$_svc_max"; } ;;
+        esac
+    done
+    if [ "$_svc_bad" = 0 ]; then
+        case "$LOG_MAX_KB:$LOG_KEEP_KB" in
+            *[!0-9:]*) ;;
+            *) if [ "$LOG_MAX_KB" -gt 0 ] 2>/dev/null && [ "$LOG_KEEP_KB" -gt "$LOG_MAX_KB" ] 2>/dev/null; then
+                _svc_bad=1; _svc_err="LOG_KEEP_KB must be <= LOG_MAX_KB"
+            fi ;;
+        esac
+    fi
+    SETTINGS_VALIDATION_ERROR=$_svc_err
+    [ "$_svc_bad" = 0 ]
+}
+
+compute_status_extras() {
+    _cse_now=$(date +%s)
+    STATUS_SUP_UPTIME=""
     if [ "$STATUS_SERVICE_RUNNING" = 1 ]; then
-        _psj_sup_uptime="$(uptime_seconds_for_pid "$STATUS_SERVICE_PID" "$STATUS_STARTED")"
+        STATUS_SUP_UPTIME="$(uptime_seconds_for_pid "$STATUS_SERVICE_PID" "$STATUS_STARTED")"
     fi
-    _psj_cli_uptime=""
+    STATUS_CLI_UPTIME=""
     if [ "$STATUS_CLIENT_RUNNING" = 1 ]; then
-        _psj_cli_uptime="$(uptime_seconds_for_pid "$STATUS_CLIENT_PID" "$STATUS_CLIENT_STARTED")"
+        STATUS_CLI_UPTIME="$(uptime_seconds_for_pid "$STATUS_CLIENT_PID" "$STATUS_CLIENT_STARTED")"
     fi
-    _psj_age="null"
+    STATUS_AGE_SEC=""
     if [ "$STATUS_LAST_CHECK" -gt 0 ] 2>/dev/null; then
-        _psj_age=$((_psj_now - STATUS_LAST_CHECK))
-        [ "$_psj_age" -ge 0 ] 2>/dev/null || _psj_age=0
+        STATUS_AGE_SEC=$((_cse_now - STATUS_LAST_CHECK))
+        [ "$STATUS_AGE_SEC" -ge 0 ] 2>/dev/null || STATUS_AGE_SEC=0
     fi
-    _psj_daemon_running=0
-    _psj_daemon_pid=""
+    STATUS_DAEMON_RUNNING=0
+    STATUS_DAEMON_PID=""
     if daemon_live_pid; then
-        _psj_daemon_running=1
-        _psj_daemon_pid=$WD_PID
+        STATUS_DAEMON_RUNNING=1
+        STATUS_DAEMON_PID=$WD_PID
     fi
-    _psj_ver=""
+    STATUS_VERSION_INSTALLED=""
     if read_installed_version; then
-        _psj_ver="$CLI_INSTALLED_VER"
+        STATUS_VERSION_INSTALLED="$CLI_INSTALLED_VER"
     fi
-    _psj_mf_dir=""
-    if [ -n "$_psj_ver" ]; then
-        _psj_mf_dir="$LIB_DIR/$_psj_ver/manifest"
+    STATUS_VERSION_PROJECT="unknown"
+    if [ -n "$STATUS_VERSION_INSTALLED" ] && [ -r "$LIB_DIR/$STATUS_VERSION_INSTALLED/manifest" ]; then
+        read_manifest_fields "$LIB_DIR/$STATUS_VERSION_INSTALLED/manifest" 2>/dev/null || true
+        [ -n "$DOC_MF_PKG" ] && STATUS_VERSION_PROJECT="$DOC_MF_PKG"
     fi
-    read_manifest_fields "$_psj_mf_dir" 2>/dev/null || true
+    if [ "$STATUS_VERSION_PROJECT" = "unknown" ] && [ -n "$STATUS_VERSION_INSTALLED" ] && [ -r "$LIB_DIR/$STATUS_VERSION_INSTALLED/VERSION" ]; then
+        IFS= read -r STATUS_VERSION_PROJECT < "$LIB_DIR/$STATUS_VERSION_INSTALLED/VERSION" || true
+        STATUS_VERSION_PROJECT="${STATUS_VERSION_PROJECT%"$CR"}"
+    fi
+    STATUS_VERSION_PREVIOUS=""
+    STATUS_ROLLBACK_AVAILABLE=0
+    if [ -d "$LIB_DIR" ]; then
+        for _cse_dir in "$LIB_DIR"/*; do
+            [ -d "$_cse_dir" ] || continue
+            _cse_ver=${_cse_dir##*/}
+            case "$_cse_ver" in .*|current) continue ;; esac
+            [ "$_cse_ver" = "$STATUS_VERSION_INSTALLED" ] && continue
+            if valid_package_version "$_cse_ver" && [ -f "$_cse_dir/manifest" ] && [ -f "$_cse_dir/bin/psiphon" ]; then
+                STATUS_VERSION_PREVIOUS="$_cse_ver"
+                STATUS_ROLLBACK_AVAILABLE=1
+                break
+            fi
+        done
+    fi
+    STATUS_ERROR_CLASS="$(file_value "$CORE_STATE_FILE" last_error_class)"
+    [ -n "$STATUS_ERROR_CLASS" ] || STATUS_ERROR_CLASS="none"
+    _cse_ls_rc=0
+    load_settings 2>/dev/null || _cse_ls_rc=$?
+    STATUS_AUTOSTART_ENABLED="${AUTOSTART_ENABLED:-1}"
+    STATUS_HTTP_ENABLED="${HTTP_ENABLED:-0}"
+    if [ "$_cse_ls_rc" = 0 ] && [ -r "$SETTINGS" ] && settings_validation_check; then
+        STATUS_CONFIG_VALID=1
+    else
+        STATUS_CONFIG_VALID=0
+    fi
+    return 0
+}
+
+print_status_kv() {
+    _pskv_bool() { if [ "$1" = 1 ]; then printf '1'; else printf '0'; fi; }
+    _pskv_port=""
+    if valid_port_value "$SOCKS_PORT"; then _pskv_port=$SOCKS_PORT; fi
+    kv_emit state "$STATUS_STATE"
+    kv_emit strict_ok "$([ "$STATUS_STATE" = CONNECTED ] && printf 1 || printf 0)"
+    kv_emit service.running "$(_pskv_bool "$STATUS_SERVICE_RUNNING")"
+    kv_emit service.pid "$STATUS_SERVICE_PID"
+    kv_emit service.state "${STATUS_SERVICE_STATE:-none}"
+    kv_emit service.uptime_sec "$STATUS_SUP_UPTIME"
+    kv_emit service.restarts "$STATUS_RESTARTS"
+    kv_emit service.last_exit "$STATUS_LAST_EXIT"
+    kv_emit service.backoff_sec "$STATUS_BACKOFF"
+    kv_emit client.running "$(_pskv_bool "$STATUS_CLIENT_RUNNING")"
+    kv_emit client.pid "$STATUS_CLIENT_PID"
+    kv_emit client.generation "$STATUS_GENERATION"
+    kv_emit client.uptime_sec "$STATUS_CLI_UPTIME"
+    kv_emit tunnel.verified "$(_pskv_bool "$STATUS_TUNNEL_VERIFIED")"
+    kv_emit tunnel.fresh "$(_pskv_bool "$STATUS_TUNNEL_FRESH")"
+    _pskv_stale=1
+    [ "$STATUS_TUNNEL_FRESH" = 1 ] && _pskv_stale=0
+    kv_emit tunnel.stale "$_pskv_stale"
+    kv_emit tunnel.exit_ip "$STATUS_EXIT_IP"
+    kv_emit tunnel.country "$STATUS_COUNTRY"
+    kv_emit tunnel.generation "$STATUS_GENERATION"
+    kv_emit tunnel.last_check "$STATUS_LAST_CHECK"
+    kv_emit tunnel.last_success "$STATUS_LAST_SUCCESS"
+    kv_emit tunnel.age_sec "$STATUS_AGE_SEC"
+    kv_emit tunnel.last_result "${STATUS_CORE_RESULT:-unknown}"
+    kv_emit tunnel.last_reason "${STATUS_CORE_REASON:--}"
+    kv_emit tunnel.error_class "$STATUS_ERROR_CLASS"
+    kv_emit listener.port "$_pskv_port"
+    kv_emit listener.state "$STATUS_LISTEN_STATE"
+    kv_emit watchdog.enabled "$(_pskv_bool "$WATCHDOG_ENABLED")"
+    kv_emit watchdog.mode "$WATCHDOG_MODE"
+    kv_emit watchdog.profile "$WATCHDOG_PROFILE"
+    kv_emit watchdog.daemon_running "$(_pskv_bool "$STATUS_DAEMON_RUNNING")"
+    kv_emit watchdog.daemon_pid "$STATUS_DAEMON_PID"
+    kv_emit watchdog.core_state "${STATUS_CORE_STATE:-unknown}"
+    kv_emit watchdog.check_interval_sec "$CHECK_INTERVAL_SEC"
+    kv_emit watchdog.retry_interval_sec "$RETRY_INTERVAL_SEC"
+    kv_emit region.requested "$EGRESS_REGION"
+    kv_emit region.device "$DEVICE_REGION"
+    kv_emit version.project "$STATUS_VERSION_PROJECT"
+    kv_emit version.installed "$STATUS_VERSION_INSTALLED"
+    kv_emit version.previous "$STATUS_VERSION_PREVIOUS"
+    kv_emit version.rollback_available "$(_pskv_bool "$STATUS_ROLLBACK_AVAILABLE")"
+    kv_emit version.upstream_tag "${DOC_MF_UPSTREAM_TAG:-}"
+    kv_emit version.upstream_rev "${DOC_MF_UPSTREAM_REV:-}"
+    kv_emit version.upstream_sha "${DOC_MF_UPSTREAM_SHA:-}"
+    kv_emit version.go_version "${DOC_MF_GO_VERSION:-}"
+    kv_emit version.arch "${DOC_MF_ARCH:-}"
+    kv_emit memory.gomemlimit "$GOMEMLIMIT"
+    kv_emit memory.gogc 50
+    kv_emit memory.rss_kb "$STATUS_RSS_KB"
+    kv_emit logs.client_bytes "$(log_size_bytes "$CLIENT_LOG")"
+    kv_emit logs.supervisor_bytes "$(log_size_bytes "$SUPERVISOR_LOG")"
+    kv_emit logs.watchdog_bytes "$(log_size_bytes "$WATCHDOG_LOG")"
+    kv_emit last_error "$STATUS_LAST_ERROR"
+    kv_emit next_command "$STATUS_NEXT_HINT"
+    kv_emit autostart.enabled "${STATUS_AUTOSTART_ENABLED:-1}"
+    kv_emit http.enabled "${STATUS_HTTP_ENABLED:-0}"
+    kv_emit config.valid "$(_pskv_bool "$STATUS_CONFIG_VALID")"
+}
+
+print_status_json() {
+    _psj_sup_uptime="$STATUS_SUP_UPTIME"
+    _psj_cli_uptime="$STATUS_CLI_UPTIME"
+    _psj_age="null"
+    if [ -n "$STATUS_AGE_SEC" ]; then
+        _psj_age=$STATUS_AGE_SEC
+    fi
+    _psj_daemon_running=$STATUS_DAEMON_RUNNING
+    _psj_daemon_pid=$STATUS_DAEMON_PID
+    _psj_ver="$STATUS_VERSION_INSTALLED"
+    if [ -z "$_psj_ver" ]; then
+        _psj_ver=""
+    fi
 
     printf '{\n'
     printf '  "schema_version": 1,\n'
@@ -1266,10 +1501,12 @@ print_status_json() {
 
 do_status() {
     _st_json=0
+    _st_kv=0
     _st_strict=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --json) _st_json=1; shift ;;
+            --kv) _st_kv=1; shift ;;
             --strict) _st_strict=1; shift ;;
             *)
                 echo "psiphon: unknown status argument: $1" >&2
@@ -1277,10 +1514,17 @@ do_status() {
                 ;;
         esac
     done
+    if [ "$_st_json" = 1 ] && [ "$_st_kv" = 1 ]; then
+        echo "psiphon: --json and --kv cannot be combined" >&2
+        return 2
+    fi
     compute_status
+    compute_status_extras
 
     if [ "$_st_json" = 1 ]; then
         print_status_json
+    elif [ "$_st_kv" = 1 ]; then
+        print_status_kv
     else
         echo "state     : $STATUS_STATE"
         _st_mode="stopped"
@@ -1367,7 +1611,7 @@ do_status() {
     if [ "$STATUS_SERVICE_RUNNING" = 1 ]; then
         return 0
     fi
-    if [ "$_st_json" != 1 ] && \
+    if [ "$_st_json" != 1 ] && [ "$_st_kv" != 1 ] && \
        [ -n "$STATUS_SERVICE_STATE" ] && [ "$STATUS_SERVICE_STATE" != "stopped" ]; then
         _st_last_exit="${STATUS_LAST_EXIT:--}"
         echo "last state: $STATUS_SERVICE_STATE (restarts=$STATUS_RESTARTS, last exit=$_st_last_exit)"
@@ -1438,21 +1682,108 @@ do_rotate() {
     return 1
 }
 
+cli_logs_sanitize_ready() {
+    if [ "${UI_INITIALIZED:-0}" = 1 ]; then
+        return 0
+    fi
+    cli_load_ui >/dev/null 2>&1
+}
+
 do_logs() {
     _logs_n=$1
+    _logs_san=0
+    if cli_logs_sanitize_ready; then _logs_san=1; fi
     echo "==> client.log (last ${_logs_n} lines): $CLIENT_LOG"
     if [ -r "$CLIENT_LOG" ]; then
-        tail -n "$_logs_n" "$CLIENT_LOG"
+        if [ "$_logs_san" = 1 ]; then
+            tail -n "$_logs_n" "$CLIENT_LOG" | ui_sanitize_stream
+        else
+            tail -n "$_logs_n" "$CLIENT_LOG"
+        fi
     else
         echo "psiphon: $CLIENT_LOG not found"
     fi
     echo "==> watchdog.log (last ${_logs_n} lines): $WATCHDOG_LOG"
     if [ -r "$WATCHDOG_LOG" ]; then
-        tail -n "$_logs_n" "$WATCHDOG_LOG"
+        if [ "$_logs_san" = 1 ]; then
+            tail -n "$_logs_n" "$WATCHDOG_LOG" | ui_sanitize_stream
+        else
+            tail -n "$_logs_n" "$WATCHDOG_LOG"
+        fi
     else
         echo "psiphon: $WATCHDOG_LOG not found"
     fi
     return 0
+}
+
+do_logs_follow() {
+    _dlf_src=$1
+    _dlf_n=$2
+    case "$_dlf_src" in
+        client) _dlf_file=$CLIENT_LOG ;;
+        supervisor) _dlf_file=$SUPERVISOR_LOG ;;
+        watchdog) _dlf_file=$WATCHDOG_LOG ;;
+        *) echo "psiphon: unknown log source: $_dlf_src" >&2; return 2 ;;
+    esac
+    _dlf_san=0
+    if cli_logs_sanitize_ready; then _dlf_san=1; fi
+    LOGS_FOLLOW_TMP="${TMPBASE:-/tmp}/psiphon-logs-follow.$$"
+    _dlf_sigfile="$LOGS_FOLLOW_TMP"
+    _dlf_signow="$LOGS_FOLLOW_TMP.now"
+    _dlf_off=0
+    if [ -f "$_dlf_file" ]; then
+        _dlf_off=$(wc -c < "$_dlf_file" 2>/dev/null | tr -d ' ')
+        case "$_dlf_off" in ''|*[!0-9]*) _dlf_off=0 ;; esac
+        if [ "$_dlf_off" -gt 0 ] 2>/dev/null; then
+            head -c 64 "$_dlf_file" > "$_dlf_sigfile" 2>/dev/null || : > "$_dlf_sigfile"
+        else
+            : > "$_dlf_sigfile"
+        fi
+        _dlf_nlines=$(wc -l < "$_dlf_file" 2>/dev/null | tr -d ' ')
+        if [ "$_dlf_nlines" != 0 ] 2>/dev/null; then
+            if [ "$_dlf_san" = 1 ]; then
+                tail -n "$_dlf_n" "$_dlf_file" | ui_sanitize_stream
+            else
+                tail -n "$_dlf_n" "$_dlf_file"
+            fi
+        fi
+    fi
+    while :; do
+        _dlf_cur=0
+        if [ -f "$_dlf_file" ]; then
+            _dlf_cur=$(wc -c < "$_dlf_file" 2>/dev/null | tr -d ' ')
+            case "$_dlf_cur" in ''|*[!0-9]*) _dlf_cur=0 ;; esac
+        fi
+        _dlf_reset=0
+        if [ "$_dlf_cur" -lt "$_dlf_off" ]; then
+            _dlf_reset=1
+        elif [ "$_dlf_off" -gt 0 ] && [ -f "$_dlf_file" ]; then
+            head -c 64 "$_dlf_file" > "$_dlf_signow" 2>/dev/null || : > "$_dlf_signow"
+            if [ ! -f "$_dlf_sigfile" ] || ! cmp -s "$_dlf_sigfile" "$_dlf_signow" 2>/dev/null; then
+                _dlf_reset=1
+            fi
+        fi
+        if [ "$_dlf_reset" = 1 ]; then
+            _dlf_off=0
+        fi
+        if [ "$_dlf_cur" -gt "$_dlf_off" ]; then
+            if [ "$_dlf_san" = 1 ]; then
+                tail -c +$((_dlf_off + 1)) "$_dlf_file" | ui_sanitize_stream
+            else
+                tail -c +$((_dlf_off + 1)) "$_dlf_file"
+            fi
+            _dlf_off=$_dlf_cur
+            if [ -f "$_dlf_file" ]; then
+                head -c 64 "$_dlf_file" > "$_dlf_sigfile" 2>/dev/null || : > "$_dlf_sigfile"
+            fi
+        elif [ "$_dlf_reset" = 1 ] && [ -f "$_dlf_file" ]; then
+            head -c 64 "$_dlf_file" > "$_dlf_sigfile" 2>/dev/null || : > "$_dlf_sigfile"
+            _dlf_off=$_dlf_cur
+        fi
+        sleep 1 &
+        _dlf_sleep=$!
+        wait "$_dlf_sleep" 2>/dev/null || true
+    done
 }
 
 do_check() {
@@ -1679,6 +2010,7 @@ sha256_expected() {
 do_update() {
     _upd_force=0
     _upd_check=0
+    _upd_json=0
     _upd_have_ver=0
     _upd_ver=""
     while [ "$#" -gt 0 ]; do
@@ -1689,6 +2021,10 @@ do_update() {
                 ;;
             --check)
                 _upd_check=1
+                shift
+                ;;
+            --json)
+                _upd_json=1
                 shift
                 ;;
             --version)
@@ -1727,6 +2063,10 @@ do_update() {
         echo "psiphon: --check cannot be combined with --force" >&2
         return 2
     fi
+    if [ "$_upd_json" = 1 ] && [ "$_upd_check" != 1 ]; then
+        echo "psiphon: --json requires --check" >&2
+        return 2
+    fi
     if [ "$_upd_check" != 1 ]; then
         require_root || return 1
         ops_lock_acquire "update" || return 1
@@ -1751,7 +2091,13 @@ do_update() {
         _upd_ver="$_upd_latest"
     fi
     if [ "$_upd_check" = 1 ]; then
-        if [ "$_upd_ver" = "$_upd_installed" ]; then
+        if [ "$_upd_json" = 1 ]; then
+            if [ "$_upd_ver" = "$_upd_installed" ]; then
+                printf '{"installed":"%s","available":"%s","update_available":false}\n' "$_upd_installed" "$_upd_ver"
+            else
+                printf '{"installed":"%s","available":"%s","update_available":true}\n' "$_upd_installed" "$_upd_ver"
+            fi
+        elif [ "$_upd_ver" = "$_upd_installed" ]; then
             echo "already up to date ($_upd_installed)"
         else
             echo "update available: $_upd_installed -> $_upd_ver (run 'psiphon update')"
@@ -2333,6 +2679,7 @@ doctor_validate_settings() {
     MAX_ROTATIONS_PER_HOUR="6"
     LOG_MAX_KB="256"
     LOG_KEEP_KB="128"
+    AUTOSTART_ENABLED="1"
     while IFS= read -r _dvs_line || [ -n "$_dvs_line" ]; do
         _dvs_line="${_dvs_line%"$CR"}"
         case "$_dvs_line" in
@@ -2373,6 +2720,7 @@ doctor_validate_settings() {
             MAX_ROTATIONS_PER_HOUR) MAX_ROTATIONS_PER_HOUR="$_dvs_val" ;;
             LOG_MAX_KB) LOG_MAX_KB="$_dvs_val" ;;
             LOG_KEEP_KB) LOG_KEEP_KB="$_dvs_val" ;;
+            AUTOSTART_ENABLED) AUTOSTART_ENABLED="$_dvs_val" ;;
             *) ;;
         esac
     done < "$SETTINGS"
@@ -2410,6 +2758,7 @@ doctor_validate_settings() {
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|google) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_PROFILE must be lite or google" ;; esac
+    case "$AUTOSTART_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
     for _dvs_kv in \
         "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
         "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
@@ -2756,6 +3105,18 @@ cleanup_cli() {
         kill -TERM "$CLI_CURL_PID" 2>/dev/null || true
         CLI_CURL_PID=""
     fi
+    if [ -n "$REPORT_TMP" ] && [ -f "$REPORT_TMP" ]; then
+        rm -f "$REPORT_TMP" 2>/dev/null || true
+    fi
+    REPORT_TMP=""
+    if [ -n "$SPEEDTEST_TMP_DIR" ] && [ -d "$SPEEDTEST_TMP_DIR" ]; then
+        rm -rf "$SPEEDTEST_TMP_DIR" 2>/dev/null || true
+    fi
+    SPEEDTEST_TMP_DIR=""
+    if [ -n "$LOGS_FOLLOW_TMP" ]; then
+        rm -f "$LOGS_FOLLOW_TMP" "$LOGS_FOLLOW_TMP.now" 2>/dev/null || true
+    fi
+    LOGS_FOLLOW_TMP=""
     if [ -n "$UPDATE_TMP_DIR" ] && [ -d "$UPDATE_TMP_DIR" ]; then
         rm -rf "$UPDATE_TMP_DIR" 2>/dev/null || true
     fi
@@ -2943,7 +3304,7 @@ cli_service_viable() {
 
 cli_start_and_verify() {
     [ -x "$INIT_SCRIPT" ] || return 1
-    if ! "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
+    if ! PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
         return 1
     fi
     sleep 1 &
@@ -3180,16 +3541,26 @@ cli_recover_transaction() {
 }
 
 do_version() {
-    if [ "$#" -gt 0 ]; then
-        usage >&2
-        return 2
-    fi
+    _ver_json=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --json) _ver_json=1; shift ;;
+            *) usage >&2; return 2 ;;
+        esac
+    done
     _ver_installed=""
     if read_installed_version; then
         _ver_installed="$CLI_INSTALLED_VER"
     fi
     _ver_project="unknown"
     _ver_manifest=""
+    DOC_MF_UPSTREAM_TAG=""
+    DOC_MF_UPSTREAM_REV=""
+    DOC_MF_UPSTREAM_SHA=""
+    DOC_MF_GO_VERSION=""
+    DOC_MF_ARCH=""
+    DOC_MF_BUILD_DATE=""
+    DOC_MF_PKG=""
     if [ -n "$_ver_installed" ]; then
         if [ -r "$LIB_DIR/$_ver_installed/manifest" ]; then
             _ver_manifest="$LIB_DIR/$_ver_installed/manifest"
@@ -3200,6 +3571,36 @@ do_version() {
             IFS= read -r _ver_project < "$LIB_DIR/$_ver_installed/VERSION" || true
             _ver_project="${_ver_project%"$CR"}"
         fi
+    fi
+    _ver_prev=""
+    if [ -d "$LIB_DIR" ]; then
+        for _ver_dir in "$LIB_DIR"/*; do
+            [ -d "$_ver_dir" ] || continue
+            _ver_cand=${_ver_dir##*/}
+            case "$_ver_cand" in .*|current) continue ;; esac
+            [ "$_ver_cand" = "$_ver_installed" ] && continue
+            if valid_package_version "$_ver_cand" && [ -f "$_ver_dir/manifest" ] && [ -f "$_ver_dir/bin/psiphon" ]; then
+                _ver_prev="$_ver_cand"
+                break
+            fi
+        done
+    fi
+    if [ "$_ver_json" = 1 ]; then
+        printf '{"project":'
+        json_string "$_ver_project"
+        printf ',"installed":'
+        if [ -n "$_ver_installed" ]; then json_string "$_ver_installed"; else printf 'null'; fi
+        printf ',"previous":'
+        if [ -n "$_ver_prev" ]; then json_string "$_ver_prev"; else printf 'null'; fi
+        if [ -n "$_ver_prev" ]; then printf ',"rollback_available":true'; else printf ',"rollback_available":false'; fi
+        printf ',"upstream_tag":'; if [ -n "$DOC_MF_UPSTREAM_TAG" ]; then json_string "$DOC_MF_UPSTREAM_TAG"; else printf 'null'; fi
+        printf ',"upstream_rev":'; if [ -n "$DOC_MF_UPSTREAM_REV" ]; then json_string "$DOC_MF_UPSTREAM_REV"; else printf 'null'; fi
+        printf ',"upstream_sha":'; if [ -n "$DOC_MF_UPSTREAM_SHA" ]; then json_string "$DOC_MF_UPSTREAM_SHA"; else printf 'null'; fi
+        printf ',"go_version":'; if [ -n "$DOC_MF_GO_VERSION" ]; then json_string "$DOC_MF_GO_VERSION"; else printf 'null'; fi
+        printf ',"arch":'; if [ -n "$DOC_MF_ARCH" ]; then json_string "$DOC_MF_ARCH"; else printf 'null'; fi
+        printf ',"build_date":'; if [ -n "$DOC_MF_BUILD_DATE" ]; then json_string "$DOC_MF_BUILD_DATE"; else printf 'null'; fi
+        printf '}\n'
+        return 0
     fi
     printf 'project       : psiphon-keenetic %s\n' "$_ver_project"
     printf 'installed     : %s\n' "${_ver_installed:-not installed}"
@@ -3380,12 +3781,611 @@ do_rollback() {
     return 1
 }
 
+cli_resolve_self() {
+    _crs_self=$0
+    case "$_crs_self" in
+        */*) ;;
+        *) _crs_self=$(command -v "$_crs_self" 2>/dev/null || printf '%s' "$_crs_self") ;;
+    esac
+    _crs_i=0
+    while [ -L "$_crs_self" ] && [ "$_crs_i" -lt 10 ]; do
+        _crs_link=$(readlink "$_crs_self" 2>/dev/null) || break
+        case "$_crs_link" in
+            /*) _crs_self=$_crs_link ;;
+            *) _crs_self="${_crs_self%/*}/$_crs_link" ;;
+        esac
+        _crs_i=$((_crs_i + 1))
+    done
+    case "$_crs_self" in
+        */*) _crs_dir=${_crs_self%/*} ;;
+        *) _crs_dir=. ;;
+    esac
+    _crs_dir=$(CDPATH='' cd -- "$_crs_dir" 2>/dev/null && pwd) || _crs_dir=${_crs_dir:-.}
+    CLI_SELF_REAL="$_crs_dir/${_crs_self##*/}"
+    CLI_SELF_DIR=$_crs_dir
+    return 0
+}
+
+cli_find_lib_dir() {
+    if [ -n "${PSIPHON_LIB_DIR:-}" ] && [ -r "$PSIPHON_LIB_DIR/ui.sh" ] && [ -r "$PSIPHON_LIB_DIR/tui.sh" ]; then
+        printf '%s\n' "$PSIPHON_LIB_DIR"
+        return 0
+    fi
+    if [ -r "$CLI_SELF_DIR/../lib/ui.sh" ] && [ -r "$CLI_SELF_DIR/../lib/tui.sh" ]; then
+        (CDPATH='' cd -- "$CLI_SELF_DIR/../lib" 2>/dev/null && pwd) && return 0
+    fi
+    if [ -r "$PREFIX/lib/psiphon/lib/ui.sh" ] && [ -r "$PREFIX/lib/psiphon/lib/tui.sh" ]; then
+        printf '%s\n' "$PREFIX/lib/psiphon/lib"
+        return 0
+    fi
+    if [ -r "$CURRENT_FILE" ]; then
+        _cfl_ver=""
+        IFS= read -r _cfl_ver < "$CURRENT_FILE" || [ -n "$_cfl_ver" ] || _cfl_ver=""
+        _cfl_ver=${_cfl_ver%"$CR"}
+        case "$_cfl_ver" in
+            ''|*[!0-9A-Za-z._-]*) ;;
+            *)
+                if [ -r "$LIB_DIR/$_cfl_ver/lib/ui.sh" ] && [ -r "$LIB_DIR/$_cfl_ver/lib/tui.sh" ]; then
+                    printf '%s\n' "$LIB_DIR/$_cfl_ver/lib"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    return 1
+}
+
+cli_load_ui() {
+    cli_resolve_self
+    CLI_LIB_DIR="$(cli_find_lib_dir 2>/dev/null || true)"
+    if [ -z "$CLI_LIB_DIR" ] || [ ! -d "$CLI_LIB_DIR" ]; then
+        echo "psiphon: UI modules not found (lib/ui.sh, lib/tui.sh)" >&2
+        return 1
+    fi
+    for _clu_f in ui.sh i18n.sh countries.sh tui.sh report.sh speedtest.sh; do
+        if [ ! -r "$CLI_LIB_DIR/$_clu_f" ]; then
+            echo "psiphon: missing UI module: $CLI_LIB_DIR/$_clu_f" >&2
+            return 1
+        fi
+    done
+    . "$CLI_LIB_DIR/ui.sh"
+    . "$CLI_LIB_DIR/i18n.sh"
+    . "$CLI_LIB_DIR/countries.sh"
+    . "$CLI_LIB_DIR/tui.sh"
+    . "$CLI_LIB_DIR/report.sh"
+    . "$CLI_LIB_DIR/speedtest.sh"
+    ui_init
+    return 0
+}
+
+do_menu() {
+    cli_load_ui || return 1
+    PSIPHON_SELF="$CLI_SELF_REAL"
+    export PSIPHON_SELF
+    tui_main
+    return $?
+}
+
+config_effect_for() {
+    case "$1" in
+        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT) CONFIG_EFFECT="restart-service" ;;
+        WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
+        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
+        AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
+        EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
+        *) CONFIG_EFFECT="none" ;;
+    esac
+}
+
+config_schema_print() {
+    _csp_row() {
+        _csp_v=$(printf '%s' "$2" | LC_ALL=C tr -d '\000-\010\013-\037\177')
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$_csp_v" "$3" "$4" "$5" "$6"
+    }
+    config_effect_for SOCKS_PORT
+    _csp_row SOCKS_PORT "$SOCKS_PORT" 10810 "1..65535" "$CONFIG_EFFECT" 1
+    config_effect_for HTTP_ENABLED
+    _csp_row HTTP_ENABLED "$HTTP_ENABLED" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for HTTP_PORT
+    _csp_row HTTP_PORT "$HTTP_PORT" 8080 "1..65535" "$CONFIG_EFFECT" 1
+    config_effect_for SSH_CHANNEL_WINDOW
+    _csp_row SSH_CHANNEL_WINDOW "$SSH_CHANNEL_WINDOW" 32 "1..128" "$CONFIG_EFFECT" 1
+    config_effect_for GOMEMLIMIT
+    _csp_row GOMEMLIMIT "$GOMEMLIMIT" 64MiB "off or N[B|KiB|MiB|GiB|TiB]" "$CONFIG_EFFECT" 1
+    config_effect_for WATCHDOG_ENABLED
+    _csp_row WATCHDOG_ENABLED "$WATCHDOG_ENABLED" 1 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for WATCHDOG_MODE
+    _csp_row WATCHDOG_MODE "$WATCHDOG_MODE" daemon "daemon|cron" "$CONFIG_EFFECT" 1
+    config_effect_for WATCHDOG_PROFILE
+    _csp_row WATCHDOG_PROFILE "$WATCHDOG_PROFILE" lite "lite|google" "$CONFIG_EFFECT" 1
+    config_effect_for CHECK_INTERVAL_SEC
+    _csp_row CHECK_INTERVAL_SEC "$CHECK_INTERVAL_SEC" 300 "1..86400" "$CONFIG_EFFECT" 1
+    config_effect_for RETRY_INTERVAL_SEC
+    _csp_row RETRY_INTERVAL_SEC "$RETRY_INTERVAL_SEC" 60 "1..86400" "$CONFIG_EFFECT" 1
+    config_effect_for STARTUP_GRACE_SEC
+    _csp_row STARTUP_GRACE_SEC "$STARTUP_GRACE_SEC" 90 "1..3600" "$CONFIG_EFFECT" 1
+    config_effect_for DENY_REGIONS
+    _csp_row DENY_REGIONS "$DENY_REGIONS" "RU BY IR SY CU KP CN VE" "space-separated CC or empty" "$CONFIG_EFFECT" 1
+    config_effect_for FAIL_THRESHOLD
+    _csp_row FAIL_THRESHOLD "$FAIL_THRESHOLD" 2 "1..10" "$CONFIG_EFFECT" 1
+    config_effect_for BULK_TEST_MB
+    _csp_row BULK_TEST_MB "$BULK_TEST_MB" 0 "0..32" "$CONFIG_EFFECT" 1
+    config_effect_for MIN_THROUGHPUT_KBPS
+    _csp_row MIN_THROUGHPUT_KBPS "$MIN_THROUGHPUT_KBPS" 800 "1..1000000" "$CONFIG_EFFECT" 1
+    config_effect_for GOOGLE_CHECK_INTERVAL_SEC
+    _csp_row GOOGLE_CHECK_INTERVAL_SEC "$GOOGLE_CHECK_INTERVAL_SEC" 3600 "0..86400" "$CONFIG_EFFECT" 1
+    config_effect_for ROTATE_TIMEOUT_SEC
+    _csp_row ROTATE_TIMEOUT_SEC "$ROTATE_TIMEOUT_SEC" 20 "1..300" "$CONFIG_EFFECT" 1
+    config_effect_for TUNNEL_READY_TIMEOUT_SEC
+    _csp_row TUNNEL_READY_TIMEOUT_SEC "$TUNNEL_READY_TIMEOUT_SEC" 90 "1..300" "$CONFIG_EFFECT" 1
+    config_effect_for POST_ROTATE_POLL_SEC
+    _csp_row POST_ROTATE_POLL_SEC "$POST_ROTATE_POLL_SEC" 3 "1..30" "$CONFIG_EFFECT" 1
+    config_effect_for MAX_ROTATIONS_PER_HOUR
+    _csp_row MAX_ROTATIONS_PER_HOUR "$MAX_ROTATIONS_PER_HOUR" 6 "0..100" "$CONFIG_EFFECT" 1
+    config_effect_for LOG_MAX_KB
+    _csp_row LOG_MAX_KB "$LOG_MAX_KB" 256 "1..1048576" "$CONFIG_EFFECT" 1
+    config_effect_for LOG_KEEP_KB
+    _csp_row LOG_KEEP_KB "$LOG_KEEP_KB" 128 "1..1048576" "$CONFIG_EFFECT" 1
+    config_effect_for AUTOSTART_ENABLED
+    _csp_row AUTOSTART_ENABLED "$AUTOSTART_ENABLED" 1 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for EGRESS_REGION
+    _csp_row EGRESS_REGION "$EGRESS_REGION" "" "CC|empty" "$CONFIG_EFFECT" 0
+    config_effect_for DEVICE_REGION
+    _csp_row DEVICE_REGION "$DEVICE_REGION" "" "CC|empty" "$CONFIG_EFFECT" 0
+}
+
+# Validates KEY/VALUE against the same ranges as doctor and psiphon-run.
+# Sets CONFIG_VALIDATION_ERROR and returns 0 on success, 2 on invalid input.
+config_validate_setting() {
+    _cvs_key=$1
+    _cvs_val=$2
+    CONFIG_VALIDATION_ERROR=""
+    CONFIG_EFFECT="none"
+    case "$_cvs_val" in
+        *'
+'*|*"$CR"*|*"$(printf '\t')"*)
+            CONFIG_VALIDATION_ERROR="value contains control characters"
+            return 2
+            ;;
+    esac
+    case "$_cvs_key" in
+        SOCKS_PORT)
+            valid_port_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="SOCKS_PORT must be an integer 1..65535"; return 2; }
+            if [ "$HTTP_ENABLED" = 1 ] && [ "$_cvs_val" = "$HTTP_PORT" ]; then
+                CONFIG_VALIDATION_ERROR="SOCKS_PORT and HTTP_PORT must differ"; return 2
+            fi ;;
+        HTTP_ENABLED)
+            case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="HTTP_ENABLED must be 0 or 1"; return 2 ;; esac
+            if [ "$_cvs_val" = 1 ] && [ "$SOCKS_PORT" = "$HTTP_PORT" ]; then
+                CONFIG_VALIDATION_ERROR="SOCKS_PORT and HTTP_PORT must differ"; return 2
+            fi ;;
+        HTTP_PORT)
+            valid_port_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="HTTP_PORT must be an integer 1..65535"; return 2; }
+            if [ "$HTTP_ENABLED" = 1 ] && [ "$_cvs_val" = "$SOCKS_PORT" ]; then
+                CONFIG_VALIDATION_ERROR="SOCKS_PORT and HTTP_PORT must differ"; return 2
+            fi ;;
+        SSH_CHANNEL_WINDOW)
+            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2 ;; esac
+            [ "$_cvs_val" -ge 1 ] 2>/dev/null && [ "$_cvs_val" -le 128 ] 2>/dev/null || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
+        GOMEMLIMIT)
+            if [ "$_cvs_val" != off ]; then
+                printf '%s\n' "$_cvs_val" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$' || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; }
+            fi ;;
+        WATCHDOG_ENABLED|AUTOSTART_ENABLED)
+            case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac ;;
+        WATCHDOG_MODE)
+            case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
+        WATCHDOG_PROFILE)
+            case "$_cvs_val" in lite|google) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite or google"; return 2 ;; esac ;;
+        DENY_REGIONS)
+            if [ -n "$_cvs_val" ]; then
+                printf '%s\n' "$_cvs_val" | grep -Eq '^[A-Z][A-Z]( [A-Z][A-Z])*$' || { CONFIG_VALIDATION_ERROR="DENY_REGIONS must be space-separated two-letter codes"; return 2; }
+            fi ;;
+        LOG_KEEP_KB)
+            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2 ;; esac
+            if [ "$_cvs_val" -lt 1 ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2; fi
+            if [ "$_cvs_val" -gt "$LOG_MAX_KB" ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be <= LOG_MAX_KB"; return 2; fi ;;
+        LOG_MAX_KB)
+            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be an integer 1..1048576"; return 2 ;; esac
+            if [ "$_cvs_val" -lt 1 ] || [ "$_cvs_val" -gt 1048576 ]; then CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be an integer 1..1048576"; return 2; fi
+            if [ "$_cvs_val" -lt "$LOG_KEEP_KB" ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be >= LOG_KEEP_KB"; return 2; fi ;;
+        CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR)
+            _cvs_min=0
+            _cvs_max=0
+            case "$_cvs_key" in
+                CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC) _cvs_min=1; _cvs_max=86400 ;;
+                STARTUP_GRACE_SEC) _cvs_min=1; _cvs_max=3600 ;;
+                FAIL_THRESHOLD) _cvs_min=1; _cvs_max=10 ;;
+                BULK_TEST_MB) _cvs_min=0; _cvs_max=32 ;;
+                MIN_THROUGHPUT_KBPS) _cvs_min=1; _cvs_max=1000000 ;;
+                GOOGLE_CHECK_INTERVAL_SEC) _cvs_min=0; _cvs_max=86400 ;;
+                ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC) _cvs_min=1; _cvs_max=300 ;;
+                POST_ROTATE_POLL_SEC) _cvs_min=1; _cvs_max=30 ;;
+                MAX_ROTATIONS_PER_HOUR) _cvs_min=0; _cvs_max=100 ;;
+            esac
+            case "$_cvs_val" in
+                ''|*[!0-9]*) CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2 ;;
+            esac
+            [ "$_cvs_val" -ge "$_cvs_min" ] 2>/dev/null && [ "$_cvs_val" -le "$_cvs_max" ] 2>/dev/null || { CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2; } ;;
+        EGRESS_REGION|DEVICE_REGION)
+            CONFIG_VALIDATION_ERROR="$_cvs_key is not editable here; use 'psiphon region <CC|auto>'"; return 2 ;;
+        *)
+            CONFIG_VALIDATION_ERROR="unknown setting: $_cvs_key"; return 2 ;;
+    esac
+    config_effect_for "$_cvs_key"
+    return 0
+}
+
+do_config() {
+    _cfg_sub=${1:-}
+    [ "$#" -gt 0 ] && shift
+    case "$_cfg_sub" in
+        schema)
+            [ "$#" -eq 0 ] || { usage >&2; return 2; }
+            load_settings 2>/dev/null || true
+            config_schema_print
+            return 0 ;;
+        set) ;;
+        *)
+            echo "usage: psiphon config {schema|set KEY VALUE [--apply]}" >&2
+            return 2 ;;
+    esac
+    _cfg_apply=0
+    _cfg_key=""
+    _cfg_val=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --apply) _cfg_apply=1; shift ;;
+            --) shift; break ;;
+            -*)
+                echo "psiphon: unknown config set option: $1" >&2
+                return 2 ;;
+            *)
+                if [ -z "$_cfg_key" ]; then
+                    _cfg_key=$1
+                elif [ -z "$_cfg_val" ]; then
+                    _cfg_val=$1
+                else
+                    echo "psiphon: config set expects KEY VALUE" >&2
+                    return 2
+                fi
+                shift ;;
+        esac
+    done
+    while [ "$#" -gt 0 ]; do
+        if [ -z "$_cfg_key" ]; then _cfg_key=$1
+        elif [ -z "$_cfg_val" ]; then _cfg_val=$1
+        else echo "psiphon: config set expects KEY VALUE" >&2; return 2
+        fi
+        shift
+    done
+    if [ -z "$_cfg_key" ] || [ -z "$_cfg_val" ]; then
+        echo "psiphon: usage: psiphon config set KEY VALUE [--apply]" >&2
+        return 2
+    fi
+    require_root || return 1
+    load_settings 2>/dev/null || true
+    if [ "$_cfg_key" = DENY_REGIONS ]; then
+        _cfg_val=$(printf '%s' "$_cfg_val" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    fi
+    if ! config_validate_setting "$_cfg_key" "$_cfg_val"; then
+        echo "psiphon: $_cfg_key: $CONFIG_VALIDATION_ERROR" >&2
+        return 2
+    fi
+    ops_lock_acquire "config" || return 1
+    set_setting "$_cfg_key" "$_cfg_val" || {
+        echo "psiphon: failed to update $SETTINGS" >&2
+        return 1
+    }
+    load_settings 2>/dev/null || true
+    _cfg_wd_rc=0
+    _cfg_apply_rc=0
+    _cfg_restart_required=0
+    if [ "$_cfg_key" = WATCHDOG_ENABLED ]; then
+        if [ "$_cfg_val" = 1 ]; then
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" watchdog-start >/dev/null 2>&1 || _cfg_wd_rc=1
+        else
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" watchdog-stop >/dev/null 2>&1 || _cfg_wd_rc=1
+        fi
+    elif [ "$_cfg_key" = WATCHDOG_MODE ] && [ "$WATCHDOG_ENABLED" = 1 ]; then
+        if [ "$WATCHDOG_MODE" = daemon ]; then
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" watchdog-start >/dev/null 2>&1 || _cfg_wd_rc=1
+        else
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" watchdog-stop >/dev/null 2>&1 || _cfg_wd_rc=1
+        fi
+    fi
+    if [ "$CONFIG_EFFECT" = restart-service ]; then
+        _cfg_running=0
+        if pid_record_read "$SUP_PID_FILE" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+            _cfg_running=1
+        fi
+        if [ "$_cfg_running" = 1 ]; then
+            if [ "$_cfg_apply" = 1 ]; then
+                if [ -x "$INIT_SCRIPT" ] && PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" restart >/dev/null 2>&1; then
+                    _cfg_apply_rc=0
+                else
+                    _cfg_apply_rc=1
+                fi
+            else
+                _cfg_restart_required=1
+            fi
+        fi
+    fi
+    printf 'saved=1\nkey=%s\nvalue=%s\neffect=%s\nrestart_required=%s\n' \
+        "$_cfg_key" "$_cfg_val" "$CONFIG_EFFECT" "$_cfg_restart_required"
+    if [ "$_cfg_wd_rc" != 0 ]; then
+        echo "psiphon: setting saved, but watchdog daemon action failed" >&2
+        return 1
+    fi
+    if [ "$_cfg_apply_rc" != 0 ]; then
+        echo "psiphon: setting saved, but service restart failed" >&2
+        return 1
+    fi
+    return 0
+}
+
+do_autostart() {
+    _au_cmd=${1:-status}
+    [ "$#" -le 1 ] || { usage >&2; return 2; }
+    load_settings 2>/dev/null || true
+    case "$_au_cmd" in
+        status)
+            printf 'enabled=%s\nmechanism=entware-rc.unslung\n' "${AUTOSTART_ENABLED:-1}"
+            return 0 ;;
+        on|off)
+            require_root || return 1
+            ops_lock_acquire "autostart" || return 1
+            if [ "$_au_cmd" = on ]; then _au_val=1; else _au_val=0; fi
+            set_setting AUTOSTART_ENABLED "$_au_val" || {
+                echo "psiphon: failed to update $SETTINGS" >&2
+                return 1
+            }
+            printf 'saved=1\nenabled=%s\n' "$_au_val"
+            return 0 ;;
+        *)
+            echo "usage: psiphon autostart [status|on|off]" >&2
+            return 2 ;;
+    esac
+}
+
+do_export() {
+    if [ "$#" -ne 1 ]; then
+        echo "usage: psiphon export {socks5|http|sing-box|xray}" >&2
+        return 2
+    fi
+    _ex_fmt=$1
+    load_settings 2>/dev/null || true
+    if ! valid_port_value "$SOCKS_PORT"; then
+        echo "psiphon: invalid SOCKS_PORT in settings" >&2
+        return 1
+    fi
+    case "$HTTP_ENABLED" in 0|1) ;; *) echo "psiphon: invalid HTTP_ENABLED in settings" >&2; return 1 ;; esac
+    if [ "$HTTP_ENABLED" = 1 ] && ! valid_port_value "$HTTP_PORT"; then
+        echo "psiphon: invalid HTTP_PORT in settings" >&2
+        return 1
+    fi
+    case "$_ex_fmt" in
+        socks5)
+            printf 'socks5://127.0.0.1:%s\n' "$SOCKS_PORT" ;;
+        http)
+            if [ "$HTTP_ENABLED" != 1 ]; then
+                echo "psiphon: HTTP proxy is disabled (HTTP_ENABLED=0)" >&2
+                return 1
+            fi
+            printf 'http://127.0.0.1:%s\n' "$HTTP_PORT" ;;
+        sing-box)
+            if [ "$HTTP_ENABLED" = 1 ]; then
+                printf '{\n  "outbounds": [\n    {"type": "socks", "tag": "psiphon-socks", "server": "127.0.0.1", "server_port": %s, "version": "5"},\n    {"type": "http", "tag": "psiphon-http", "server": "127.0.0.1", "server_port": %s}\n  ]\n}\n' "$SOCKS_PORT" "$HTTP_PORT"
+            else
+                printf '{\n  "outbounds": [\n    {"type": "socks", "tag": "psiphon-socks", "server": "127.0.0.1", "server_port": %s, "version": "5"}\n  ]\n}\n' "$SOCKS_PORT"
+            fi ;;
+        xray)
+            if [ "$HTTP_ENABLED" = 1 ]; then
+                printf '{\n  "outbounds": [\n    {"tag": "psiphon-socks", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %s}]}},\n    {"tag": "psiphon-http", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %s}]}}\n  ]\n}\n' "$SOCKS_PORT" "$HTTP_PORT"
+            else
+                printf '{\n  "outbounds": [\n    {"tag": "psiphon-socks", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %s}]}}\n  ]\n}\n' "$SOCKS_PORT"
+            fi ;;
+        *)
+            echo "psiphon: unknown export format: $_ex_fmt" >&2
+            return 2 ;;
+    esac
+    return 0
+}
+
+# Parses the last AvailableEgressRegions notice from core logs.
+# Output: first line epoch, second line space-separated validated region codes.
+regions_parse_notice() {
+    _rpn_out=$(LC_ALL=C awk '
+        BEGIN {
+            best_epoch = -1
+            best_regions = ""
+        }
+        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+            if (m <= 2) y = y - 1
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            if (m > 2) m = m - 3
+            else m = m + 9
+            doy = int((153 * m + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function iso_epoch(ts,    y, mo, d, h, mi, se) {
+            if (length(ts) < 19) return -1
+            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
+            y = substr(ts, 1, 4) + 0
+            mo = substr(ts, 6, 2) + 0
+            d = substr(ts, 9, 2) + 0
+            h = substr(ts, 12, 2) + 0
+            mi = substr(ts, 15, 2) + 0
+            se = substr(ts, 18, 2) + 0
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
+            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+        }
+        {
+            if (index($0, "\"noticeType\":\"AvailableEgressRegions\"") == 0) next
+            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
+            ts = substr($0, RSTART + 13, RLENGTH - 13)
+            ep = iso_epoch(ts)
+            if (ep < 0) next
+            p = index($0, "\"regions\":[")
+            if (p == 0) next
+            rest = substr($0, p + 11)
+            q = index(rest, "]")
+            if (q == 0) next
+            arr = substr(rest, 1, q - 1)
+            codes = ""
+            count = 0
+            while (match(arr, /"[A-Z][A-Z]"/)) {
+                code = substr(arr, RSTART + 1, 2)
+                if (count < 64) {
+                    codes = (codes == "" ? code : codes " " code)
+                    count++
+                }
+                arr = substr(arr, RSTART + RLENGTH)
+            }
+            if (count == 0) next
+            if (ep >= best_epoch) {
+                best_epoch = ep
+                best_regions = codes
+            }
+        }
+        END {
+            if (best_epoch < 0) exit 1
+            printf "%d\n%s\n", best_epoch, best_regions
+        }
+    ' "$@" 2>/dev/null) || return 1
+    REGIONS_EPOCH=$(printf '%s\n' "$_rpn_out" | sed -n '1p')
+    REGIONS_LIST=$(printf '%s\n' "$_rpn_out" | sed -n '2p')
+    case "$REGIONS_EPOCH" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$REGIONS_LIST" ] || return 1
+    return 0
+}
+
+do_regions() {
+    if [ "$#" -gt 0 ]; then
+        usage >&2
+        return 2
+    fi
+    _reg_current_gen=""
+    if read_generation; then _reg_current_gen=$_rg; fi
+    _reg_client_started="$(state_value client_started)"
+    case "$_reg_client_started" in ''|*[!0-9]*|0) _reg_client_started="" ;; esac
+    _reg_files=""
+    if [ -r "$CLIENT_LOG.1" ]; then _reg_files="$CLIENT_LOG.1"; fi
+    if [ -r "$CLIENT_LOG" ]; then
+        if [ -n "$_reg_files" ]; then _reg_files="$_reg_files $CLIENT_LOG"; else _reg_files="$CLIENT_LOG"; fi
+    fi
+    # shellcheck disable=SC2086  # fixed list of local log paths
+    if [ -z "$_reg_files" ] || ! regions_parse_notice $_reg_files; then
+        printf 'confirmed=0\ngeneration=\nstale=1\nregions=\nobserved=\n'
+        return 0
+    fi
+    _reg_now=$(date +%s)
+    _reg_stale=1
+    _reg_gen_out=0
+    if [ -n "$_reg_client_started" ] && [ -n "$_reg_current_gen" ]; then
+        if [ "$REGIONS_EPOCH" -ge $((_reg_client_started - 2)) ] 2>/dev/null && \
+           [ "$REGIONS_EPOCH" -le $((_reg_now + 300)) ] 2>/dev/null; then
+            _reg_stale=0
+            _reg_gen_out=$_reg_current_gen
+        fi
+    fi
+    printf 'confirmed=1\ngeneration=%s\nstale=%s\nregions=%s\nobserved=%s\n' \
+        "$_reg_gen_out" "$_reg_stale" "$REGIONS_LIST" "$REGIONS_EPOCH"
+    return 0
+}
+
+do_report() {
+    _dr_out=""
+    _dr_force=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --output)
+                [ "$#" -ge 2 ] || { usage >&2; return 2; }
+                _dr_out=$2
+                shift 2 ;;
+            --output=*)
+                _dr_out=${1#--output=}
+                shift ;;
+            --force)
+                _dr_force=1
+                shift ;;
+            *)
+                echo "psiphon: unknown report argument: $1" >&2
+                return 2 ;;
+        esac
+    done
+    if [ -z "$_dr_out" ]; then
+        _dr_stamp=$(date +%Y%m%d-%H%M%S 2>/dev/null || printf report)
+        _dr_out="$PREFIX/var/lib/psiphon/reports/diagnostic-$_dr_stamp.txt"
+    fi
+    cli_load_ui || return 1
+    report_generate "$_dr_out" "$_dr_force"
+    return $?
+}
+
+do_speedtest() {
+    cli_load_ui || return 1
+    speedtest_run "$@"
+    return $?
+}
+
 trap 'cleanup_cli' 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [ "$#" -eq 0 ]; then
+    if [ -t 0 ] && [ -t 1 ] && ( : < /dev/tty > /dev/tty ) 2>/dev/null; then
+        set -- menu
+    fi
+fi
+
 case "${1:-status}" in
+    config)
+        shift
+        do_config "$@"
+        exit $?
+        ;;
+    autostart)
+        shift
+        do_autostart "$@"
+        exit $?
+        ;;
+    export)
+        shift
+        do_export "$@"
+        exit $?
+        ;;
+    regions)
+        shift
+        do_regions "$@"
+        exit $?
+        ;;
+    report)
+        shift
+        do_report "$@"
+        exit $?
+        ;;
+    speedtest)
+        shift
+        do_speedtest "$@"
+        exit $?
+        ;;
+    menu)
+        [ "$#" -le 1 ] || {
+            usage >&2
+            exit 2
+        }
+        if [ ! -t 0 ] || [ ! -t 1 ]; then
+            echo "psiphon: menu requires an interactive terminal" >&2
+            exit 2
+        fi
+        do_menu
+        exit $?
+        ;;
     start|stop|restart)
         [ "$#" -le 1 ] || {
             usage >&2
@@ -3400,11 +4400,13 @@ case "${1:-status}" in
             echo "psiphon: missing init script: $INIT_SCRIPT" >&2
             exit 1
         fi
-        "$INIT_SCRIPT" "$1"
+        PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" "$1"
         exit $?
         ;;
     status)
-        shift
+        if [ "$#" -gt 0 ]; then
+            shift
+        fi
         do_status "$@"
         exit $?
         ;;
@@ -3433,23 +4435,51 @@ case "${1:-status}" in
         exit $?
         ;;
     logs)
-        [ "$#" -le 2 ] || {
+        _cli_logs_n=50
+        _cli_logs_follow=0
+        _cli_logs_src=client
+        if [ "$#" -gt 4 ]; then
             usage >&2
             exit 2
-        }
-        _cli_logs_n=50
-        if [ "$#" -eq 2 ]; then
+        fi
+        if [ "$#" -ge 2 ]; then
             case "$2" in
-                ''|*[!0-9]*|0|0*)
-                    echo "psiphon: logs count must be an integer 1..1000" >&2
-                    exit 2
+                --follow|-f)
+                    _cli_logs_follow=1
+                    if [ "$#" -ge 3 ]; then
+                        _cli_logs_src=$3
+                    fi
+                    if [ "$#" -ge 4 ]; then
+                        case "$4" in
+                            ''|*[!0-9]*)
+                                echo "psiphon: logs count must be an integer 0..1000" >&2
+                                exit 2 ;;
+                        esac
+                        if [ "$4" -lt 0 ] || [ "$4" -gt 1000 ]; then
+                            echo "psiphon: logs count must be an integer 0..1000" >&2
+                            exit 2
+                        fi
+                        _cli_logs_n=$4
+                    fi
+                    ;;
+                *)
+                    case "$2" in
+                        ''|*[!0-9]*|0|0*)
+                            echo "psiphon: logs count must be an integer 1..1000" >&2
+                            exit 2
+                            ;;
+                    esac
+                    if [ "$2" -lt 1 ] || [ "$2" -gt 1000 ]; then
+                        echo "psiphon: logs count must be an integer 1..1000" >&2
+                        exit 2
+                    fi
+                    _cli_logs_n=$2
                     ;;
             esac
-            if [ "$2" -lt 1 ] || [ "$2" -gt 1000 ]; then
-                echo "psiphon: logs count must be an integer 1..1000" >&2
-                exit 2
-            fi
-            _cli_logs_n=$2
+        fi
+        if [ "$_cli_logs_follow" = 1 ]; then
+            do_logs_follow "$_cli_logs_src" "$_cli_logs_n"
+            exit $?
         fi
         do_logs "$_cli_logs_n"
         exit $?

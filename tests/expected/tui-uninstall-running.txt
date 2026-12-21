@@ -1,0 +1,16 @@
+╭─ Uninstall ───────────────────────────────╮
+│ Service      running (will stop)          │
+│ Install      /opt/lib/psiphon/0.2.0       │
+╰───────────────────────────────────────────╯
+
+  1  Keep configuration
+     Keep     /opt/etc/psiphon/settings.conf
+              /opt/var/lib/psiphon/data/
+     Remove   binaries, links, init script, generated config, logs, runtime
+
+  2  Complete uninstall
+     Remove   everything, including settings and Psiphon data
+
+  3  Back
+
+  ❯ Select action: 

@@ -1,0 +1,12 @@
++- Connection ------------------------------+
+| Status       * Connected                  |
+| Region       NL - Netherlands             |
+| Exit IP      203.0.113.42                 |
++-------------------------------------------+
+
+  1  Stop
+  2  Reconnect
+  3  Select region
+  4  Back
+
+  > Select action: 

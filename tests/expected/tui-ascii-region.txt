@@ -1,0 +1,17 @@
++- Select region ---------------------------+
+| Requested    Auto                         |
+| Actual exit  NL - Netherlands             |
+| Mode         Automatic                    |
+| Confirmed    DE FR NL SE US               |
++-------------------------------------------+
+
+  1  Automatic mode
+  2  DE - Germany
+  3  FR - France
+  4  NL - Netherlands
+  5  SE - Sweden
+  6  US - United States
+  c  Enter country code...
+  b  Back
+
+  > Select action or type a country code: 

@@ -1,0 +1,353 @@
+#!/bin/sh
+# shellcheck disable=SC1091  # sourcing test helpers
+# Coverage (v0.1.3): transactional update keeps one previous version and prunes
+# older ones; stopped service stays stopped across successful and failed
+# updates/rollbacks; manual psiphon rollback (running/stopped/no previous);
+# recovery of interrupted transactions via installer, CLI and standalone init;
+# pre-existing target version directory is preserved when backup was not moved.
+TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$TESTS_DIR/lib.sh"
+. "$TESTS_DIR/lib_p3.sh"
+
+combined_output() {
+    cat "$ROOT/out" "$ROOT/err" 2>/dev/null
+}
+
+write_version_links() {
+    _wvl_ver=$1
+    _wvl_base="$P3_LIB_DIR/$_wvl_ver"
+    rm -f "$P3_PREFIX/bin/psiphon" \
+        "$P3_PREFIX/sbin/psiphon-run" \
+        "$P3_PREFIX/sbin/psiphon-supervisor" \
+        "$P3_PREFIX/sbin/psiphon-watchdog" \
+        "$P3_PREFIX/sbin/psiphon-watchdogd" \
+        "$P3_PREFIX/sbin/psiphon-tunnel-core" \
+        "$P3_INIT" \
+        "$P3_TEMPLATE"
+    ln -s "$_wvl_base/bin/psiphon" "$P3_PREFIX/bin/psiphon"
+    ln -s "$_wvl_base/sbin/psiphon-run" "$P3_PREFIX/sbin/psiphon-run"
+    ln -s "$_wvl_base/sbin/psiphon-supervisor" "$P3_PREFIX/sbin/psiphon-supervisor"
+    ln -s "$_wvl_base/sbin/psiphon-watchdog" "$P3_PREFIX/sbin/psiphon-watchdog"
+    ln -s "$_wvl_base/sbin/psiphon-watchdogd" "$P3_PREFIX/sbin/psiphon-watchdogd"
+    ln -s "$_wvl_base/sbin/psiphon-tunnel-core" "$P3_PREFIX/sbin/psiphon-tunnel-core"
+    ln -s "$_wvl_base/etc/init.d/S99psiphon" "$P3_INIT"
+    ln -s "$_wvl_base/etc/psiphon/psiphon.config.in" "$P3_TEMPLATE"
+}
+
+write_transaction_fixture() {
+    _wtf_op=$1
+    _wtf_phase=$2
+    _wtf_from=$3
+    _wtf_to=$4
+    _wtf_backup=$5
+    _wtf_was_running=$6
+    {
+        printf 'version=1\n'
+        printf 'op=%s\n' "$_wtf_op"
+        printf 'phase=%s\n' "$_wtf_phase"
+        printf 'from=%s\n' "$_wtf_from"
+        printf 'to=%s\n' "$_wtf_to"
+        printf 'backup=%s\n' "$_wtf_backup"
+        printf 'was_running=%s\n' "$_wtf_was_running"
+        printf 'fresh=0\n'
+    } > "$P3_LIB_DIR/.transaction"
+}
+
+printf '\n--- update chain keeps one previous version and prunes older ---\n'
+p3_reset_installed_root
+cp "$P3_SETTINGS" "$ROOT/settings.expected"
+p3_make_release 0.2.0 working
+p3_make_release 0.3.0 working
+p3_clear_mock_logs
+p3_run_install --update --version 0.2.0
+assert_rc "update 0.1.0 -> 0.2.0 exits 0" 0 "$WD_RC"
+p3_assert_current_version "after 0.2.0" 0.2.0
+assert_eq "after 0.2.0: active + previous kept" "0.1.0 0.2.0 current " \
+    "$(p3_lib_entries)"
+p3_run_install --update --version 0.3.0
+assert_rc "update 0.2.0 -> 0.3.0 exits 0" 0 "$WD_RC"
+p3_assert_current_version "after 0.3.0" 0.3.0
+assert_eq "after 0.3.0: only 0.2.0 previous + active kept" "0.2.0 0.3.0 current " \
+    "$(p3_lib_entries)"
+assert_path_gone "0.1.0 pruned after second update" "$P3_LIB_DIR/0.1.0"
+assert_service_running "after update chain"
+
+printf '\n--- manual rollback running service and stopped service state ---\n'
+_old_sup=$(p3_pid_from_file "$P3_RUN_DIR/supervisor.pid")
+_old_cli=$(p3_pid_from_file "$P3_RUN_DIR/client.pid")
+p3_run_cli rollback
+assert_rc "manual rollback exits 0" 0 "$WD_RC"
+assert_contains "manual rollback prints result" "$(combined_output)" \
+    "rolled back 0.3.0 -> 0.2.0"
+p3_assert_current_version "after rollback to 0.2.0" 0.2.0
+p3_assert_installed_links "after rollback to 0.2.0" 0.2.0
+assert_eq "rollback preserves both version dirs" "0.2.0 0.3.0 current " \
+    "$(p3_lib_entries)"
+assert_service_running "after manual rollback"
+_new_sup=$(p3_pid_from_file "$P3_RUN_DIR/supervisor.pid")
+assert_ne "rollback restarted supervisor" "$_old_sup" "$_new_sup"
+assert_files_equal "rollback preserves settings" "$ROOT/settings.expected" "$P3_SETTINGS"
+
+p3_stop_service
+assert_service_stopped "before stopped rollback"
+p3_run_cli rollback
+assert_rc "stopped rollback exits 0" 0 "$WD_RC"
+assert_contains "stopped rollback says service left stopped" "$(combined_output)" \
+    "service was stopped before rollback; left stopped"
+p3_assert_current_version "after stopped rollback" 0.3.0
+assert_service_stopped "after stopped rollback"
+assert_file_absent "stopped rollback leaves no supervisor pidfile" \
+    "$P3_RUN_DIR/supervisor.pid"
+
+printf '\n--- rollback without previous version fails cleanly ---\n'
+p3_root_new
+p3_make_release 0.1.0 working
+p3_set_latest 0.1.0
+p3_run_install --version 0.1.0
+assert_rc "single-version fresh install exits 0" 0 "$WD_RC"
+p3_run_cli rollback
+assert_rc "rollback with no previous version exits 1" 1 "$WD_RC"
+assert_contains "rollback no previous explains" "$(combined_output)" "no previous version"
+assert_service_running "single version still running after failed rollback"
+
+printf '\n--- update of stopped service stays stopped; failed update rollback stays stopped ---\n'
+p3_stop_service
+assert_service_stopped "stopped before stopped update"
+p3_make_release 0.4.0 working
+p3_make_release 0.5.0 broken
+p3_run_cli update --version 0.4.0
+assert_rc "CLI update of stopped service exits 0" 0 "$WD_RC"
+assert_contains "stopped update reports left stopped" "$(combined_output)" \
+    "service was stopped before update; left stopped"
+p3_assert_current_version "stopped update current 0.4.0" 0.4.0
+p3_assert_installed_links "stopped update links 0.4.0" 0.4.0
+assert_service_stopped "after stopped update"
+p3_run_install --update --version 0.5.0
+assert_rc "broken update of stopped service exits 1" 1 "$WD_RC"
+assert_contains "broken stopped update reports rollback" "$(combined_output)" \
+    "rolled back to 0.4.0"
+p3_assert_current_version "failed stopped update restores 0.4.0" 0.4.0
+assert_service_stopped "after failed stopped update"
+assert_eq "failed stopped update leaves only previous/current dirs" \
+    "0.1.0 0.4.0 current " "$(p3_lib_entries)"
+
+printf '\n--- interrupted update transaction recovered by installer ---\n'
+p3_root_new
+p3_make_release 0.1.0 working
+p3_make_release 0.2.0 working
+p3_set_latest 0.2.0
+p3_run_install --version 0.1.0
+assert_rc "interrupt-recovery setup install exits 0" 0 "$WD_RC"
+p3_run_install --update --version 0.2.0
+assert_rc "interrupt-recovery setup update exits 0" 0 "$WD_RC"
+# Simulate an activation killed after pointer/links moved to 0.9.0.
+printf 'keep-marker-old\n' > "$P3_LIB_DIR/0.1.0/keep-marker"
+cp -R "$P3_LIB_DIR/0.2.0" "$P3_LIB_DIR/0.9.0"
+printf '0.9.0\n' > "$P3_LIB_DIR/current"
+write_version_links 0.9.0
+write_transaction_fixture update activating 0.2.0 0.9.0 "" 1
+sleep 1
+p3_run_install --update --version 0.2.0
+assert_rc "installer recovery run exits 0" 0 "$WD_RC"
+assert_contains "installer recovery reports unfinished transaction" \
+    "$(combined_output)" "recovering unfinished update transaction"
+p3_assert_current_version "installer recovery restores 0.2.0" 0.2.0
+p3_assert_installed_links "installer recovery relinks 0.2.0" 0.2.0
+assert_path_gone "installer recovery removes half-installed 0.9.0" "$P3_LIB_DIR/0.9.0"
+assert_path_gone "installer recovery removes transaction file" "$P3_LIB_DIR/.transaction"
+assert_file_contains "installer recovery restarted old service" \
+    "$P3_RUN_DIR/supervisor.state" "state=running"
+assert_service_running "after installer recovery"
+
+printf '\n--- interrupted prepared downgrade keeps pre-existing target dir ---\n'
+write_transaction_fixture update prepared 0.2.0 0.1.0 .old.999 1
+p3_run_cli start
+assert_rc "CLI start recovers prepared transaction" 0 "$WD_RC"
+assert_contains "CLI recovery reports restored version" "$(combined_output)" \
+    "restored 0.2.0"
+p3_assert_current_version "prepared recovery keeps current 0.2.0" 0.2.0
+assert_file_exists "pre-existing 0.1.0 target dir preserved" "$P3_LIB_DIR/0.1.0/keep-marker"
+assert_path_gone "transaction consumed by CLI recovery" "$P3_LIB_DIR/.transaction"
+assert_service_running "after CLI prepared recovery"
+
+printf '\n--- interrupted activation with backup restored by CLI start ---\n'
+cp -R "$P3_LIB_DIR/0.1.0" "$P3_LIB_DIR/.old.999"
+printf 'new-half-installed\n' > "$P3_LIB_DIR/0.1.0/half-marker"
+printf '0.1.0\n' > "$P3_LIB_DIR/current"
+write_version_links 0.1.0
+write_transaction_fixture update activating 0.2.0 0.1.0 .old.999 1
+p3_run_cli start
+assert_rc "CLI start recovers backed-up target" 0 "$WD_RC"
+p3_assert_current_version "backup recovery restores current 0.2.0" 0.2.0
+p3_assert_installed_links "backup recovery relinks 0.2.0" 0.2.0
+assert_path_gone "backup recovery removed half-installed marker" \
+    "$P3_LIB_DIR/0.1.0/half-marker"
+assert_file_exists "backup recovery restored original 0.1.0 marker" \
+    "$P3_LIB_DIR/0.1.0/keep-marker"
+assert_path_gone "backup recovery removed backup dir" "$P3_LIB_DIR/.old.999"
+assert_path_gone "backup recovery removed transaction" "$P3_LIB_DIR/.transaction"
+assert_service_running "after CLI backup recovery"
+
+printf '\n--- interrupted transaction recovered by standalone init start ---\n'
+p3_stop_service
+assert_service_stopped "before init recovery"
+cp -R "$P3_LIB_DIR/0.2.0" "$P3_LIB_DIR/0.9.0"
+printf '0.9.0\n' > "$P3_LIB_DIR/current"
+write_version_links 0.9.0
+write_transaction_fixture update activating 0.2.0 0.9.0 "" 0
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "standalone init start recovers txn" 0 "$WD_RC"
+assert_contains "init recovery reports restored version" "$(combined_output)" \
+    "recovered unfinished update; restored 0.2.0"
+p3_assert_current_version "init recovery restores 0.2.0" 0.2.0
+assert_path_gone "init recovery removes 0.9.0" "$P3_LIB_DIR/0.9.0"
+assert_service_running "after init recovery"
+p3_stop_service
+
+printf '\n--- interrupted manual rollback preserves pre-existing target version dir ---\n'
+write_version_links 0.2.0
+printf '0.2.0\n' > "$P3_LIB_DIR/current"
+write_transaction_fixture rollback activating 0.2.0 0.1.0 "" 0
+p3_run_cli start
+assert_rc "interrupted rollback recovery start exits 0" 0 "$WD_RC"
+p3_assert_current_version "interrupted rollback restores pre-op current 0.2.0" 0.2.0
+p3_assert_installed_links "interrupted rollback relinks 0.2.0" 0.2.0
+assert_file_exists "interrupted rollback preserves previous 0.1.0 directory" \
+    "$P3_LIB_DIR/0.1.0/keep-marker"
+assert_file_exists "interrupted rollback preserves previous 0.1.0 manifest" \
+    "$P3_LIB_DIR/0.1.0/manifest"
+assert_path_gone "interrupted rollback consumes transaction" "$P3_LIB_DIR/.transaction"
+assert_service_running "after interrupted rollback recovery"
+p3_stop_service
+
+printf '\n--- interrupted fresh install removes fresh settings/data via recovery ---\n'
+p3_root_new
+p3_make_release 0.1.0 working
+p3_set_latest 0.1.0
+install_script "$REPO_DIR/bin/psiphon" "$ROOT/cli-copy"
+export P3_CLI_PATH="$ROOT/cli-copy"
+mkdir -p "$P3_LIB_DIR/0.1.0/bin" "$P3_PREFIX/bin" "$P3_PREFIX/sbin" \
+    "$P3_PREFIX/etc/init.d" "$P3_PREFIX/etc/psiphon" "$P3_DATA_DIR"
+printf '#!/bin/sh\nexit 0\n' > "$P3_LIB_DIR/0.1.0/bin/psiphon"
+chmod 755 "$P3_LIB_DIR/0.1.0/bin/psiphon"
+printf 'FORMAT_VERSION=1\nPACKAGE_VERSION=0.1.0\nARCH=aarch64\n' > "$P3_LIB_DIR/0.1.0/manifest"
+printf '0.1.0\n' > "$P3_LIB_DIR/current"
+printf 'EGRESS_REGION=""\n' > "$P3_SETTINGS"
+printf '{}\n' > "$P3_CONFIG"
+ln -s "$P3_LIB_DIR/0.1.0/bin/psiphon" "$P3_PREFIX/bin/psiphon"
+cat > "$P3_LIB_DIR/.transaction" <<'EOF'
+version=1
+op=install
+phase=activating
+from=
+to=0.1.0
+backup=
+was_running=0
+fresh=1
+settings_existed=0
+data_existed=0
+EOF
+p3_run_cli rollback
+assert_rc "fresh recovery then rollback fails because nothing installed" 1 "$WD_RC"
+assert_path_gone "fresh recovery removed half-installed version dir" "$P3_LIB_DIR/0.1.0"
+assert_path_gone "fresh recovery removed current pointer" "$P3_LIB_DIR/current"
+assert_path_gone "fresh recovery removed stable bin link" "$P3_PREFIX/bin/psiphon"
+assert_path_gone "fresh recovery removed freshly created settings" "$P3_SETTINGS"
+assert_path_gone "fresh recovery removed generated config" "$P3_CONFIG"
+assert_path_gone "fresh recovery removed freshly created data dir" "$P3_DATA_DIR"
+assert_path_gone "fresh recovery removed transaction file" "$P3_LIB_DIR/.transaction"
+
+printf '\n--- invalid transaction metadata cannot escape install dir ---\n'
+p3_reset_installed_root
+p3_stop_service
+printf 'outside-sentinel\n' > "$ROOT/outside-sentinel"
+cat > "$P3_LIB_DIR/.transaction" <<'EOF'
+version=1
+op=update
+phase=activating
+from=0.1.0
+to=../../outside-sentinel
+backup=
+was_running=1
+fresh=0
+EOF
+p3_run_cli start
+assert_rc "CLI refuses invalid transaction target" 1 "$WD_RC"
+assert_contains "CLI reports invalid transaction target" "$(combined_output)" \
+    "refusing invalid transaction target version"
+assert_file_exists "invalid transaction target did not delete outside sentinel" \
+    "$ROOT/outside-sentinel"
+p3_assert_current_version "invalid transaction leaves current unchanged" 0.1.0
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init refuses invalid transaction target" 1 "$WD_RC"
+assert_contains "init reports invalid transaction metadata" "$(combined_output)" \
+    "refusing invalid transaction metadata"
+assert_file_exists "init invalid transaction target sentinel intact" \
+    "$ROOT/outside-sentinel"
+rm -f "$P3_LIB_DIR/.transaction"
+p3_run_cli start
+assert_rc "service start works after invalid transaction removed" 0 "$WD_RC"
+p3_stop_service
+
+printf '\n--- committed recovery refuses to delete backup when target is missing ---\n'
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "committed-missing-target setup exits 0" 0 "$WD_RC"
+p3_stop_service
+p3_prepare_cli_copy || exit 1
+cp -R "$P3_LIB_DIR/0.1.0" "$P3_LIB_DIR/.old.999"
+printf '0.2.0\n' > "$P3_LIB_DIR/current"
+rm -rf "$P3_LIB_DIR/0.2.0"
+write_transaction_fixture update committed 0.1.0 0.2.0 .old.999 1
+p3_run_cli start
+assert_rc "committed recovery fails when target version is missing" 1 "$WD_RC"
+assert_contains "committed missing-target explains refusal" "$(combined_output)" \
+    "cannot finish committed transaction"
+assert_file_exists "committed missing-target keeps backup version" "$P3_LIB_DIR/.old.999/manifest"
+assert_file_exists "committed missing-target keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_service_stopped "no half-committed service started"
+
+printf '\n--- CLI start recovers transaction even when init symlink is broken ---\n'
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "broken-init recovery setup update exits 0" 0 "$WD_RC"
+p3_prepare_cli_copy || exit 1
+cp -R "$P3_LIB_DIR/0.2.0" "$P3_LIB_DIR/0.9.0"
+printf '0.9.0\n' > "$P3_LIB_DIR/current"
+write_version_links 0.9.0
+rm -f "$P3_INIT"
+write_transaction_fixture update activating 0.2.0 0.9.0 "" 1
+p3_run_cli start
+assert_rc "CLI start recovers broken-init transaction" 0 "$WD_RC"
+assert_contains "broken-init recovery restores version" "$(combined_output)" \
+    "restored 0.2.0"
+p3_assert_current_version "broken-init recovery current 0.2.0" 0.2.0
+p3_assert_installed_links "broken-init recovery relinks 0.2.0" 0.2.0
+assert_path_gone "broken-init recovery removes 0.9.0" "$P3_LIB_DIR/0.9.0"
+assert_service_running "after broken-init recovery"
+
+printf '\n--- committed transaction cleanup is finished without rollback ---\n'
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "committed recovery setup update exits 0" 0 "$WD_RC"
+p3_stop_service
+write_version_links 0.2.0
+printf '0.2.0\n' > "$P3_LIB_DIR/current"
+cp -R "$P3_LIB_DIR/0.1.0" "$P3_LIB_DIR/.old.999"
+write_transaction_fixture update committed 0.1.0 0.2.0 .old.999 1
+p3_run_cli start
+assert_rc "committed recovery start exits 0" 0 "$WD_RC"
+p3_assert_current_version "committed recovery keeps new version" 0.2.0
+assert_path_gone "committed recovery removes backup" "$P3_LIB_DIR/.old.999"
+assert_path_gone "committed recovery removes txn" "$P3_LIB_DIR/.transaction"
+assert_service_running "after committed cleanup"
+
+finish_tests

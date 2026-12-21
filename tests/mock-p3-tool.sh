@@ -84,6 +84,20 @@ case "$TOOL" in
             exit 1
         fi
         _df_avail=$(conf_get df_avail 1048576)
+        _df_path=""
+        for _df_arg in "$@"; do
+            case "$_df_arg" in
+                -*) ;;
+                *) _df_path=$_df_arg ;;
+            esac
+        done
+        case "$_df_path" in
+            */tmp)
+                if [ -f "$CONF/df_avail_tmp" ]; then
+                    _df_avail=$(conf_get df_avail_tmp "$_df_avail")
+                fi
+                ;;
+        esac
         printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
         printf 'mockfs 104857600 0 %s 1%% /\n' "$_df_avail"
         exit 0
@@ -150,6 +164,7 @@ case "$TOOL" in
             exit 1
         fi
         mkdir -p "$CONF" 2>/dev/null || true
+        _raw_args=$*
         _curl_out=""
         _curl_url=""
         while [ "$#" -gt 0 ]; do
@@ -201,7 +216,16 @@ case "$TOOL" in
                     ;;
             esac
         done
-        printf 'url=%s out=%s\n' "$_curl_url" "$_curl_out" >> "$CONF/curl.log"
+        printf 'url=%s out=%s args=%s\n' "$_curl_url" "$_curl_out" "$_raw_args" >> "$CONF/curl.log"
+        _delay_match=$(conf_get curl_delay_match "")
+        if [ -n "$_delay_match" ]; then
+            case "$_curl_url" in
+                *"$_delay_match"*)
+                    : > "$CONF/curl_delay.marker"
+                    sleep "$(conf_get curl_delay_sec 1)"
+                    ;;
+            esac
+        fi
         _base=$(conf_get release_base "")
         if [ -n "$_base" ]; then
             case "$_curl_url" in

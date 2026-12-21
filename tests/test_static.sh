@@ -130,6 +130,8 @@ for _f in $PROD_FILES; do
                 ;;
             *"tr '\\0' ' ' < \"/proc/"*"/cmdline\""*"| grep -F"*)
                 ;;
+            *"tr '\\0' '\\n' < \"/proc/"*"/cmdline\""*"| awk"*)
+                ;;
             *)
                 fail "unexpected /proc cmdline handling: $_f:$_line"
                 _cmdline_bad=1

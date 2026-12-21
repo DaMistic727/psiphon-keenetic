@@ -105,10 +105,11 @@ seed_generation_baseline
 curl_conf_set live_fail_times=2
 curl_conf_set live_fail_rc=7
 curl_conf_set live_fail_code=000
+curl_conf_set trace_rc=7
 curl_conf_set trace_loc=US
 curl_conf_set trace_ip=198.51.100.50
 after_rotate_from_current live_fail_times=0 live_rc=0 live_code=204 \
-    trace_loc=US trace_ip=198.51.100.60 google_gl=RU
+    trace_rc=0 trace_loc=US trace_ip=198.51.100.60 google_gl=RU
 run_watchdog
 assert_rc "post-rotation google denial exits 1" 1 "$WD_RC"
 assert_eq "state BACKOFF after google denial" "BACKOFF" \

@@ -26,7 +26,8 @@ write_client_denied_state
 old_client=$(cat "$RUN_DIR/client.pid")
 curl_conf_set live_rc=7
 curl_conf_set live_code=000
-after_rotate_from_current live_rc=0 live_code=204 \
+curl_conf_set trace_rc=7
+after_rotate_from_current live_rc=0 live_code=204 trace_rc=0 \
     trace_ip=198.51.100.20 trace_loc=NL
 run_watchdog
 assert_rc "rotation followed by healthy tunnel exits 0" 0 "$WD_RC"
@@ -59,7 +60,7 @@ else
 fi
 assert_eq "two failing liveness attempts plus one ready poll" "3" \
     "$(count_calls 'url=https://www.gstatic.com/generate_204')"
-assert_eq "proxied trace fetched once after rotation" "1" \
+assert_eq "proxied trace fetched once for failed backup and once after rotation" "2" \
     "$(count_calls 'socks=1 noproxy=0 url=https://www.cloudflare.com/cdn-cgi/trace')"
 assert_eq "WAN probes not repeated after rotation" "2" \
     "$(count_calls 'socks=0 noproxy=1 url=')"
@@ -139,7 +140,8 @@ settings_set TUNNEL_READY_TIMEOUT_SEC 1
 settings_set POST_ROTATE_POLL_SEC 1
 curl_conf_set live_rc=7
 curl_conf_set live_code=000
-after_rotate_from_current live_rc=7 live_code=000
+curl_conf_set trace_rc=7
+after_rotate_from_current live_rc=7 live_code=000 trace_rc=7
 run_watchdog
 assert_rc "post-rotation readiness timeout exits 1" 1 "$WD_RC"
 assert_eq "state BACKOFF on readiness timeout" "BACKOFF" "$(kv_get "$STATE_FILE" state)"

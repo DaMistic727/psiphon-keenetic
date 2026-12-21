@@ -21,7 +21,13 @@ grep_i() {
 }
 
 only_active_entries() {
-    assert_eq "$1: only active version dir remains" "$2 current " \
+    _oae_expected=$2
+    if [ -n "${3:-}" ]; then
+        _oae_expected="$2 $3 current "
+    else
+        _oae_expected="$2 current "
+    fi
+    assert_eq "$1: expected version dirs remain" "$_oae_expected" \
         "$(p3_lib_entries)"
 }
 
@@ -57,7 +63,7 @@ assert_rollback_state() {
     p3_assert_current_version "$_arbs_desc" "$_arbs_ver"
     p3_assert_installed_links "$_arbs_desc" "$_arbs_ver"
     p3_assert_active_layout "$_arbs_desc" "$_arbs_ver"
-    only_active_entries "$_arbs_desc" "$_arbs_ver"
+    only_active_entries "$_arbs_desc" 0.1.0 "$_arbs_ver"
     assert_files_equal "$_arbs_desc: settings bytes preserved" \
         "$ROOT/settings.expected" "$P3_SETTINGS"
     assert_files_equal "$_arbs_desc: datastore sentinel preserved" \
@@ -191,7 +197,7 @@ assert_file_contains "installer downloaded 0.2.0 SHA256SUMS" "$P3_MOCKCONF/curl.
 p3_assert_current_version "updated 0.2.0" 0.2.0
 p3_assert_active_layout "updated 0.2.0" 0.2.0
 p3_assert_installed_links "updated 0.2.0" 0.2.0
-only_active_entries "updated 0.2.0" 0.2.0
+only_active_entries "updated 0.2.0" 0.1.0 0.2.0
 assert_file_contains "updated 0.2.0 manifest ARCH=aarch64" \
     "$P3_LIB_DIR/0.2.0/manifest" "ARCH=aarch64"
 assert_files_equal "update preserves settings bytes" \
@@ -228,7 +234,7 @@ assert_files_equal "already up to date leaves settings bytes" \
 assert_files_equal "already up to date leaves datastore sentinel" \
     "$ROOT/sentinel.expected" "$P3_DATA_DIR/sentinel.txt"
 p3_assert_current_version "already up to date" 0.2.0
-only_active_entries "already up to date" 0.2.0
+only_active_entries "already up to date" 0.1.0 0.2.0
 p3_assert_no_temp_leftovers "already up to date"
 
 # Explicit --version already up to date also avoids installer download.
@@ -264,6 +270,7 @@ _old_cli=$(p3_pid_from_file "$P3_RUN_DIR/client.pid")
 p3_clear_mock_logs
 p3_run_cli update
 assert_rollback_state "broken 0.3.0 update" 0.2.0 "$_old_sup" "$_old_cli"
+only_active_entries "broken 0.3.0 update" 0.1.0 0.2.0
 assert_path_gone "broken update removed new 0.3.0 dir" "$P3_LIB_DIR/0.3.0"
 assert_file_contains "broken update downloaded 0.3.0 archive" "$P3_MOCKCONF/curl.log" \
     "/download/v0.3.0/psiphon-keenetic-0.3.0-aarch64.tar.gz"
@@ -293,7 +300,7 @@ assert_file_contains "same-version --force downloaded 0.2.0 archive" \
 p3_assert_current_version "same-version force" 0.2.0
 p3_assert_active_layout "same-version force" 0.2.0
 p3_assert_installed_links "same-version force" 0.2.0
-only_active_entries "same-version force" 0.2.0
+only_active_entries "same-version force" 0.1.0 0.2.0
 assert_path_gone "same-version force replaced old version dir content" \
     "$P3_LIB_DIR/0.2.0/force-marker"
 assert_files_equal "same-version force preserves settings bytes" \

@@ -102,3 +102,7 @@ curl --socks5-hostname 127.0.0.1:10810 -o /dev/null -w "Speed: %{speed_download}
 - Настройки сервиса: `/opt/etc/psiphon/settings.conf`
 - Шаблон конфига Psiphon: `/opt/etc/psiphon/psiphon.config.in`
 - Логи (в RAM, с авторотацией): `/tmp/psiphon/log/`
+
+## Благодарности
+
+Большая благодарность [Chara-Freedom/vps-psiphon](https://github.com/Chara-Freedom/vps-psiphon) — оригинальному проекту и его автору, чьи идеи и наработки легли в основу `psiphon-keenetic`.

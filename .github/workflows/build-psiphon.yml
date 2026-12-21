@@ -29,11 +29,18 @@ on:
           - "false"
           - "true"
   schedule:
-    # Weekly rebuild against the latest upstream release.
+    # Weekly reproducibility rebuild of the pinned upstream commit.
     - cron: "23 3 * * 1"
 
 permissions:
   contents: read
+
+env:
+  # Pinned upstream release and commit for reproducible, immutable builds.
+  # Override only explicitly via workflow_dispatch upstream_tag; the resolved
+  # commit SHA is still recorded and used for all build jobs.
+  DEFAULT_UPSTREAM_TAG: v2.0.44
+  DEFAULT_UPSTREAM_SHA: 97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21
 
 concurrency:
   group: build-psiphon-${{ github.ref }}-${{ github.event_name }}
@@ -46,12 +53,15 @@ jobs:
     timeout-minutes: 10
     outputs:
       upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.go.outputs.upstream_sha }}
       upstream_rev: ${{ steps.go.outputs.upstream_rev }}
       go_version: ${{ steps.go.outputs.go_version }}
+      build_date: ${{ steps.go.outputs.build_date }}
+      source_date_epoch: ${{ steps.go.outputs.source_date_epoch }}
       package_version: ${{ steps.resolve.outputs.package_version }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: project
           fetch-depth: 1
@@ -93,10 +103,7 @@ jobs:
             exit 1
           fi
 
-          upstream_tag="${INPUT_UPSTREAM_TAG:-}"
-          if [ -z "$upstream_tag" ]; then
-            upstream_tag="$(gh api repos/Psiphon-Labs/psiphon-tunnel-core/releases/latest --template '{{.tag_name}}')"
-          fi
+          upstream_tag="${INPUT_UPSTREAM_TAG:-$DEFAULT_UPSTREAM_TAG}"
           case "$upstream_tag" in
             ""|null|*[!A-Za-z0-9._/-]*|*..*)
               echo "::error::Invalid or empty upstream tag: '$upstream_tag'" >&2
@@ -142,7 +149,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout psiphon-tunnel-core
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Psiphon-Labs/psiphon-tunnel-core
           ref: ${{ steps.resolve.outputs.upstream_tag }}
@@ -151,6 +158,10 @@ jobs:
 
       - name: Resolve Go toolchain and upstream revision
         id: go
+        env:
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          PINNED_UPSTREAM_TAG: ${{ env.DEFAULT_UPSTREAM_TAG }}
+          PINNED_UPSTREAM_SHA: ${{ env.DEFAULT_UPSTREAM_SHA }}
         run: |
           set -eu
           go_version="$(awk '
@@ -169,13 +180,83 @@ jobs:
               exit 1
               ;;
           esac
-          upstream_rev="$(git -C upstream rev-parse --short=10 HEAD)"
+          upstream_sha="$(git -C upstream rev-parse HEAD)"
+          case "$upstream_sha" in
+            *[!0-9a-f]*|"")
+              echo "::error::Invalid upstream commit SHA '$upstream_sha'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${upstream_sha#????????????????????????????????????????}" != "" ]; then
+            echo "::error::Upstream SHA '$upstream_sha' is not a full 40-character commit SHA" >&2
+            exit 1
+          fi
+          if [ -z "${INPUT_UPSTREAM_TAG:-}" ] && [ "$upstream_sha" != "$PINNED_UPSTREAM_SHA" ]; then
+            echo "::error::Pinned upstream tag ${PINNED_UPSTREAM_TAG} resolved to ${upstream_sha}, expected ${PINNED_UPSTREAM_SHA}" >&2
+            exit 1
+          fi
+          source_date_epoch="$(git -C upstream show -s --format=%ct HEAD)"
+          build_date="$(date -u -d "@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
           echo "Go version: ${go_version}"
-          echo "Upstream revision: ${upstream_rev}"
+          echo "Upstream revision: ${upstream_sha}"
+          echo "Build date: ${build_date} (source_date_epoch=${source_date_epoch})"
           {
             echo "go_version=${go_version}"
-            echo "upstream_rev=${upstream_rev}"
+            echo "upstream_sha=${upstream_sha}"
+            echo "upstream_rev=${upstream_sha}"
+            echo "source_date_epoch=${source_date_epoch}"
+            echo "build_date=${build_date}"
           } >> "$GITHUB_OUTPUT"
+
+  security:
+    name: Dependency vulnerability audit
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout pinned psiphon-tunnel-core
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Psiphon-Labs/psiphon-tunnel-core
+          ref: ${{ needs.resolve.outputs.upstream_sha }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ needs.resolve.outputs.go_version }}
+          cache: false
+
+      - name: Run govulncheck on upstream ConsoleClient
+        run: |
+          set -eu
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          cd upstream/ConsoleClient
+          report="${RUNNER_TEMP}/govulncheck.txt"
+          set +e
+          "$(go env GOPATH)/bin/govulncheck" -mode=source . > "$report" 2>&1
+          rc=$?
+          set -e
+          cat "$report"
+          if [ "$rc" -eq 0 ]; then
+            echo "govulncheck: no known vulnerabilities in reachable symbols"
+            exit 0
+          fi
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning::govulncheck reported advisories in pinned upstream Go dependencies; recorded in V0.1.3_REPORT.md"
+            {
+              echo "### govulncheck advisory audit"
+              echo ""
+              echo "Pinned upstream psiphon-tunnel-core v2.0.44 reports Go module advisories (exit code 3)."
+              echo "See the job log and V0.1.3_REPORT.md; update upstream when fixed releases are available."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::govulncheck failed to run correctly (rc=$rc)" >&2
+          exit "$rc"
 
   build:
     name: Build linux/${{ matrix.arch }}
@@ -207,15 +288,15 @@ jobs:
 
     steps:
       - name: Checkout psiphon-tunnel-core
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Psiphon-Labs/psiphon-tunnel-core
-          ref: ${{ needs.resolve.outputs.upstream_tag }}
+          ref: ${{ needs.resolve.outputs.upstream_sha }}
           path: upstream
           fetch-depth: 1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ needs.resolve.outputs.go_version }}
           cache: false
@@ -227,7 +308,9 @@ jobs:
           TARGET_GOARCH: ${{ matrix.goarch }}
           TARGET_GOARM: ${{ matrix.goarm }}
           TARGET_GOMIPS: ${{ matrix.gomips }}
-          UPSTREAM_REV: ${{ needs.resolve.outputs.upstream_rev }}
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          BUILD_DATE: ${{ needs.resolve.outputs.build_date }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         run: |
           set -eu
           export CGO_ENABLED=0
@@ -241,13 +324,14 @@ jobs:
           if [ -n "$TARGET_GOMIPS" ]; then
             export GOMIPS="$TARGET_GOMIPS"
           fi
-
-          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          go_version="$(go env GOVERSION)"
-          if [ -z "$UPSTREAM_REV" ]; then
-            UPSTREAM_REV="$(git -C upstream rev-parse --short=10 HEAD)"
+          if [ "$(git -C upstream rev-parse HEAD)" != "$UPSTREAM_SHA" ]; then
+            echo "::error::Checked out upstream commit does not match pinned ${UPSTREAM_SHA}" >&2
+            exit 1
           fi
-          upstream_rev="$UPSTREAM_REV"
+
+          build_date="$BUILD_DATE"
+          go_version="$(go env GOVERSION)"
+          upstream_rev="$UPSTREAM_SHA"
           ldflags="-s -w -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildDate=${build_date} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRepo=https://github.com/Psiphon-Labs/psiphon-tunnel-core.git -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRev=${upstream_rev} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.goVersion=${go_version}"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
@@ -302,7 +386,7 @@ jobs:
           echo "QEMU smoke test passed for ${ARCH}"
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: psiphon-tunnel-core-linux-${{ matrix.arch }}
           path: |
@@ -316,15 +400,19 @@ jobs:
     needs: [resolve, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout project
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: project
           fetch-depth: 1
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: psiphon-tunnel-core-linux-*
           path: binaries
@@ -335,9 +423,13 @@ jobs:
           PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
           UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
           UPSTREAM_REV: ${{ needs.resolve.outputs.upstream_rev }}
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
           GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+          BUILD_DATE: ${{ needs.resolve.outputs.build_date }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         run: |
           set -eu
+          set -o pipefail
 
           for f in \
             project/bin/psiphon \
@@ -359,14 +451,14 @@ jobs:
             fi
           done
 
-          for val in "$PACKAGE_VERSION" "$UPSTREAM_TAG" "$UPSTREAM_REV" "$GO_VERSION"; do
+          for val in "$PACKAGE_VERSION" "$UPSTREAM_TAG" "$UPSTREAM_REV" "$UPSTREAM_SHA" "$GO_VERSION" "$BUILD_DATE" "$SOURCE_DATE_EPOCH"; do
             if [ -z "$val" ]; then
               echo "::error::Missing resolved build metadata" >&2
               exit 1
             fi
           done
 
-          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          build_date="$BUILD_DATE"
           rm -rf build dist
           mkdir -p build dist
 
@@ -400,16 +492,19 @@ jobs:
           FORMAT_VERSION=1
           PACKAGE_VERSION=${PACKAGE_VERSION}
           UPSTREAM_TAG=${UPSTREAM_TAG}
+          UPSTREAM_SHA=${UPSTREAM_SHA}
           UPSTREAM_REV=${UPSTREAM_REV}
           ARCH=${arch}
           GO_VERSION=${GO_VERSION}
           BUILD_DATE=${build_date}
+          SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
           EOF
 
             chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest"
             chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
 
-            tar -czf "dist/${name}.tar.gz" -C build "$name"
+            tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
+              --numeric-owner -C build -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
             tar -tzf "dist/${name}.tar.gz" > "build/${name}.files"
             for rel in \
               bin/psiphon \
@@ -451,8 +546,22 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           cat dist/SHA256SUMS
 
+      - name: Attest release artifacts
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-aarch64.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
+            dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
+            dist/install.sh
+            dist/uninstall.sh
+            dist/VERSION
+            dist/SHA256SUMS
+
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: psiphon-keenetic-release-${{ needs.resolve.outputs.package_version }}
           path: |
@@ -473,7 +582,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout project
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
 
@@ -485,6 +594,17 @@ jobs:
             sudo apt-get install -y --no-install-recommends shellcheck
           fi
           shellcheck --version
+
+      - name: POSIX dash syntax check
+        run: |
+          set -eu
+          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing shell script: $f" >&2
+              exit 1
+            fi
+            dash -n "$f"
+          done
 
       - name: Shellcheck production and test scripts
         run: |
@@ -533,7 +653,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [resolve, build, package, tests]
+    needs: [resolve, build, package, tests, security]
     if: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -541,7 +661,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: psiphon-keenetic-release-${{ needs.resolve.outputs.package_version }}
           path: release
@@ -586,12 +706,13 @@ jobs:
           done
           sha256sum -c SHA256SUMS
 
-      - name: Create or update GitHub release
+      - name: Create immutable GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
           UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
         run: |
           set -eu
           tag="v${PACKAGE_VERSION}"
@@ -604,37 +725,26 @@ jobs:
           version_file="release/VERSION"
           sums="release/SHA256SUMS"
 
-          upload_existing() {
-            gh release upload "$tag" \
-              "$aarch64" "$armv7" "$mipsel" "$mips" \
-              "$install" "$uninstall" "$version_file" "$sums" \
-              --clobber
-          }
-
           notes="Psiphon for Keenetic ${PACKAGE_VERSION}
 
-          Upstream psiphon-tunnel-core: ${UPSTREAM_TAG}
-          Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, uninstall.sh, VERSION and SHA256SUMS."
+          Upstream psiphon-tunnel-core: ${UPSTREAM_TAG} (${UPSTREAM_SHA})
+          Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, uninstall.sh, VERSION and SHA256SUMS.
+          Build provenance attestations are available via GitHub artifact attestations."
 
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release ${tag} exists; uploading assets with --clobber"
-            upload_existing
-          else
-            echo "Creating release ${tag} at ${GITHUB_SHA}"
-            if ! gh release create "$tag" \
-              "$aarch64" "$armv7" "$mipsel" "$mips" \
-              "$install" "$uninstall" "$version_file" "$sums" \
-              --target "$GITHUB_SHA" \
-              --title "psiphon-keenetic ${PACKAGE_VERSION}" \
-              --notes "$notes"
-            then
-              if gh release view "$tag" >/dev/null 2>&1; then
-                echo "Release ${tag} appeared concurrently; uploading assets with --clobber"
-                upload_existing
-              else
-                echo "::error::Failed to create release ${tag}" >&2
-                exit 1
-              fi
-            fi
+            echo "::error::Release ${tag} already exists; refusing to overwrite immutable release assets" >&2
+            exit 1
+          fi
+
+          echo "Creating release ${tag} at ${GITHUB_SHA}"
+          if ! gh release create "$tag" \
+            "$aarch64" "$armv7" "$mipsel" "$mips" \
+            "$install" "$uninstall" "$version_file" "$sums" \
+            --target "$GITHUB_SHA" \
+            --title "psiphon-keenetic ${PACKAGE_VERSION}" \
+            --notes "$notes"
+          then
+            echo "::error::Failed to create release ${tag}; immutable release assets are never overwritten" >&2
+            exit 1
           fi
           gh release view "$tag" --json url --template '{{.url}}{{"\n"}}' || true

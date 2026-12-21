@@ -1,0 +1,104 @@
+#!/bin/sh
+# shellcheck disable=SC1091  # sourcing test helpers
+# shellcheck disable=SC2016  # literal grep patterns
+# Coverage (v0.1.3 P1.6/P2): workflow supply-chain pins, immutable release,
+# provenance permissions, reproducible build inputs, govulncheck job,
+# documentation/release metadata presence and TLS verification flags.
+TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$TESTS_DIR/lib.sh"
+
+WF="$REPO_DIR/.github/workflows/build-psiphon.yml"
+
+printf '\n--- GitHub Actions are pinned to full commit SHAs ---\n'
+_bad_uses=""
+_total_uses=0
+while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+        *uses:*)
+            _total_uses=$((_total_uses + 1))
+            _ref=${_line#*uses:}
+            _ref=$(printf '%s\n' "$_ref" | awk '{print $1}')
+            case "$_ref" in
+                *@[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+                *) _bad_uses="$_bad_uses $_ref" ;;
+            esac
+            ;;
+    esac
+done < "$WF"
+assert_eq "workflow has pinned actions" "" "$_bad_uses"
+assert_num_ge "workflow action uses scanned" "$_total_uses" 6
+
+printf '\n--- upstream, reproducibility and immutable release policy ---\n'
+assert_file_contains "pinned upstream tag v2.0.44" "$WF" "DEFAULT_UPSTREAM_TAG: v2.0.44"
+assert_file_contains "pinned upstream full SHA" "$WF" \
+    "DEFAULT_UPSTREAM_SHA: 97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21"
+assert_file_contains "resolve verifies pinned SHA" "$WF" \
+    "Pinned upstream tag"
+assert_file_contains "build checks out resolved SHA" "$WF" \
+    "needs.resolve.outputs.upstream_sha"
+assert_file_contains "build checks resolved SHA on disk" "$WF" \
+    "Checked out upstream commit does not match pinned"
+assert_file_contains "manifest includes UPSTREAM_SHA" "$WF" \
+    "UPSTREAM_SHA=\${UPSTREAM_SHA}"
+assert_file_contains "manifest includes GO_VERSION" "$WF" \
+    "GO_VERSION=\${GO_VERSION}"
+assert_file_contains "manifest includes BUILD_DATE" "$WF" \
+    "BUILD_DATE=\${build_date}"
+assert_file_contains "manifest includes SOURCE_DATE_EPOCH" "$WF" \
+    "SOURCE_DATE_EPOCH=\${SOURCE_DATE_EPOCH}"
+assert_file_contains "reproducible tar mtime" "$WF" 'tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}"'
+assert_file_contains "reproducible gzip no timestamp" "$WF" "gzip -n -9"
+assert_file_not_contains "release never uses --clobber" "$WF" "--clobber"
+assert_file_contains "release refuses overwriting existing release" "$WF" \
+    "refusing to overwrite immutable release assets"
+assert_file_contains "release job waits for security audit" "$WF" \
+    "needs: [resolve, build, package, tests, security]"
+
+printf '\n--- provenance permissions and vulnerability audit ---\n'
+assert_file_contains "attest action present" "$WF" "actions/attest-build-provenance@"
+assert_file_contains "package job id-token permission" "$WF" "id-token: write"
+assert_file_contains "package job attestations permission" "$WF" "attestations: write"
+assert_file_contains "attestation skipped on pull_request" "$WF" \
+    "if: github.event_name != 'pull_request'"
+assert_file_contains "security audit job present" "$WF" "Dependency vulnerability audit"
+assert_file_contains "govulncheck pinned version" "$WF" "govulncheck@v1.1.4"
+assert_file_contains "Alpine BusyBox ash tests present" "$WF" "ash tests/run-all.sh"
+assert_file_contains "dash syntax check present" "$WF" "dash -n"
+
+printf '\n--- TLS verification is never disabled in installer/update paths ---\n'
+_bad_tls=""
+for _f in install.sh bin/psiphon uninstall.sh; do
+    if awk '!/^[[:space:]]*#/ && /curl/ && /(^|[[:space:]])(-k|--insecure)([[:space:]]|$)/' \
+        "$REPO_DIR/$_f" | grep -q .; then
+        _bad_tls="$_bad_tls $_f"
+    fi
+done
+assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
+
+printf '\n--- version, docs, security and issue templates ---\n'
+assert_eq "VERSION is 0.1.3" "0.1.3" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+for _rel in \
+    CHANGELOG.md \
+    SECURITY.md \
+    V0.1.3_REPORT.md \
+    .github/ISSUE_TEMPLATE/bug_report.yml
+do
+    if [ -s "$REPO_DIR/$_rel" ]; then
+        pass "documentation present: $_rel"
+    else
+        fail "documentation present: $_rel"
+    fi
+done
+assert_file_contains "README documents status --json" "$REPO_DIR/README.md" "status --json"
+assert_file_contains "README documents psiphon wait" "$REPO_DIR/README.md" "psiphon wait"
+assert_file_contains "README documents psiphon rollback" "$REPO_DIR/README.md" "psiphon rollback"
+assert_file_contains "README documents psiphon version" "$REPO_DIR/README.md" "psiphon version"
+assert_file_contains "README documents update --check" "$REPO_DIR/README.md" "update --check"
+assert_file_contains "README documents rotate datastore caveat" "$REPO_DIR/README.md" \
+    "datastore"
+assert_file_contains "report records P1.3 NO-GO" "$REPO_DIR/V0.1.3_REPORT.md" "NO-GO"
+assert_file_contains "CHANGELOG records 0.1.3" "$REPO_DIR/CHANGELOG.md" "0.1.3"
+assert_file_contains "SECURITY documents reporting process" "$REPO_DIR/SECURITY.md" \
+    "Report"
+
+finish_tests

@@ -109,7 +109,7 @@ case "$TOOL" in
             exit 1
         fi
         case " $* " in
-            *" -o "*|*" -p "*)
+            *" -o "*|*" -p "*|*" -eo "*|*" -e "*)
                 _ps_real=${P3_REAL_PS:-/bin/ps}
                 exec "$_ps_real" "$@"
                 ;;

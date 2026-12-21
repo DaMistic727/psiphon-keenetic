@@ -47,10 +47,27 @@ psiphon logs 50         # последние 50 строк логов клиен
 psiphon watchdog on|off # включить/выключить фоновый watchdog
 psiphon doctor          # диагностика окружения и прав
 psiphon update          # обновиться до последнего релиза
-psiphon uninstall       # удалить сервис (--keep-config сохранит настройки)
+psiphon remove          # полностью удалить сервис и все его следы (алиас uninstall)
+psiphon uninstall       # то же самое; --keep-config сохранит настройки и data
 ```
 
 *Если команда `psiphon` не найдена, используйте полный путь `/opt/bin/psiphon` или добавьте `/opt/bin` в `PATH`.*
+
+## Полное удаление
+
+Удалить Psiphon вместе с сервисом, версиями, симлинками, настройками, datastore, логами, PID/lock-файлами, временными каталогами и всеми процессами (включая осиротевшие) можно одной командой по SSH:
+
+```sh
+curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/uninstall.sh | sh
+```
+
+Скрипт попросит подтверждение (`yes`). Для неинтерактивного запуска добавьте `--yes`:
+
+```sh
+curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/uninstall.sh | sh -s -- --yes
+```
+
+Флаг `--keep-config` сохраняет только `/opt/etc/psiphon/settings.conf` и каталог данных. То же удаление доступно из установленного CLI: `psiphon remove --yes` или `psiphon uninstall --yes`.
 
 ## Интеграция с awg-manager / sing-box / XKeen
 

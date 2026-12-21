@@ -350,7 +350,8 @@ jobs:
             project/etc/psiphon/psiphon.config.in \
             project/LICENSE \
             project/VERSION \
-            project/install.sh
+            project/install.sh \
+            project/uninstall.sh
           do
             if [ ! -f "$f" ]; then
               echo "::error::Required project file missing: $f" >&2
@@ -432,7 +433,8 @@ jobs:
           done
 
           cp project/install.sh dist/install.sh
-          chmod 755 dist/install.sh
+          cp project/uninstall.sh dist/uninstall.sh
+          chmod 755 dist/install.sh dist/uninstall.sh
           printf '%s\n' "$PACKAGE_VERSION" > dist/VERSION
           chmod 644 dist/VERSION
 
@@ -443,7 +445,7 @@ jobs:
               "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
               "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
               "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
-              install.sh > SHA256SUMS
+              install.sh uninstall.sh > SHA256SUMS
           )
           chmod 644 dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
@@ -459,6 +461,7 @@ jobs:
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
             dist/install.sh
+            dist/uninstall.sh
             dist/VERSION
             dist/SHA256SUMS
           if-no-files-found: error
@@ -486,7 +489,7 @@ jobs:
       - name: Shellcheck production and test scripts
         run: |
           set -eu
-          for f in install.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
+          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing shell script: $f" >&2
               exit 1
@@ -555,6 +558,7 @@ jobs:
             "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
             install.sh \
+            uninstall.sh \
             VERSION \
             SHA256SUMS
           do
@@ -572,7 +576,8 @@ jobs:
             "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
-            install.sh
+            install.sh \
+            uninstall.sh
           do
             if ! awk -v f="$f" '$2 == f { found = 1 } END { exit(found ? 0 : 1) }' SHA256SUMS; then
               echo "::error::SHA256SUMS does not list ${f}" >&2
@@ -595,20 +600,21 @@ jobs:
           mipsel="release/psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz"
           mips="release/psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz"
           install="release/install.sh"
+          uninstall="release/uninstall.sh"
           version_file="release/VERSION"
           sums="release/SHA256SUMS"
 
           upload_existing() {
             gh release upload "$tag" \
               "$aarch64" "$armv7" "$mipsel" "$mips" \
-              "$install" "$version_file" "$sums" \
+              "$install" "$uninstall" "$version_file" "$sums" \
               --clobber
           }
 
           notes="Psiphon for Keenetic ${PACKAGE_VERSION}
 
           Upstream psiphon-tunnel-core: ${UPSTREAM_TAG}
-          Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, VERSION and SHA256SUMS."
+          Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, uninstall.sh, VERSION and SHA256SUMS."
 
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release ${tag} exists; uploading assets with --clobber"
@@ -617,7 +623,7 @@ jobs:
             echo "Creating release ${tag} at ${GITHUB_SHA}"
             if ! gh release create "$tag" \
               "$aarch64" "$armv7" "$mipsel" "$mips" \
-              "$install" "$version_file" "$sums" \
+              "$install" "$uninstall" "$version_file" "$sums" \
               --target "$GITHUB_SHA" \
               --title "psiphon-keenetic ${PACKAGE_VERSION}" \
               --notes "$notes"

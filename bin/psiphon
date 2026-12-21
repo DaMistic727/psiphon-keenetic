@@ -7,7 +7,7 @@
 #   psiphon check [--rotate]
 #   psiphon watchdog [status|on|off|once]
 #   psiphon update [--force] [--version X]
-#   psiphon uninstall [--yes] [--keep-config]
+#   psiphon uninstall|remove [--yes] [--keep-config]
 #   psiphon region <CC|auto>
 #   psiphon doctor
 #
@@ -76,7 +76,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon {start|stop|restart|status|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|update [--force] [--version X]|uninstall [--yes] [--keep-config]|region <CC|auto>|doctor}"
+    echo "usage: psiphon {start|stop|restart|status|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|update [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|doctor}"
 }
 
 read_pid() {
@@ -927,6 +927,81 @@ kill_tracked_pid() {
     return 0
 }
 
+# Find every remaining project process (stable /opt/sbin/psiphon-* entrypoints
+# and versioned /opt/lib/psiphon/... paths), including orphans whose PID files
+# were already removed. The invoking CLI shell and parent shell are excluded.
+UN_REAL_PREFIX=""
+un_collect_pids() {
+    if [ -z "$UN_REAL_PREFIX" ] && [ -d "$PREFIX" ]; then
+        UN_REAL_PREFIX="$(CDPATH='' cd -P "$PREFIX" 2>/dev/null && pwd)" || UN_REAL_PREFIX="$PREFIX"
+    fi
+    _ucp_real="${UN_REAL_PREFIX:-$PREFIX}"
+    if [ -d /proc ]; then
+        for _ucp_dir in /proc/[0-9]*; do
+            [ -d "$_ucp_dir" ] || continue
+            _ucp_pid=${_ucp_dir#/proc/}
+            case "$_ucp_pid" in ''|*[!0-9]*) continue ;; esac
+            [ "$_ucp_pid" = "$$" ] && continue
+            _ucp_cmdline="$_ucp_dir/cmdline"
+            [ -r "$_ucp_cmdline" ] || continue
+            if tr '\0' ' ' < "$_ucp_cmdline" 2>/dev/null | \
+               grep -F -e "$PREFIX/sbin/psiphon-" -e "$PREFIX/lib/psiphon/" \
+                   -e "$_ucp_real/sbin/psiphon-" -e "$_ucp_real/lib/psiphon/" >/dev/null 2>&1; then
+                printf '%s\n' "$_ucp_pid"
+            fi
+        done
+    else
+        ps -eo pid=,args= 2>/dev/null | while read -r _ucp_pid _ucp_args; do
+            case "$_ucp_pid" in ''|*[!0-9]*) continue ;; esac
+            [ "$_ucp_pid" = "$$" ] && continue
+            case "$_ucp_args" in
+                *"$PREFIX/sbin/psiphon-"*|*"$PREFIX/lib/psiphon/"*|*"$_ucp_real/sbin/psiphon-"*|*"$_ucp_real/lib/psiphon/"*)
+                    printf '%s\n' "$_ucp_pid"
+                    ;;
+            esac
+        done
+    fi
+}
+
+un_kill_remaining() {
+    _ukr_round=0
+    while [ "$_ukr_round" -lt 3 ]; do
+        _ukr_round=$((_ukr_round + 1))
+        _ukr_pids="$(un_collect_pids)"
+        [ -n "$_ukr_pids" ] || return 0
+        for _ukr_pid in $_ukr_pids; do
+            if [ "$_ukr_round" -eq 1 ]; then
+                kill -TERM "$_ukr_pid" 2>/dev/null || true
+            else
+                kill -KILL "$_ukr_pid" 2>/dev/null || true
+            fi
+        done
+        if [ "$_ukr_round" -eq 1 ]; then
+            _ukr_i=0
+            while [ "$_ukr_i" -lt 5 ]; do
+                sleep 1
+                _ukr_i=$((_ukr_i + 1))
+                _ukr_pids="$(un_collect_pids)"
+                [ -n "$_ukr_pids" ] || return 0
+            done
+        else
+            sleep 1
+        fi
+    done
+    _ukr_pids="$(un_collect_pids)"
+    [ -z "$_ukr_pids" ]
+}
+
+un_remove_temp_leftovers() {
+    for _urt_path in \
+        "$TMPBASE"/psiphon-install.* \
+        "$TMPBASE"/psiphon-update.*; do
+        if [ -e "$_urt_path" ] || [ -L "$_urt_path" ]; then
+            rm -rf "$_urt_path" 2>/dev/null || true
+        fi
+    done
+}
+
 do_uninstall() {
     _un_yes=0
     _un_keep=0
@@ -967,6 +1042,7 @@ do_uninstall() {
     kill_tracked_pid "$CLIENT_PID_FILE" "$CLIENT_BINARY" "$RUN_CMD"
     kill_tracked_pid "$WATCHDOGD_PID_FILE" "$WATCHDOGD_PATTERN" ""
     kill_tracked_pid "$WATCHDOGD_LOCK_DIR/pid" "$WATCHDOGD_PATTERN" ""
+    un_kill_remaining || true
 
     rm -f "$PREFIX/sbin/psiphon-run" \
         "$PREFIX/sbin/psiphon-supervisor" \
@@ -977,6 +1053,7 @@ do_uninstall() {
         "$TEMPLATE_LINK" \
         "$CONFIG_FILE" 2>/dev/null || true
     rm -rf "$ROOT/tmp/psiphon" 2>/dev/null || true
+    un_remove_temp_leftovers
 
     if [ "$_un_keep" = 1 ]; then
         if [ -d "$PREFIX/etc/psiphon" ]; then
@@ -1015,6 +1092,12 @@ do_uninstall() {
     rm -rf "$LIB_DIR" 2>/dev/null || true
     rmdir "$PREFIX/lib" 2>/dev/null || true
     rmdir "$PREFIX/bin" 2>/dev/null || true
+
+    # Final sweep: a lingering process may have recreated runtime files while
+    # paths were being removed.
+    un_kill_remaining || true
+    rm -rf "$ROOT/tmp/psiphon" 2>/dev/null || true
+    un_remove_temp_leftovers
 
     if [ "$_un_keep" = 1 ]; then
         echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS and $DATA_DIR)"
@@ -1521,7 +1604,7 @@ case "${1:-status}" in
         do_update "$@"
         exit $?
         ;;
-    uninstall)
+    uninstall|remove)
         shift
         do_uninstall "$@"
         exit $?

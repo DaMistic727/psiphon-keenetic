@@ -12,7 +12,7 @@ TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 . "$TESTS_DIR/lib_p3.sh"
 
-PROD_FILES="install.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd"
 WORKFLOW_FILES=".github/workflows/build-psiphon.yml"
 
 REL_TESTS=""

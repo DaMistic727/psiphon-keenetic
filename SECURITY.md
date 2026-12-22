@@ -4,8 +4,9 @@
 
 | Version | Status |
 | --- | --- |
-| 0.1.3 | Supported (security fixes for the 0.1.x lifecycle release) |
-| 0.1.2 and older | No longer supported; upgrade to 0.1.3 |
+| 0.2.0 | Supported |
+| 0.1.3 | Supported (previous release; upgrade to 0.2.0 recommended) |
+| 0.1.2 and older | No longer supported; upgrade to 0.2.0 |
 
 ## Reporting a vulnerability
 

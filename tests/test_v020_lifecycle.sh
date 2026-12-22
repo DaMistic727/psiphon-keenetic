@@ -131,7 +131,7 @@ if command -v python3 >/dev/null 2>&1; then
 wait Select action 5
 sendline 2
 wait Export configuration 3
-sendline 6
+sendline b
 sleep 0.3
 sendline 0
 expect-exit

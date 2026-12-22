@@ -775,15 +775,72 @@ jobs:
             ash tests/run-all.sh
           '
 
+  tests-busybox:
+    name: BusyBox tar installer compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Run BusyBox tar installer tests in minimal Alpine
+        run: |
+          set -eu
+          if [ ! -f tests/test_v021_busybox.sh ]; then
+            echo "::error::tests/test_v021_busybox.sh is missing" >&2
+            exit 1
+          fi
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e PSIPHON_REQUIRE_BUSYBOX_TAR=1 \
+            alpine:3.20 sh -c '
+              set -eu
+              apk add --no-cache python3 >/dev/null
+              if apk info -e tar >/dev/null 2>&1; then
+                echo "::error::GNU tar package must not be installed in BusyBox tar job" >&2
+                exit 1
+              fi
+              tar_path="$(command -v tar)"
+              resolved_tar="$(readlink -f "$tar_path")"
+              case "$resolved_tar" in
+                */busybox) ;;
+                *)
+                  echo "::error::tar does not resolve to BusyBox: $tar_path -> $resolved_tar" >&2
+                  exit 1
+                  ;;
+              esac
+              if ! tar --help 2>&1 | grep -F "BusyBox" >/dev/null; then
+                echo "::error::tar is not BusyBox tar" >&2
+                exit 1
+              fi
+              if command -v gtar >/dev/null 2>&1; then
+                echo "::error::GNU tar must not be available in PATH" >&2
+                exit 1
+              fi
+              echo "Using stock BusyBox tar: $tar_path -> $resolved_tar"
+              ash tests/test_v021_busybox.sh
+              ash tests/test_p3_arch.sh
+              ash tests/test_p3_install.sh
+              ash tests/test_p3_update.sh
+              ash tests/test_v013_installer.sh
+            '
+
   release:
     name: Publish GitHub release
-    needs: [resolve, build, package, tests, security]
+    needs: [resolve, build, package, tests, tests-busybox, security]
     if: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - name: Checkout project metadata
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: project
+          fetch-depth: 1
+
       - name: Download release artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -858,18 +915,31 @@ jobs:
           Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, uninstall.sh, VERSION and SHA256SUMS.
           Build provenance attestations are available via GitHub artifact attestations."
 
+          notes_file="project/.github/release-notes/v${PACKAGE_VERSION}.md"
+          if [ -f "$notes_file" ]; then
+            release_title="$(sed -n 's/^# //p' "$notes_file" | head -n 1)"
+            if [ -z "$release_title" ]; then
+              echo "::error::Release notes file ${notes_file} has no title heading" >&2
+              exit 1
+            fi
+            set -- --notes-file "$notes_file"
+          else
+            release_title="psiphon-keenetic ${PACKAGE_VERSION}"
+            set -- --notes "$notes"
+          fi
+
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "::error::Release ${tag} already exists; refusing to overwrite immutable release assets" >&2
             exit 1
           fi
 
-          echo "Creating release ${tag} at ${GITHUB_SHA}"
+          echo "Creating release ${tag} at ${GITHUB_SHA} (title: ${release_title})"
           if ! gh release create "$tag" \
             "$aarch64" "$armv7" "$mipsel" "$mips" \
             "$install" "$uninstall" "$version_file" "$sums" \
             --target "$GITHUB_SHA" \
-            --title "psiphon-keenetic ${PACKAGE_VERSION}" \
-            --notes "$notes"
+            --title "$release_title" \
+            "$@"
           then
             echo "::error::Failed to create release ${tag}; immutable release assets are never overwritten" >&2
             exit 1

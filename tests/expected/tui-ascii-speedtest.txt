@@ -7,6 +7,6 @@
   1  1 MiB
   2  5 MiB  (default)
   3  10 MiB
-  4  Back
+  b  Back
 
   > Select test size: 

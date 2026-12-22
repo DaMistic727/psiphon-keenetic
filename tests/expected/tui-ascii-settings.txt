@@ -5,6 +5,6 @@
   3  Memory settings
   4  Autostart
   5  Export configuration
-  6  Back
+  b  Back
 
   > Select action: 

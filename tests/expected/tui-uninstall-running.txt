@@ -11,6 +11,6 @@
   2  Complete uninstall
      Remove   everything, including settings and Psiphon data
 
-  3  Back
+  b  Back
 
   ❯ Select action: 

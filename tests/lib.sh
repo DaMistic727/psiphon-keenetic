@@ -153,7 +153,7 @@ assert_file_exists() {
 
 assert_file_absent() {
     _afa_desc=$1
-    if [ ! -e "$2" ]; then
+    if [ ! -e "$2" ] && [ ! -L "$2" ]; then
         pass "$_afa_desc"
     else
         fail "$_afa_desc (unexpected $2)"

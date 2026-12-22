@@ -134,21 +134,22 @@ seed_core_state \
     last_rotation_at=77 last_wan_ok=1000000004 updated=1000000005
 curl_conf_set live_code=200
 curl_conf_set live_rc=0
+curl_conf_set trace_rc=7
 run_watchdog --no-rotate
-assert_rc "liveness 200 without 204 exits 1" 1 "$WD_RC"
+assert_rc "liveness 200 without 204 and failed backup exits 1" 1 "$WD_RC"
 assert_eq "state BACKOFF" "BACKOFF" "$(kv_get "$STATE_FILE" state)"
 assert_eq "result tunnel-dead" "tunnel-dead" "$(kv_get "$STATE_FILE" last_result)"
 assert_eq "reason http-200" "http-200" "$(kv_get "$STATE_FILE" last_reason)"
 assert_eq "rotation_performed=0" "0" "$(kv_get "$STATE_FILE" rotation_performed)"
 assert_eq "rotation_suppressed=1" "1" "$(kv_get "$STATE_FILE" rotation_suppressed)"
-assert_eq "exit IP preserved (no trace)" "203.0.113.1" \
+assert_eq "exit IP preserved (no parsed trace)" "203.0.113.1" \
     "$(kv_get "$STATE_FILE" last_exit_ip)"
-assert_eq "country preserved (no trace)" "DE" "$(kv_get "$STATE_FILE" last_country)"
+assert_eq "country preserved (no parsed trace)" "DE" "$(kv_get "$STATE_FILE" last_country)"
 assert_eq "slow_fail_count preserved" "2" "$(kv_get "$STATE_FILE" slow_fail_count)"
 assert_eq "last_success preserved" "1000000000" "$(kv_get "$STATE_FILE" last_success)"
 assert_eq "last_rotation_at preserved" "77" "$(kv_get "$STATE_FILE" last_rotation_at)"
 assert_eq "liveness attempted twice" "2" "$(count_calls 'generate_204')"
-assert_eq "no trace after unhealthy liveness" "0" \
+assert_eq "independent backup trace attempted once" "1" \
     "$(count_calls 'socks=1 noproxy=0 url=https://www.cloudflare.com/cdn-cgi/trace')"
 
 printf '\n--- liveness first attempt fails, second returns 204 ---\n'

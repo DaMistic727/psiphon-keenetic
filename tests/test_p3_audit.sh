@@ -236,15 +236,18 @@ for _at_f in $PROD_FILES; do
             *"tr '\\0' ' ' < \"/proc/"*"| grep -F"*)
                 _at_file_pipe=1
                 ;;
+            *"tr '\\0' '\\n' < \"/proc/"*"| awk"*)
+                _at_file_pipe=1
+                ;;
         esac
     done < "$ROOT/at.cmdline"
     if [ "$_at_file_lines" -gt 0 ] && [ "$_at_file_pipe" -eq 0 ]; then
-        fail "$_at_f has cmdline reads without tr '\\0' ' ' pipe"
+        fail "$_at_f has cmdline reads without tr pipeline"
         _at_cmd_bad=1
     fi
 done
 if [ "$_at_cmd_bad" = 0 ] && [ "$_at_cmd_total" -ge 6 ]; then
-    pass "all prod/install cmdline reads use tr '\\0' ' ' pipeline"
+    pass "all prod/install cmdline reads use tr pipeline without command substitution"
 else
     fail "cmdline audit failed or too few sites (total=$_at_cmd_total)"
 fi

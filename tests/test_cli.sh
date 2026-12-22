@@ -104,8 +104,12 @@ assert_contains "status shows daemon running" "$_status_out" \
     "daemon    : watchdogd running (PID $FAKE_DAEMON_PID)"
 assert_contains "status shows core state/result/reason/timestamps" "$_status_out" \
     "core      : state=OK last_result=ok last_reason=ok last_check=1700000000 last_success=1699999999"
-assert_contains "status shows exit IP/country/generation/slow count" "$_status_out" \
-    "exit      : last_exit_ip=203.0.113.9 last_country=US generation=7 slow_fail_count=2"
+assert_contains "status hides stale exit IP/country" "$_status_out" \
+    "exit      : unverified"
+assert_not_contains "status does not present stale IP as current" "$_status_out" \
+    "203.0.113.9"
+assert_contains "status labels unverified tunnel" "$_status_out" \
+    "tunnel    : unverified"
 assert_contains "status shows rotation flags/last_rotation_at" "$_status_out" \
     "rotation  : rotation_performed=1 rotation_suppressed=0 last_rotation_at=1700000001"
 assert_contains "status shows daemon next_run stage/hour_rotations" "$_status_out" \

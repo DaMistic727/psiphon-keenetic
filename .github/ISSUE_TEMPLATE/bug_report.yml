@@ -1,0 +1,82 @@
+name: Bug report
+description: Report a problem with psiphon-keenetic on a Keenetic/Entware router
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach sanitized diagnostics. Never post private keys, passwords,
+        tokens or unredacted public IP addresses.
+  - type: input
+    id: version
+    attributes:
+      label: psiphon-keenetic version
+      description: Output of `psiphon version`
+      placeholder: "project: psiphon-keenetic 0.1.3 / installed: 0.1.3"
+    validations:
+      required: true
+  - type: input
+    id: router
+    attributes:
+      label: Router model / CPU architecture
+      placeholder: "Keenetic Giga (KN-1011), aarch64, 128 MB RAM"
+    validations:
+      required: true
+  - type: input
+    id: entware
+    attributes:
+      label: Entware / shell environment
+      placeholder: "Entware 2025.x, BusyBox ash, curl version"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands and actions that trigger the issue
+      placeholder: |
+        1. Run `psiphon status --json`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics
+      description: Paste output of `psiphon doctor`, `psiphon status --json` and relevant `psiphon logs 50`
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: watchdog
+    attributes:
+      label: Watchdog setting
+      options:
+        - enabled (daemon)
+        - enabled (cron)
+        - disabled
+        - unknown
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks before submitting
+      options:
+        - label: I removed secrets and sensitive data from logs.
+        - label: I ran `psiphon doctor` and included its output.
+        - label: This is not a private security vulnerability (use Security Advisories for those).

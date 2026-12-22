@@ -26,11 +26,13 @@ ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 TMP="$ROOT/tmp/psiphon"
 
+REAL_PREFIX="$PREFIX"
+if [ -d "$PREFIX" ]; then
+    _wd_real="$(CDPATH='' cd -P "$PREFIX" 2>/dev/null && pwd)" || _wd_real=""
+    [ -n "$_wd_real" ] && REAL_PREFIX="$_wd_real"
+fi
+
 SETTINGS="$PREFIX/etc/psiphon/settings.conf"
-WATCHDOG_SELF="$PREFIX/sbin/psiphon-watchdog"
-SUPERVISOR_SELF="$PREFIX/sbin/psiphon-supervisor"
-CLIENT_BINARY="$PREFIX/sbin/psiphon-tunnel-core"
-RUN_CMD="$PREFIX/sbin/psiphon-run"
 
 RUN_DIR="$TMP/run"
 STATE_DIR="$TMP/state"
@@ -92,6 +94,7 @@ LOG_KEEP_KB="128"
 NO_ROTATE=0
 LOCK_OWNED=0
 SLEEP_PID=""
+ERROR_CLASS="none"
 
 RP_PID=""
 RG_GEN=""
@@ -154,6 +157,7 @@ ST_ROTATION_SUPPRESSED="0"
 ST_LAST_ROTATION_AT="0"
 ST_LAST_WAN_OK="0"
 ST_UPDATED="0"
+ST_LAST_ERROR_CLASS="none"
 
 CR="$(printf '\r')"
 
@@ -235,25 +239,170 @@ pid_alive() {
     return 0
 }
 
-cmd_matches() {
-    _cm_pid=$1
-    _cm_pat=$2
-    case "$_cm_pid" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    if [ -r "/proc/$_cm_pid/cmdline" ]; then
-        tr '\0' ' ' < "/proc/$_cm_pid/cmdline" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+read_token_file() {
+    _rtf_val=""
+    [ -r "$1" ] || return 1
+    IFS= read -r _rtf_val < "$1" || [ -n "$_rtf_val" ] || {
+        _rtf_val=""
+        return 1
+    }
+    _rtf_val="${_rtf_val%"$CR"}"
+    [ -n "$_rtf_val" ] || return 1
+    printf '%s\n' "$_rtf_val"
+}
+
+pid_record_read() {
+    REC_PID=""
+    read_pid "$1" || return 1
+    REC_PID=$RP_PID
+    pid_alive "$REC_PID" || return 1
+    if [ -r "$1.start" ]; then
+        _prr_tok="$(read_token_file "$1.start" 2>/dev/null || true)"
+        if [ -n "$_prr_tok" ]; then
+            _prr_cur="$(proc_identity "$REC_PID" 2>/dev/null || true)"
+            [ -n "$_prr_cur" ] && [ "$_prr_cur" = "$_prr_tok" ] || {
+                REC_PID=""
+                return 1
+            }
+        fi
+    fi
+    return 0
+}
+
+cmd_matches_name() {
+    _cmn_pid=$1
+    _cmn_name=$2
+    case "$_cmn_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_cmn_pid/cmdline" ]; then
+        tr '\0' '\n' < "/proc/$_cmn_pid/cmdline" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+            function vpath(t, base, rest, slash, ver, tail) {
+                if (index(t, base) != 1) return 0
+                rest = substr(t, length(base) + 1)
+                slash = index(rest, "/")
+                if (slash <= 1) return 0
+                ver = substr(rest, 1, slash - 1)
+                tail = substr(rest, slash + 1)
+                if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+                return tail == "sbin/" n
+            }
+            function okpath(t) {
+                if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+                if (vpath(t, p "/lib/psiphon/")) return 1
+                if (vpath(t, rp "/lib/psiphon/")) return 1
+                return 0
+            }
+            function is_shell(t) {
+                return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+            }
+            { tok[NR] = $0 }
+            END {
+                found = 0
+                if (okpath(tok[1])) found = 1
+                if (is_shell(tok[1]) && okpath(tok[2])) found = 1
+                if (tok[1] ~ /(^|\/)busybox$/ && tok[2] == "sh" && okpath(tok[3])) found = 1
+                exit(found ? 0 : 1)
+            }
+        ' >/dev/null 2>&1
         return $?
     fi
-    ps -o command= -p "$_cm_pid" 2>/dev/null | grep -F "$_cm_pat" >/dev/null 2>&1
+    ps -o command= -p "$_cmn_pid" 2>/dev/null | awk -v p="$PREFIX" -v rp="$REAL_PREFIX" -v n="$_cmn_name" '
+        function vpath(t, base, rest, slash, ver, tail) {
+            if (index(t, base) != 1) return 0
+            rest = substr(t, length(base) + 1)
+            slash = index(rest, "/")
+            if (slash <= 1) return 0
+            ver = substr(rest, 1, slash - 1)
+            tail = substr(rest, slash + 1)
+            if (ver == "." || ver == ".." || index(ver, "/") > 0) return 0
+            return tail == "sbin/" n
+        }
+        function okpath(t) {
+            if (t == p "/sbin/" n || t == rp "/sbin/" n) return 1
+            if (vpath(t, p "/lib/psiphon/")) return 1
+            if (vpath(t, rp "/lib/psiphon/")) return 1
+            return 0
+        }
+        function is_shell(t) {
+            return t ~ /(^|\/)(sh|dash|ash|ksh)$/ || t ~ /(^|\/)busybox$/
+        }
+        {
+            if (okpath($1)) found = 1
+            if (is_shell($1) && okpath($2)) found = 1
+            if ($1 ~ /(^|\/)busybox$/ && $2 == "sh" && okpath($3)) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    ' >/dev/null 2>&1
 }
 
 is_client_proc() {
     _ic_pid=$1
-    if cmd_matches "$_ic_pid" "$CLIENT_BINARY"; then
+    if cmd_matches_name "$_ic_pid" "psiphon-tunnel-core"; then
         return 0
     fi
-    cmd_matches "$_ic_pid" "$RUN_CMD"
+    cmd_matches_name "$_ic_pid" "psiphon-run"
+}
+
+mono_now() {
+    if [ -r /proc/uptime ]; then
+        _mn_up="$(awk '{print $1; exit}' /proc/uptime 2>/dev/null | cut -d. -f1)"
+        case "$_mn_up" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$_mn_up"; return 0 ;;
+        esac
+    fi
+    date +%s
+}
+
+curl_error_class() {
+    # $1 = curl rc, $2 = http code (optional), $3 = direct|proxied
+    _cec_rc=${1:-0}
+    _cec_code=${2:-000}
+    _cec_mode=${3:-proxied}
+    case "$_cec_rc" in
+        0)
+            case "$_cec_code" in
+                2??|3??) printf 'none\n' ;;
+                *) printf 'endpoint\n' ;;
+            esac
+            return 0
+            ;;
+        6) printf 'dns\n'; return 0 ;;
+        35|51|53|54|58|59|60|66|77|80|83|90|91) printf 'tls\n'; return 0 ;;
+        7|52|55|56|97)
+            if [ "$_cec_mode" = "proxied" ]; then
+                printf 'socks5\n'
+            else
+                printf 'wan\n'
+            fi
+            return 0
+            ;;
+        *) printf 'wan\n'; return 0 ;;
+    esac
 }
 
 read_generation() {
@@ -287,10 +436,9 @@ read_kv_value() {
 }
 
 validate_supervisor() {
-    read_pid "$SUP_PID_FILE" || return 1
-    _vs_pid=$RP_PID
-    pid_alive "$_vs_pid" || return 1
-    cmd_matches "$_vs_pid" "$SUPERVISOR_SELF" || return 1
+    pid_record_read "$SUP_PID_FILE" || return 1
+    _vs_pid=$REC_PID
+    cmd_matches_name "$_vs_pid" "psiphon-supervisor" || return 1
     SUP_PID=$_vs_pid
     return 0
 }
@@ -298,10 +446,9 @@ validate_supervisor() {
 generation_same() {
     read_generation || return 1
     [ "$RG_GEN" = "$GUARD_GEN" ] || return 1
-    read_pid "$CLIENT_PID_FILE" || return 1
-    [ "$RP_PID" = "$GUARD_CLIENT_PID" ] || return 1
-    pid_alive "$RP_PID" || return 1
-    is_client_proc "$RP_PID" || return 1
+    pid_record_read "$CLIENT_PID_FILE" || return 1
+    [ "$REC_PID" = "$GUARD_CLIENT_PID" ] || return 1
+    is_client_proc "$REC_PID" || return 1
     return 0
 }
 
@@ -486,8 +633,18 @@ rotate_one_log() {
     _ro_size="$(wc -c < "$_ro_file" 2>/dev/null | tr -d ' \t\r\n')"
     is_uint_str "$_ro_size" || return 0
     [ "$_ro_size" -gt "$_ro_max" ] || return 0
-    if tail -c "$_ro_keep" "$_ro_file" > "${_ro_file}.1" 2>/dev/null; then
+    _ro_tmp="${_ro_file}.1.tmp.$$"
+    if tail -c "$_ro_keep" "$_ro_file" > "$_ro_tmp" 2>/dev/null; then
+        if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
+            : > "$_ro_file" 2>/dev/null || true
+        else
+            : > "$_ro_file" 2>/dev/null || true
+            rm -f "${_ro_file}.1" 2>/dev/null || true
+        fi
+        rm -f "$_ro_tmp" 2>/dev/null || true
+    else
         : > "$_ro_file" 2>/dev/null || true
+        rm -f "$_ro_tmp" 2>/dev/null || true
     fi
     return 0
 }
@@ -550,6 +707,7 @@ load_state() {
                 last_rotation_at) ST_LAST_ROTATION_AT=$_st_val ;;
                 last_wan_ok) ST_LAST_WAN_OK=$_st_val ;;
                 updated) ST_UPDATED=$_st_val ;;
+                last_error_class) ST_LAST_ERROR_CLASS=$_st_val ;;
                 *) ;;
             esac
         done < "$STATE_FILE"
@@ -590,6 +748,10 @@ load_state() {
     case "$ST_ROTATION_SUPPRESSED" in 0|1) ;; *) ST_ROTATION_SUPPRESSED="0" ;; esac
 
     # Per-invocation flags always start cleared; last_rotation_at persists.
+    case "$ST_LAST_ERROR_CLASS" in
+        none|wan|dns|tls|socks5|endpoint|local) ;;
+        *) ST_LAST_ERROR_CLASS="none" ;;
+    esac
     ST_ROTATION_PERFORMED="0"
     ST_ROTATION_SUPPRESSED="0"
     return 0
@@ -614,6 +776,7 @@ write_state() {
         printf 'last_rotation_at=%s\n' "$ST_LAST_ROTATION_AT"
         printf 'last_wan_ok=%s\n' "$ST_LAST_WAN_OK"
         printf 'updated=%s\n' "$ST_UPDATED"
+        printf 'last_error_class=%s\n' "$ST_LAST_ERROR_CLASS"
     } > "$STATE_TMP" 2>/dev/null || {
         rm -f "$STATE_TMP" 2>/dev/null || true
         return 1
@@ -626,8 +789,8 @@ write_state() {
 }
 
 print_summary() {
-    printf 'psiphon-watchdog: state=%s result=%s reason=%s generation=%s exit_ip=%s country=%s google_country=%s slow_fail_count=%s rotation_performed=%s rotation_suppressed=%s last_success=%s\n' \
-        "$ST_STATE" "$ST_LAST_RESULT" "$ST_LAST_REASON" "$ST_GENERATION" \
+    printf 'psiphon-watchdog: state=%s result=%s reason=%s error_class=%s generation=%s exit_ip=%s country=%s google_country=%s slow_fail_count=%s rotation_performed=%s rotation_suppressed=%s last_success=%s\n' \
+        "$ST_STATE" "$ST_LAST_RESULT" "$ST_LAST_REASON" "$ST_LAST_ERROR_CLASS" "$ST_GENERATION" \
         "${ST_LAST_EXIT_IP:-none}" "${ST_LAST_COUNTRY:-none}" \
         "${ST_LAST_GOOGLE_COUNTRY:-none}" "$ST_SLOW_FAIL_COUNT" \
         "$ST_ROTATION_PERFORMED" "$ST_ROTATION_SUPPRESSED" "$ST_LAST_SUCCESS"
@@ -651,10 +814,19 @@ finish_state() {
     ST_UPDATED=$_fs_now
     if [ "$_fs_state" = "OK" ]; then
         ST_LAST_SUCCESS=$_fs_now
+        ST_LAST_ERROR_CLASS="none"
+    else
+        if [ "$ERROR_CLASS" = "none" ]; then
+            ERROR_CLASS="local"
+        fi
+        case "$ERROR_CLASS" in
+            wan|dns|tls|socks5|endpoint|local) ST_LAST_ERROR_CLASS=$ERROR_CLASS ;;
+            *) ST_LAST_ERROR_CLASS="local" ;;
+        esac
     fi
 
     write_state || true
-    log_msg "summary: state=$ST_STATE result=$ST_LAST_RESULT reason=$ST_LAST_REASON exit=$_fs_rc generation=$ST_GENERATION slow_fail_count=$ST_SLOW_FAIL_COUNT rotation_performed=$ST_ROTATION_PERFORMED rotation_suppressed=$ST_ROTATION_SUPPRESSED exit_ip=${ST_LAST_EXIT_IP:-none} country=${ST_LAST_COUNTRY:-none} google_country=${ST_LAST_GOOGLE_COUNTRY:-none}"
+    log_msg "summary: state=$ST_STATE result=$ST_LAST_RESULT reason=$ST_LAST_REASON error_class=$ST_LAST_ERROR_CLASS exit=$_fs_rc generation=$ST_GENERATION slow_fail_count=$ST_SLOW_FAIL_COUNT rotation_performed=$ST_ROTATION_PERFORMED rotation_suppressed=$ST_ROTATION_SUPPRESSED exit_ip=${ST_LAST_EXIT_IP:-none} country=${ST_LAST_COUNTRY:-none} google_country=${ST_LAST_GOOGLE_COUNTRY:-none}"
     print_summary
     exit "$_fs_rc"
 }
@@ -679,29 +851,238 @@ apply_google_commit() {
 # Locking and cleanup
 # ---------------------------------------------------------------------------
 
+watchdog_gate_id() {
+    _wdgi_sid="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_wdgi_sid" ] || _wdgi_sid="x"
+    printf '%s\n' "$_wdgi_sid"
+}
+
+watchdog_gate_live() {
+    _wdgl_pid=${1%%-*}
+    _wdgl_sid=${1#*-}
+    case "$_wdgl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_wdgl_sid" ] && [ "$_wdgl_sid" != "$1" ] || return 1
+    _wdgl_cur="$(proc_identity "$_wdgl_pid" 2>/dev/null || true)"
+    [ -n "$_wdgl_cur" ] || return 1
+    _wdgl_cs="$(printf '%s' "$_wdgl_cur" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_wdgl_cs" ] || _wdgl_cs="x"
+    [ "$_wdgl_cs" = "$_wdgl_sid" ]
+}
+
+watchdog_gate_leave() {
+    if [ -n "${_wdga_gate:-}" ] && [ -n "${_wdga_id:-}" ]; then
+        rm -f "$_wdga_gate/c.$_wdga_id" "$_wdga_gate/t.$_wdga_id" 2>/dev/null || true
+        rmdir "$_wdga_gate" 2>/dev/null || true
+    fi
+    _wdga_gate=""
+    _wdga_id=""
+    return 0
+}
+
+# Bakery gate around CHECK_LOCK. Per-participant filenames include PID and
+# process start token so stale claims can be deleted without any risk of
+# deleting a live participant's claim. CHECK_LOCK is inspected, reaped and
+# published atomically as a symlink only while holding this gate.
+watchdog_gate_enter() {
+    _wdga_gate="$CHECK_LOCK.gate"
+    _wdga_pid=$$
+    _wdga_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _wdga_sid="$(watchdog_gate_id "$_wdga_self")"
+    _wdga_id="$_wdga_pid-$_wdga_sid"
+    _wdga_made=0
+    _wdga_n=0
+    set +f
+    while [ "$_wdga_n" -lt 3 ]; do
+        _wdga_n=$((_wdga_n + 1))
+        mkdir -p "$_wdga_gate" 2>/dev/null || continue
+        rm -f "$_wdga_gate/c.$_wdga_id" "$_wdga_gate/t.$_wdga_id" 2>/dev/null || true
+        if ln -s "choosing" "$_wdga_gate/c.$_wdga_id" 2>/dev/null; then
+            _wdga_made=1
+            break
+        fi
+    done
+    if [ "$_wdga_made" != 1 ]; then
+        set -f
+        return 1
+    fi
+
+    _wdga_max=0
+    for _wdga_f in "$_wdga_gate"/t.*; do
+        [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+        _wdga_b=${_wdga_f##*/}
+        _wdga_fid=${_wdga_b#t.}
+        [ "$_wdga_fid" = "$_wdga_id" ] && continue
+        if ! watchdog_gate_live "$_wdga_fid"; then
+            rm -f "$_wdga_f" 2>/dev/null || true
+            continue
+        fi
+        _wdga_val="$(readlink "$_wdga_f" 2>/dev/null || true)"
+        case "$_wdga_val" in ''|*[!0-9]*) _wdga_val=0 ;; esac
+        if [ "$_wdga_val" -gt "$_wdga_max" ] 2>/dev/null; then
+            _wdga_max=$_wdga_val
+        fi
+    done
+    _wdga_ticket=$((_wdga_max + 1))
+    if ! ln -s "$_wdga_ticket" "$_wdga_gate/t.$_wdga_id" 2>/dev/null; then
+        rm -f "$_wdga_gate/c.$_wdga_id" 2>/dev/null || true
+        watchdog_gate_leave
+        set -f
+        return 1
+    fi
+    rm -f "$_wdga_gate/c.$_wdga_id" 2>/dev/null || true
+
+    while :; do
+        _wdga_waiting=0
+        for _wdga_f in "$_wdga_gate"/c.*; do
+            [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+            _wdga_b=${_wdga_f##*/}
+            _wdga_fid=${_wdga_b#c.}
+            [ "$_wdga_fid" = "$_wdga_id" ] && continue
+            if watchdog_gate_live "$_wdga_fid"; then
+                _wdga_waiting=1
+            else
+                rm -f "$_wdga_f" 2>/dev/null || true
+            fi
+        done
+        _wdga_ahead=0
+        for _wdga_f in "$_wdga_gate"/t.*; do
+            [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+            _wdga_b=${_wdga_f##*/}
+            _wdga_fid=${_wdga_b#t.}
+            [ "$_wdga_fid" = "$_wdga_id" ] && continue
+            if ! watchdog_gate_live "$_wdga_fid"; then
+                rm -f "$_wdga_f" 2>/dev/null || true
+                continue
+            fi
+            _wdga_val="$(readlink "$_wdga_f" 2>/dev/null || true)"
+            case "$_wdga_val" in ''|*[!0-9]*) _wdga_val=0 ;; esac
+            _wdga_fpid=${_wdga_fid%%-*}
+            if [ "$_wdga_val" -lt "$_wdga_ticket" ] 2>/dev/null; then
+                _wdga_ahead=1
+            elif [ "$_wdga_val" -eq "$_wdga_ticket" ] 2>/dev/null && \
+                 [ "$_wdga_fpid" -lt "$_wdga_pid" ] 2>/dev/null; then
+                _wdga_ahead=1
+            fi
+        done
+        if [ "$_wdga_waiting" = 0 ] && [ "$_wdga_ahead" = 0 ]; then
+            set -f
+            return 0
+        fi
+        if [ "${_wdga_deadline:-0}" -le "$(date +%s)" ] 2>/dev/null; then
+            watchdog_gate_leave
+            set -f
+            return 2
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
+    done
+}
+
+watchdog_lock_snapshot() {
+    WL_TYPE="missing"
+    WL_PID=""
+    WL_START=""
+    WL_OP=""
+    if [ -L "$CHECK_LOCK" ]; then
+        WL_TYPE="symlink"
+        _wls_raw="$(readlink "$CHECK_LOCK" 2>/dev/null || true)"
+        case "$_wls_raw" in
+            *'|'*'|'*)
+                WL_PID=${_wls_raw%%|*}
+                _wls_rest=${_wls_raw#*|}
+                WL_START=${_wls_rest%%|*}
+                WL_OP=${_wls_rest#*|}
+                ;;
+        esac
+        case "$WL_PID" in ''|*[!0-9]*) WL_PID="" ;; esac
+    elif [ -d "$CHECK_LOCK" ]; then
+        WL_TYPE="dir"
+        if [ -r "$CHECK_LOCK/pid" ]; then
+            IFS= read -r WL_PID < "$CHECK_LOCK/pid" || true
+        fi
+        if [ -r "$CHECK_LOCK/start" ]; then
+            IFS= read -r WL_START < "$CHECK_LOCK/start" || true
+        fi
+        if [ -r "$CHECK_LOCK/op" ]; then
+            IFS= read -r WL_OP < "$CHECK_LOCK/op" || true
+        fi
+        WL_PID="${WL_PID%"$CR"}"
+        WL_START="${WL_START%"$CR"}"
+        WL_OP="${WL_OP%"$CR"}"
+        case "$WL_PID" in ''|*[!0-9]*) WL_PID="" ;; esac
+    elif [ -e "$CHECK_LOCK" ]; then
+        WL_TYPE="other"
+    fi
+}
+
+watchdog_lock_live_other() {
+    [ -n "$WL_PID" ] && [ "$WL_PID" != "$$" ] || return 1
+    pid_alive "$WL_PID" || return 1
+    if [ -n "$WL_START" ]; then
+        _wllo_cur="$(proc_identity "$WL_PID" 2>/dev/null || true)"
+        [ -n "$_wllo_cur" ] && [ "$_wllo_cur" = "$WL_START" ] || return 1
+    elif [ "$WL_TYPE" != "dir" ]; then
+        return 1
+    fi
+    if [ "$WL_TYPE" = "symlink" ]; then
+        return 0
+    fi
+    if cmd_matches_name "$WL_PID" "psiphon-watchdog"; then
+        return 0
+    fi
+    if [ -r "/proc/$WL_PID/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/$WL_PID/cmdline" 2>/dev/null | grep -F -e "$PREFIX/sbin/psiphon-watchdog-" -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
+            return 0
+        fi
+    elif command -v ps >/dev/null 2>&1 && \
+         ps -o command= -p "$WL_PID" 2>/dev/null | tr ' ' '\n' | \
+         grep -F -e "$PREFIX/sbin/psiphon-watchdog-" \
+             -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 acquire_lock() {
     LOCK_OWNED=0
+    LOCK_TOKEN=""
+    _al_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _al_tok="$$|$_al_self|watchdog"
+    _wdga_deadline=$(( $(date +%s) + 10 ))
     _al_try=0
     while [ "$_al_try" -lt 3 ]; do
         _al_try=$((_al_try + 1))
-        if mkdir "$CHECK_LOCK" 2>/dev/null; then
-            LOCK_OWNED=1
-            printf '%s\n' "$$" > "$CHECK_LOCK/pid" 2>/dev/null || true
-            return 0
+        watchdog_gate_enter
+        _al_gate_rc=$?
+        if [ "$_al_gate_rc" -eq 2 ]; then
+            printf 'psiphon-watchdog: another check is running\n' >&2
+            exit 75
         fi
-        _al_owner=""
-        if [ -r "$CHECK_LOCK/pid" ]; then
-            IFS= read -r _al_owner < "$CHECK_LOCK/pid" || true
+        if [ "$_al_gate_rc" -ne 0 ]; then
+            printf 'psiphon-watchdog: cannot acquire check lock gate: %s\n' "$CHECK_LOCK" >&2
+            return 1
         fi
-        case "$_al_owner" in
-            ''|*[!0-9]*) _al_owner="" ;;
-        esac
-        if [ -n "$_al_owner" ] && [ "$_al_owner" != "$$" ] && \
-           pid_alive "$_al_owner" && cmd_matches "$_al_owner" "$WATCHDOG_SELF"; then
+        watchdog_lock_snapshot
+        if watchdog_lock_live_other; then
+            _al_owner=$WL_PID
+            watchdog_gate_leave
             printf 'psiphon-watchdog: another check is running (PID %s)\n' "$_al_owner" >&2
             exit 75
         fi
-        rm -rf "$CHECK_LOCK" 2>/dev/null || true
+        if [ "$WL_TYPE" != "missing" ]; then
+            rm -rf "$CHECK_LOCK" 2>/dev/null || true
+            if [ -e "$CHECK_LOCK" ] || [ -L "$CHECK_LOCK" ]; then
+                watchdog_gate_leave
+                continue
+            fi
+        fi
+        if ln -s "$_al_tok" "$CHECK_LOCK" 2>/dev/null; then
+            LOCK_OWNED=1
+            LOCK_TOKEN="$_al_tok"
+            watchdog_gate_leave
+            return 0
+        fi
+        watchdog_gate_leave
     done
     printf 'psiphon-watchdog: cannot acquire check lock: %s\n' "$CHECK_LOCK" >&2
     return 1
@@ -715,13 +1096,9 @@ cleanup() {
     fi
     if [ "$LOCK_OWNED" = "1" ]; then
         rotate_logs 2>/dev/null || true
-        _cl_owner=""
-        if [ -r "$CHECK_LOCK/pid" ]; then
-            IFS= read -r _cl_owner < "$CHECK_LOCK/pid" || true
-        fi
-        if [ -z "$_cl_owner" ] || [ "$_cl_owner" = "$$" ]; then
-            rm -f "$CHECK_LOCK/pid" 2>/dev/null || true
-            rmdir "$CHECK_LOCK" 2>/dev/null || rm -rf "$CHECK_LOCK" 2>/dev/null || true
+        if [ -n "${LOCK_TOKEN:-}" ] && [ -L "$CHECK_LOCK" ] && \
+           [ "$(readlink "$CHECK_LOCK" 2>/dev/null || true)" = "$LOCK_TOKEN" ]; then
+            rm -f "$CHECK_LOCK" 2>/dev/null || true
         fi
     fi
     rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" 2>/dev/null || true
@@ -791,11 +1168,21 @@ liveness_once() {
     return 0
 }
 
+backup_liveness_once() {
+    BACKUP_CODE="$(curl -q -sS --connect-timeout 5 --max-time 10 \
+        --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o /dev/null \
+        -w '%{http_code}' "https://cp.cloudflare.com/generate_204" 2>/dev/null)"
+    BACKUP_RC=$?
+    BACKUP_CODE="$(printf '%s' "$BACKUP_CODE" | tr -d ' \t\r\n')"
+    return 0
+}
+
 wan_gate() {
     WAN_PASSED=0
     WAN_LOCAL=0
     WAN_LOCAL_RC=""
     WAN_NET_REASON="wan-probe-failed"
+    _wg_class="wan"
     for _wg_url in "https://www.cloudflare.com/cdn-cgi/trace" "https://api.github.com/zen"; do
         _wg_code="$(curl -q -sS --connect-timeout 5 --max-time 10 \
             --noproxy '*' -o /dev/null -w '%{http_code}' "$_wg_url" 2>/dev/null)"
@@ -808,6 +1195,7 @@ wan_gate() {
                     ;;
                 *)
                     WAN_NET_REASON="http-${_wg_code:-000}"
+                    _wg_class="$(curl_error_class 0 "${_wg_code:-000}" direct)"
                     ;;
             esac
         else
@@ -815,12 +1203,21 @@ wan_gate() {
                 WAN_LOCAL=1
                 if [ -z "$WAN_LOCAL_RC" ]; then
                     WAN_LOCAL_RC=$_wg_rc
+                    _wg_class="$(curl_error_class "$_wg_rc" 000 direct)"
                 fi
             else
                 WAN_NET_REASON="curl-rc-$_wg_rc"
+                _wg_class="$(curl_error_class "$_wg_rc" 000 direct)"
             fi
         fi
     done
+    if [ "$WAN_PASSED" != "1" ]; then
+        if [ "$WAN_LOCAL" = "1" ] && [ -n "$WAN_LOCAL_RC" ]; then
+            ERROR_CLASS="$(curl_error_class "$WAN_LOCAL_RC" 000 direct)"
+        else
+            ERROR_CLASS=$_wg_class
+        fi
+    fi
     return 0
 }
 
@@ -846,6 +1243,60 @@ restore_eval_generation_reset() {
     fi
 }
 
+# Fetches and parses the Cloudflare trace over SOCKS. Sets TRACE_STATUS to
+# ok|local|failed|unparsed, TRACE_RC and TRACE_PERR.
+fetch_trace() {
+    TRACE_STATUS="failed"
+    TRACE_RC=0
+    TRACE_PERR=""
+    rm -f "$TRACE_BODY" 2>/dev/null || true
+    curl -q -sS --connect-timeout 5 --max-time 10 \
+        --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o "$TRACE_BODY" \
+        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
+    TRACE_RC=$?
+    if is_local_curl_rc "$TRACE_RC"; then
+        TRACE_STATUS="local"
+        return 0
+    fi
+    if [ "$TRACE_RC" -ne 0 ]; then
+        TRACE_STATUS="failed"
+        return 0
+    fi
+    _ft_ip=""
+    _ft_cc=""
+    if [ -r "$TRACE_BODY" ]; then
+        while IFS= read -r _ft_line || [ -n "$_ft_line" ]; do
+            _ft_line=${_ft_line%"$CR"}
+            case "$_ft_line" in
+                ip=*) _ft_ip=${_ft_line#ip=} ;;
+                loc=*) _ft_cc=${_ft_line#loc=} ;;
+            esac
+        done < "$TRACE_BODY"
+    fi
+    if [ -z "$_ft_ip" ]; then
+        TRACE_PERR="missing-ip"
+    elif ! valid_ip "$_ft_ip"; then
+        TRACE_PERR="invalid-ip"
+    elif [ -z "$_ft_cc" ]; then
+        TRACE_PERR="missing-loc"
+    else
+        _ft_cc="$(printf '%s' "$_ft_cc" | tr '[:lower:]' '[:upper:]')"
+        case "$_ft_cc" in
+            [A-Z][A-Z0-9]) ;;
+            *) TRACE_PERR="invalid-loc" ;;
+        esac
+    fi
+    if [ -n "$TRACE_PERR" ]; then
+        TRACE_STATUS="unparsed"
+        return 0
+    fi
+    CAND_EXIT_IP=$_ft_ip
+    CAND_COUNTRY=$_ft_cc
+    TRACE_PARSED=1
+    TRACE_STATUS="ok"
+    return 0
+}
+
 # Evaluate the current tunnel. In "post" mode liveness was already confirmed
 # by the rotation readiness poll and inconclusive trace errors count as a
 # failure (the caller turns any post-rotation failure into BACKOFF).
@@ -856,6 +1307,7 @@ evaluate_tunnel() {
     EVAL_RESULT=""
     EVAL_REASON=""
     EVAL_FAILURE=""
+    ERROR_CLASS="none"
     EVAL_SLOW_COUNT=$ST_SLOW_FAIL_COUNT
 
     port_listener_state "$SOCKS_PORT"
@@ -864,6 +1316,7 @@ evaluate_tunnel() {
             EVAL_OUTCOME="local_error"
             EVAL_RESULT="listener-not-loopback"
             EVAL_REASON="listener-not-loopback"
+            ERROR_CLASS="local"
             return 0
             ;;
         no)
@@ -871,6 +1324,7 @@ evaluate_tunnel() {
             EVAL_RESULT="no-listener"
             EVAL_REASON="no-listener"
             EVAL_FAILURE="no-listener"
+            ERROR_CLASS="local"
             return 0
             ;;
         unknown)
@@ -880,9 +1334,11 @@ evaluate_tunnel() {
             ;;
     esac
 
+    _et_have_trace=0
     if [ "$_et_mode" != "post" ]; then
         _et_live_ok=0
         _et_live_reason=""
+        _et_live_class="endpoint"
         _et_attempt=1
         while [ "$_et_attempt" -le 2 ]; do
             liveness_once
@@ -890,6 +1346,7 @@ evaluate_tunnel() {
                 EVAL_OUTCOME="local_error"
                 EVAL_RESULT="local-error"
                 EVAL_REASON="curl-rc-$LIVE_RC"
+                ERROR_CLASS="$(curl_error_class "$LIVE_RC" 000 proxied)"
                 return 0
             fi
             if [ "$LIVE_RC" -eq 0 ] && [ "$LIVE_CODE" = "204" ]; then
@@ -898,8 +1355,10 @@ evaluate_tunnel() {
             fi
             if [ "$LIVE_RC" -eq 0 ]; then
                 _et_live_reason="http-${LIVE_CODE:-000}"
+                _et_live_class="endpoint"
             else
                 _et_live_reason="curl-rc-$LIVE_RC"
+                _et_live_class="$(curl_error_class "$LIVE_RC" 000 proxied)"
             fi
             if [ "$_et_attempt" -lt 2 ]; then
                 sleep_wait 2
@@ -907,82 +1366,79 @@ evaluate_tunnel() {
             _et_attempt=$((_et_attempt + 1))
         done
         if [ "$_et_live_ok" != 1 ]; then
-            EVAL_OUTCOME="failure"
-            EVAL_RESULT="tunnel-dead"
-            EVAL_REASON="${_et_live_reason:-tunnel-dead}"
-            EVAL_FAILURE="tunnel-dead"
-            return 0
-        fi
-    fi
-
-    rm -f "$TRACE_BODY" 2>/dev/null || true
-    curl -q -sS --connect-timeout 5 --max-time 10 \
-        --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o "$TRACE_BODY" \
-        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
-    _et_trc=$?
-    if is_local_curl_rc "$_et_trc"; then
-        EVAL_OUTCOME="local_error"
-        EVAL_RESULT="local-error"
-        EVAL_REASON="curl-rc-$_et_trc"
-        return 0
-    fi
-    if [ "$_et_trc" -ne 0 ]; then
-        if [ "$_et_mode" = "post" ]; then
-            EVAL_OUTCOME="failure"
-        else
-            EVAL_OUTCOME="inconclusive"
-        fi
-        EVAL_RESULT="trace-failed"
-        EVAL_REASON="curl-rc-$_et_trc"
-        EVAL_FAILURE="trace-failed"
-        return 0
-    fi
-
-    _et_ip=""
-    _et_cc=""
-    if [ -r "$TRACE_BODY" ]; then
-        while IFS= read -r _et_line || [ -n "$_et_line" ]; do
-            _et_line=${_et_line%"$CR"}
-            case "$_et_line" in
-                ip=*) _et_ip=${_et_line#ip=} ;;
-                loc=*) _et_cc=${_et_line#loc=} ;;
+            # Independent backup check: the trace endpoint is fetched over the
+            # same SOCKS tunnel. If it succeeds with a valid IP/loc, a single
+            # unavailable liveness resource is not treated as tunnel loss.
+            fetch_trace
+            case "$TRACE_STATUS" in
+                ok)
+                    log_msg "primary liveness failed ($_et_live_reason) but backup trace check succeeded"
+                    _et_have_trace=1
+                    ;;
+                local)
+                    EVAL_OUTCOME="local_error"
+                    EVAL_RESULT="local-error"
+                    EVAL_REASON="curl-rc-$TRACE_RC"
+                    ERROR_CLASS="$(curl_error_class "$TRACE_RC" 000 proxied)"
+                    return 0
+                    ;;
+                *)
+                    EVAL_OUTCOME="failure"
+                    EVAL_RESULT="tunnel-dead"
+                    EVAL_REASON="${_et_live_reason:-tunnel-dead}"
+                    EVAL_FAILURE="tunnel-dead"
+                    ERROR_CLASS="$_et_live_class"
+                    return 0
+                    ;;
             esac
-        done < "$TRACE_BODY"
+        fi
     fi
-    _et_perr=""
-    if [ -z "$_et_ip" ]; then
-        _et_perr="missing-ip"
-    elif ! valid_ip "$_et_ip"; then
-        _et_perr="invalid-ip"
-    elif [ -z "$_et_cc" ]; then
-        _et_perr="missing-loc"
-    else
-        _et_cc="$(printf '%s' "$_et_cc" | tr '[:lower:]' '[:upper:]')"
-        case "$_et_cc" in
-            [A-Z][A-Z0-9]) ;;
-            *) _et_perr="invalid-loc" ;;
+
+    if [ "$_et_have_trace" != 1 ]; then
+        fetch_trace
+        case "$TRACE_STATUS" in
+            local)
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="curl-rc-$TRACE_RC"
+                ERROR_CLASS="$(curl_error_class "$TRACE_RC" 000 proxied)"
+                return 0
+                ;;
+            failed)
+                if [ "$_et_mode" = "post" ]; then
+                    EVAL_OUTCOME="failure"
+                else
+                    EVAL_OUTCOME="inconclusive"
+                fi
+                EVAL_RESULT="trace-failed"
+                EVAL_REASON="curl-rc-$TRACE_RC"
+                EVAL_FAILURE="trace-failed"
+                ERROR_CLASS="$(curl_error_class "$TRACE_RC" 000 proxied)"
+                return 0
+                ;;
+            unparsed)
+                if [ "$_et_mode" = "post" ]; then
+                    EVAL_OUTCOME="failure"
+                else
+                    EVAL_OUTCOME="inconclusive"
+                fi
+                EVAL_RESULT="trace-unparsed"
+                EVAL_REASON="$TRACE_PERR"
+                EVAL_FAILURE="trace-unparsed"
+                ERROR_CLASS="endpoint"
+                return 0
+                ;;
+            ok)
+                ;;
         esac
     fi
-    if [ -n "$_et_perr" ]; then
-        if [ "$_et_mode" = "post" ]; then
-            EVAL_OUTCOME="failure"
-        else
-            EVAL_OUTCOME="inconclusive"
-        fi
-        EVAL_RESULT="trace-unparsed"
-        EVAL_REASON="$_et_perr"
-        EVAL_FAILURE="trace-unparsed"
-        return 0
-    fi
 
-    CAND_EXIT_IP=$_et_ip
-    CAND_COUNTRY=$_et_cc
-    TRACE_PARSED=1
-    if is_denied_region "$_et_cc"; then
+    if is_denied_region "$CAND_COUNTRY"; then
         EVAL_OUTCOME="failure"
         EVAL_RESULT="denied-country"
-        EVAL_REASON="denied-$_et_cc"
+        EVAL_REASON="denied-$CAND_COUNTRY"
         EVAL_FAILURE="denied-country"
+        ERROR_CLASS="endpoint"
         return 0
     fi
 
@@ -990,6 +1446,9 @@ evaluate_tunnel() {
         _et_g_last=$ST_LAST_GOOGLE_CHECK
         _et_g_run=0
         if [ "$_et_g_last" = "0" ] || [ "$GOOGLE_CHECK_INTERVAL_SEC" = "0" ]; then
+            _et_g_run=1
+        elif [ "$NOW" -lt "$_et_g_last" ]; then
+            # Wall clock moved backwards; do not throttle indefinitely.
             _et_g_run=1
         elif [ "$((NOW - _et_g_last))" -ge "$GOOGLE_CHECK_INTERVAL_SEC" ]; then
             _et_g_run=1
@@ -1004,6 +1463,7 @@ evaluate_tunnel() {
                 EVAL_OUTCOME="local_error"
                 EVAL_RESULT="local-error"
                 EVAL_REASON="curl-rc-$_et_grc"
+                ERROR_CLASS="$(curl_error_class "$_et_grc" 000 proxied)"
                 return 0
             fi
             GOOGLE_RAN=1
@@ -1025,6 +1485,7 @@ evaluate_tunnel() {
                             EVAL_RESULT="google-denied"
                             EVAL_REASON="denied-$_et_gl"
                             EVAL_FAILURE="google-denied"
+                            ERROR_CLASS="endpoint"
                             return 0
                         fi
                         ;;
@@ -1042,6 +1503,7 @@ evaluate_tunnel() {
                 EVAL_RESULT="google-denied"
                 EVAL_REASON="denied-$ST_LAST_GOOGLE_COUNTRY"
                 EVAL_FAILURE="google-denied"
+                ERROR_CLASS="endpoint"
                 return 0
             fi
         fi
@@ -1059,6 +1521,7 @@ evaluate_tunnel() {
             EVAL_OUTCOME="local_error"
             EVAL_RESULT="local-error"
             EVAL_REASON="curl-rc-$_et_src"
+            ERROR_CLASS="$(curl_error_class "$_et_src" 000 proxied)"
             return 0
         fi
         _et_code="${_et_sout%% *}"
@@ -1093,6 +1556,7 @@ evaluate_tunnel() {
                 EVAL_RESULT="slow-tunnel"
                 EVAL_REASON="slow-${_et_kbps}kbps"
                 EVAL_FAILURE="slow-tunnel"
+                ERROR_CLASS="endpoint"
                 return 0
             fi
         else
@@ -1104,6 +1568,7 @@ evaluate_tunnel() {
     EVAL_OUTCOME="ok"
     EVAL_RESULT="ok"
     EVAL_REASON="ok"
+    ERROR_CLASS="none"
     return 0
 }
 
@@ -1166,15 +1631,15 @@ handle_failure() {
     log_msg "rotation requested: supervisor_pid=$SUP_PID old_generation=$CUR_GEN timeout=${ROTATE_TIMEOUT_SEC}s"
 
     _hf_old_gen=$CUR_GEN
-    _hf_deadline=$(( $(date +%s) + ROTATE_TIMEOUT_SEC ))
+    _hf_deadline=$(( $(mono_now) + ROTATE_TIMEOUT_SEC ))
     _hf_new_gen=""
     _hf_new_pid=""
     while :; do
         if read_generation; then
             if [ "$RG_GEN" -gt "$_hf_old_gen" ]; then
-                if read_pid "$CLIENT_PID_FILE"; then
-                    _hf_cand=$RP_PID
-                    if pid_alive "$_hf_cand" && is_client_proc "$_hf_cand"; then
+                if pid_record_read "$CLIENT_PID_FILE"; then
+                    _hf_cand=$REC_PID
+                    if is_client_proc "$_hf_cand"; then
                         _hf_new_gen=$RG_GEN
                         _hf_new_pid=$_hf_cand
                         break
@@ -1182,7 +1647,7 @@ handle_failure() {
                 fi
             fi
         fi
-        _hf_tnow=$(date +%s)
+        _hf_tnow=$(mono_now)
         if [ "$_hf_tnow" -ge "$_hf_deadline" ]; then
             break
         fi
@@ -1218,23 +1683,34 @@ handle_failure() {
     GUARD_CLIENT_PID=$_hf_new_pid
 
     _hf_ready=0
-    _hf_rdeadline=$(( $(date +%s) + TUNNEL_READY_TIMEOUT_SEC ))
+    _hf_rdeadline=$(( $(mono_now) + TUNNEL_READY_TIMEOUT_SEC ))
     while :; do
         if ! generation_same; then
             finish_state STARTING generation-changed generation-changed 4
         fi
         liveness_once
+        if [ "$LIVE_RC" -eq 0 ] && [ "$LIVE_CODE" = "204" ]; then
+            _hf_ready=1
+            break
+        fi
         if is_local_curl_rc "$LIVE_RC"; then
+            backup_liveness_once
+            if [ "$BACKUP_RC" -eq 0 ] && [ "$BACKUP_CODE" = "204" ]; then
+                _hf_ready=1
+                break
+            fi
+            ERROR_CLASS="$(curl_error_class "$LIVE_RC" 000 proxied)"
             finish_state LOCAL_ERROR local-error "curl-rc-$LIVE_RC" 3
         fi
-        if [ "$LIVE_RC" -eq 0 ] && [ "$LIVE_CODE" = "204" ]; then
+        backup_liveness_once
+        if [ "$BACKUP_RC" -eq 0 ] && [ "$BACKUP_CODE" = "204" ]; then
             _hf_ready=1
             break
         fi
         if ! generation_same; then
             finish_state STARTING generation-changed generation-changed 4
         fi
-        _hf_tnow=$(date +%s)
+        _hf_tnow=$(mono_now)
         if [ "$_hf_tnow" -ge "$_hf_rdeadline" ]; then
             break
         fi
@@ -1245,6 +1721,7 @@ handle_failure() {
         ST_LAST_WAN_OK=$WAN_EPOCH
         ST_ROTATION_PERFORMED="1"
         ST_ROTATION_SUPPRESSED="0"
+        ERROR_CLASS="endpoint"
         finish_state BACKOFF new-tunnel-not-ready "not-ready-${TUNNEL_READY_TIMEOUT_SEC}s" 1
     fi
 
@@ -1345,17 +1822,26 @@ SUP_PID=$RP_PID
 if ! pid_alive "$SUP_PID"; then
     finish_state STARTING no-supervisor supervisor-not-alive 4
 fi
-if ! cmd_matches "$SUP_PID" "$SUPERVISOR_SELF"; then
+if ! cmd_matches_name "$SUP_PID" "psiphon-supervisor"; then
     finish_state STARTING no-supervisor supervisor-cmdline-mismatch 4
 fi
+if [ -r "$SUP_PID_FILE.start" ]; then
+    _st_tok="$(read_token_file "$SUP_PID_FILE.start" 2>/dev/null || true)"
+    if [ -n "$_st_tok" ]; then
+        _st_cur="$(proc_identity "$SUP_PID" 2>/dev/null || true)"
+        if [ -z "$_st_cur" ] || [ "$_st_cur" != "$_st_tok" ]; then
+            finish_state STARTING no-supervisor supervisor-pid-reused 4
+        fi
+    fi
+fi
 
-if ! read_pid "$CLIENT_PID_FILE"; then
+if ! pid_record_read "$CLIENT_PID_FILE"; then
+    if [ -r "$CLIENT_PID_FILE" ]; then
+        finish_state STARTING client-not-running client-not-alive 4
+    fi
     finish_state STARTING client-not-running client-pid-missing 4
 fi
-CLIENT_PID=$RP_PID
-if ! pid_alive "$CLIENT_PID"; then
-    finish_state STARTING client-not-running client-not-alive 4
-fi
+CLIENT_PID=$REC_PID
 if ! is_client_proc "$CLIENT_PID"; then
     finish_state STARTING client-not-running client-cmdline-mismatch 4
 fi
@@ -1375,7 +1861,8 @@ CUR_GEN=$RG_GEN
 
 SUP_AGE=$((NOW - SUP_UPDATED))
 if [ "$SUP_AGE" -lt 0 ]; then
-    SUP_AGE=0
+    # Wall clock moved backwards; do not remain in startup grace indefinitely.
+    SUP_AGE=$STARTUP_GRACE_SEC
 fi
 if [ "$SUP_AGE" -lt "$STARTUP_GRACE_SEC" ]; then
     _grace_rem=$((STARTUP_GRACE_SEC - SUP_AGE))

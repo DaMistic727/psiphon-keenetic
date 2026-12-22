@@ -33,10 +33,12 @@ p3_set_latest 0.2.0
 _old_sup=$(p3_pid_from_file "$P3_RUN_DIR/supervisor.pid")
 _old_cli=$(p3_pid_from_file "$P3_RUN_DIR/client.pid")
 _real_ln="$P3_SYSTEM_ALLOWED/ln"
+_fail_link="$P3_PREFIX/bin/psiphon.tmp."
 cat > "$P3_MOCKBIN/ln" <<EOF
 #!/bin/sh
-# Fail exactly one link creation (the 3rd call), then behave normally so the
-# rollback can relink the old version.
+# Fail exactly one stable-link creation (the active bin/psiphon symlink), then
+# behave normally so rollback can relink the old version. Lock/gate ln calls
+# are unaffected.
 _count_file="\$PSIPHON_ROOT/ln.count"
 _marker="\$PSIPHON_ROOT/ln.failed"
 _n=0
@@ -46,10 +48,14 @@ fi
 case "\$_n" in ''|*[!0-9]*) _n=0 ;; esac
 _n=\$((_n + 1))
 printf '%s\n' "\$_n" > "\$_count_file"
-if [ "\$_n" -eq 3 ] && [ ! -e "\$_marker" ]; then
-    : > "\$_marker"
-    exit 1
-fi
+case "\$*" in
+    *"$_fail_link"*)
+        if [ ! -e "\$_marker" ]; then
+            : > "\$_marker"
+            exit 1
+        fi
+        ;;
+esac
 exec "$_real_ln" "\$@"
 EOF
 chmod 755 "$P3_MOCKBIN/ln"

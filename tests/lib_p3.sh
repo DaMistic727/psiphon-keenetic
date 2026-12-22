@@ -210,6 +210,13 @@ p3_build_archive() {
                 printf 'exit 1\n'
             } > "$_pba_root/sbin/psiphon-tunnel-core"
             ;;
+        slow_broken)
+            {
+                printf '#!/bin/sh\n'
+                printf 'sleep 1.5\n'
+                printf 'exit 1\n'
+            } > "$_pba_root/sbin/psiphon-tunnel-core"
+            ;;
         *)
             echo "p3_build_archive: unknown client mode $_pba_client" >&2
             return 1

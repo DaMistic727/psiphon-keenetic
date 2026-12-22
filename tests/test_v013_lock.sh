@@ -158,4 +158,120 @@ assert_file_absent "dead-owner lock removed after recovery" "$ROOT/tmp/psiphon.o
 run_cli stop
 assert_rc "cleanup stop after SIGKILL recovery" 0 "$WD_RC"
 
+printf '\n--- TOCTOU: paused stale check cannot delete replacement live lock ---\n'
+reset_runtime
+apply_fast_settings
+settings_set WATCHDOG_ENABLED 1
+install_fake_client
+mkdir -p "$ROOT/tmp" "$ROOT/racebin" "$ROOT/race"
+REAL_PS=$(PATH="$BASE_PATH" command -v ps 2>/dev/null || true)
+[ -n "$REAL_PS" ] || REAL_PS=/bin/ps
+cat > "$ROOT/racebin/ps" <<'EOF'
+#!/bin/sh
+case " $* " in
+    *" -p 999999 "*)
+        if [ -n "${PSIPHON_TEST_RACE_DIR:-}" ] && [ -d "$PSIPHON_TEST_RACE_DIR" ]; then
+            : > "$PSIPHON_TEST_RACE_DIR/reaper-paused"
+            _ri=0
+            while [ ! -f "$PSIPHON_TEST_RACE_DIR/continue" ] && [ "$_ri" -lt 30 ]; do
+                sleep 1
+                _ri=$((_ri + 1))
+            done
+        fi
+        ;;
+esac
+exec "$PSIPHON_TEST_REAL_PS" "$@"
+EOF
+chmod 755 "$ROOT/racebin/ps"
+ln -s "999999|linux:1|update" "$ROOT/tmp/psiphon.ops.lock"
+PATH="$ROOT/racebin:$PATH" \
+    PSIPHON_TEST_RACE_DIR="$ROOT/race" \
+    PSIPHON_TEST_REAL_PS="$REAL_PS" \
+    "$CLI_BIN" watchdog off > "$ROOT/out.race" 2> "$ROOT/err.race" &
+_reaper_pid=$!
+track_pid "$_reaper_pid"
+if wait_for_file "$ROOT/race/reaper-paused" 50; then
+    pass "TOCTOU: reaper paused after stale snapshot"
+else
+    fail "TOCTOU: reaper paused after stale snapshot"
+fi
+spawn_sleeper
+_live_tok="$(start_token_for_pid "$SLEEPER_PID")"
+rm -f "$ROOT/tmp/psiphon.ops.lock"
+ln -s "${SLEEPER_PID}|${_live_tok}|update" "$ROOT/tmp/psiphon.ops.lock"
+: > "$ROOT/race/continue"
+wait "$_reaper_pid" 2>/dev/null
+_reaper_rc=$?
+assert_rc "TOCTOU: reaper does not steal replacement live lock" 1 "$_reaper_rc"
+assert_file_contains "TOCTOU: reaper reports live replacement owner" "$ROOT/err.race" \
+    "another operation is already running (PID $SLEEPER_PID, update)"
+assert_eq "TOCTOU: live replacement lock intact" "${SLEEPER_PID}|${_live_tok}|update" \
+    "$(readlink "$ROOT/tmp/psiphon.ops.lock" 2>/dev/null || true)"
+if test_pid_alive "$SLEEPER_PID"; then
+    pass "TOCTOU: replacement owner still alive"
+else
+    fail "TOCTOU: replacement owner still alive"
+fi
+assert_file_absent "TOCTOU: gate directory cleaned up" "$ROOT/tmp/psiphon.ops.lock.gate"
+rm -f "$ROOT/tmp/psiphon.ops.lock" "$ROOT/race/continue"
+kill "$SLEEPER_PID" 2>/dev/null || true
+wait_pid_gone "$SLEEPER_PID" 30 || true
+
+printf '\n--- concurrent recovery of stale lock and stale .reap marker ---\n'
+reset_runtime
+apply_fast_settings
+settings_set WATCHDOG_ENABLED 1
+install_fake_client
+mkdir -p "$ROOT/tmp"
+ln -s "999999|linux:1|install" "$ROOT/tmp/psiphon.ops.lock"
+ln -s "999998|linux:1|reap" "$ROOT/tmp/psiphon.ops.lock.reap"
+_race_pids=""
+for _ri in 1 2 3 4; do
+    "$CLI_BIN" watchdog off > "$ROOT/out.race.$_ri" 2> "$ROOT/err.race.$_ri" &
+    _rpid=$!
+    track_pid "$_rpid"
+    _race_pids="$_race_pids $_rpid"
+done
+_race_ok=0
+_race_busy=0
+_race_bad=0
+for _rpid in $_race_pids; do
+    wait "$_rpid" 2>/dev/null
+    _rrc=$?
+    case "$_rrc" in
+        0) _race_ok=$((_race_ok + 1)) ;;
+        1) _race_busy=$((_race_busy + 1)) ;;
+        *) _race_bad=$((_race_bad + 1)) ;;
+    esac
+done
+assert_eq "concurrent .reap recovery: no unexpected exit codes" 0 "$_race_bad"
+if [ "$_race_ok" -ge 1 ]; then
+    pass "concurrent .reap recovery: at least one operation succeeds"
+else
+    fail "concurrent .reap recovery: at least one operation succeeds (ok=$_race_ok busy=$_race_busy)"
+fi
+assert_file_contains "concurrent .reap recovery: settings updated" "$SETTINGS" "WATCHDOG_ENABLED=0"
+assert_file_absent "concurrent .reap recovery: operation lock released" \
+    "$ROOT/tmp/psiphon.ops.lock"
+assert_file_absent "concurrent .reap recovery: stale reaper marker removed" \
+    "$ROOT/tmp/psiphon.ops.lock.reap"
+assert_file_absent "concurrent .reap recovery: gate directory cleaned up" \
+    "$ROOT/tmp/psiphon.ops.lock.gate"
+
+printf '\n--- stale gate claims are removed without blocking acquisition ---\n'
+reset_runtime
+apply_fast_settings
+settings_set WATCHDOG_ENABLED 1
+install_fake_client
+mkdir -p "$ROOT/tmp/psiphon.ops.lock.gate"
+ln -s "choosing" "$ROOT/tmp/psiphon.ops.lock.gate/c.999999-linux_1"
+ln -s "7" "$ROOT/tmp/psiphon.ops.lock.gate/t.999998-linux_1"
+run_cli watchdog off
+assert_rc "stale gate claims: operation succeeds" 0 "$WD_RC"
+assert_file_contains "stale gate claims: settings updated" "$SETTINGS" "WATCHDOG_ENABLED=0"
+assert_file_absent "stale gate claims: gate directory cleaned up" \
+    "$ROOT/tmp/psiphon.ops.lock.gate"
+assert_file_absent "stale gate claims: operation lock released" \
+    "$ROOT/tmp/psiphon.ops.lock"
+
 finish_tests

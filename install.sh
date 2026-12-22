@@ -44,6 +44,7 @@ OLD_BACKUP=""
 CURL_PID=""
 RUN_CREATED_LIB=0
 TRANSACTION_FILE="$LIB_DIR/.transaction"
+SETTINGS_SNAPSHOT_FILE="$LIB_DIR/.settings.prev"
 TXN_OP="update"
 TXN_PHASE="prepared"
 TXN_FROM=""
@@ -53,6 +54,7 @@ TXN_WAS_RUNNING="0"
 TXN_FRESH="0"
 TXN_SETTINGS_EXISTED="1"
 TXN_DATA_EXISTED="1"
+TXN_SETTINGS_SNAPSHOT="0"
 SHOULD_START=0
 PREV_VER=""
 
@@ -301,34 +303,176 @@ cmd_matches_any_project() {
     ' >/dev/null 2>&1
 }
 
-ops_lock_read_owner() {
-    OPS_OWNER_PID=""
-    OPS_OWNER_START=""
-    OPS_OWNER_OP=""
-    if [ -L "$OPS_LOCK" ]; then
-        _olo_raw="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
-        case "$_olo_raw" in
+ops_lock_gate_id() {
+    _olgi_sid="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_olgi_sid" ] || _olgi_sid="x"
+    printf '%s\n' "$_olgi_sid"
+}
+
+ops_lock_gate_live() {
+    # A gate participant is named PID-SANITIZED_START_TOKEN. Stale claims are
+    # removed only by their unique filename, so a live process's claim can
+    # never be deleted by a concurrent cleanup.
+    _olgl_pid=${1%%-*}
+    _olgl_sid=${1#*-}
+    case "$_olgl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_olgl_sid" ] && [ "$_olgl_sid" != "$1" ] || return 1
+    _olgl_cur="$(proc_identity "$_olgl_pid" 2>/dev/null || true)"
+    [ -n "$_olgl_cur" ] || return 1
+    _olgl_cs="$(printf '%s' "$_olgl_cur" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_olgl_cs" ] || _olgl_cs="x"
+    [ "$_olgl_cs" = "$_olgl_sid" ]
+}
+
+ops_lock_gate_leave() {
+    if [ -n "${_olga_gate:-}" ] && [ -n "${_olga_id:-}" ]; then
+        rm -f "$_olga_gate/c.$_olga_id" "$_olga_gate/t.$_olga_id" 2>/dev/null || true
+        rmdir "$_olga_gate" 2>/dev/null || true
+    fi
+    _olga_gate=""
+    _olga_id=""
+    return 0
+}
+
+# Lamport bakery gate around the fixed lock path. Per-participant claim files
+# carry their identity in the filename; stale claims are safe to delete
+# because a live process can never reuse another process's PID/start pair.
+# The fixed OPS_LOCK symlink is inspected, reaped and published only while
+# holding this gate, so stale-lock recovery cannot race a live acquisition.
+ops_lock_gate_enter() {
+    _olga_gate="$OPS_LOCK.gate"
+    _olga_pid=$$
+    _olga_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _olga_sid="$(ops_lock_gate_id "$_olga_self")"
+    _olga_id="$_olga_pid-$_olga_sid"
+    _olga_made=0
+    _olga_n=0
+    while [ "$_olga_n" -lt 3 ]; do
+        _olga_n=$((_olga_n + 1))
+        mkdir -p "$_olga_gate" 2>/dev/null || continue
+        rm -f "$_olga_gate/c.$_olga_id" "$_olga_gate/t.$_olga_id" 2>/dev/null || true
+        if ln -s "choosing" "$_olga_gate/c.$_olga_id" 2>/dev/null; then
+            _olga_made=1
+            break
+        fi
+    done
+    [ "$_olga_made" = 1 ] || return 1
+
+    _olga_max=0
+    for _olga_f in "$_olga_gate"/t.*; do
+        [ -e "$_olga_f" ] || [ -L "$_olga_f" ] || continue
+        _olga_b=${_olga_f##*/}
+        _olga_fid=${_olga_b#t.}
+        [ "$_olga_fid" = "$_olga_id" ] && continue
+        if ! ops_lock_gate_live "$_olga_fid"; then
+            rm -f "$_olga_f" 2>/dev/null || true
+            continue
+        fi
+        _olga_val="$(readlink "$_olga_f" 2>/dev/null || true)"
+        case "$_olga_val" in ''|*[!0-9]*) _olga_val=0 ;; esac
+        if [ "$_olga_val" -gt "$_olga_max" ] 2>/dev/null; then
+            _olga_max=$_olga_val
+        fi
+    done
+    _olga_ticket=$((_olga_max + 1))
+    if ! ln -s "$_olga_ticket" "$_olga_gate/t.$_olga_id" 2>/dev/null; then
+        rm -f "$_olga_gate/c.$_olga_id" 2>/dev/null || true
+        ops_lock_gate_leave
+        return 1
+    fi
+    rm -f "$_olga_gate/c.$_olga_id" 2>/dev/null || true
+
+    while :; do
+        _olga_waiting=0
+        for _olga_f in "$_olga_gate"/c.*; do
+            [ -e "$_olga_f" ] || [ -L "$_olga_f" ] || continue
+            _olga_b=${_olga_f##*/}
+            _olga_fid=${_olga_b#c.}
+            [ "$_olga_fid" = "$_olga_id" ] && continue
+            if ops_lock_gate_live "$_olga_fid"; then
+                _olga_waiting=1
+            else
+                rm -f "$_olga_f" 2>/dev/null || true
+            fi
+        done
+        _olga_ahead=0
+        for _olga_f in "$_olga_gate"/t.*; do
+            [ -e "$_olga_f" ] || [ -L "$_olga_f" ] || continue
+            _olga_b=${_olga_f##*/}
+            _olga_fid=${_olga_b#t.}
+            [ "$_olga_fid" = "$_olga_id" ] && continue
+            if ! ops_lock_gate_live "$_olga_fid"; then
+                rm -f "$_olga_f" 2>/dev/null || true
+                continue
+            fi
+            _olga_val="$(readlink "$_olga_f" 2>/dev/null || true)"
+            case "$_olga_val" in ''|*[!0-9]*) _olga_val=0 ;; esac
+            _olga_fpid=${_olga_fid%%-*}
+            if [ "$_olga_val" -lt "$_olga_ticket" ] 2>/dev/null; then
+                _olga_ahead=1
+            elif [ "$_olga_val" -eq "$_olga_ticket" ] 2>/dev/null && \
+                 [ "$_olga_fpid" -lt "$_olga_pid" ] 2>/dev/null; then
+                _olga_ahead=1
+            fi
+        done
+        if [ "$_olga_waiting" = 0 ] && [ "$_olga_ahead" = 0 ]; then
+            return 0
+        fi
+        if [ "${_olga_deadline:-0}" -le "$(date +%s)" ] 2>/dev/null; then
+            ops_lock_gate_leave
+            return 2
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
+    done
+}
+
+ops_lock_snapshot_at() {
+    _olsa_path=$1
+    SNAP_TYPE="missing"
+    SNAP_ID=""
+    SNAP_PID=""
+    SNAP_START=""
+    SNAP_OP=""
+    if [ -L "$_olsa_path" ]; then
+        SNAP_TYPE="symlink"
+        _olsa_raw="$(readlink "$_olsa_path" 2>/dev/null || true)"
+        SNAP_ID="S:$_olsa_raw"
+        case "$_olsa_raw" in
             *'|'*'|'*)
-                OPS_OWNER_PID=${_olo_raw%%|*}
-                _olo_rest=${_olo_raw#*|}
-                OPS_OWNER_START=${_olo_rest%%|*}
-                OPS_OWNER_OP=${_olo_rest#*|}
+                SNAP_PID=${_olsa_raw%%|*}
+                _olsa_rest=${_olsa_raw#*|}
+                SNAP_START=${_olsa_rest%%|*}
+                SNAP_OP=${_olsa_rest#*|}
                 ;;
         esac
-    elif [ -d "$OPS_LOCK" ]; then
-        if [ -r "$OPS_LOCK/pid" ]; then
-            IFS= read -r OPS_OWNER_PID < "$OPS_LOCK/pid" || true
+        case "$SNAP_PID" in ''|*[!0-9]*) SNAP_PID="" ;; esac
+    elif [ -d "$_olsa_path" ]; then
+        SNAP_TYPE="dir"
+        if [ -r "$_olsa_path/pid" ]; then
+            IFS= read -r SNAP_PID < "$_olsa_path/pid" || true
         fi
-        if [ -r "$OPS_LOCK/start" ]; then
-            IFS= read -r OPS_OWNER_START < "$OPS_LOCK/start" || true
+        if [ -r "$_olsa_path/start" ]; then
+            IFS= read -r SNAP_START < "$_olsa_path/start" || true
         fi
-        if [ -r "$OPS_LOCK/op" ]; then
-            IFS= read -r OPS_OWNER_OP < "$OPS_LOCK/op" || true
+        if [ -r "$_olsa_path/op" ]; then
+            IFS= read -r SNAP_OP < "$_olsa_path/op" || true
         fi
-        OPS_OWNER_START="${OPS_OWNER_START%"$CR"}"
-        OPS_OWNER_OP="${OPS_OWNER_OP%"$CR"}"
+        SNAP_PID="${SNAP_PID%"$CR"}"
+        SNAP_START="${SNAP_START%"$CR"}"
+        SNAP_OP="${SNAP_OP%"$CR"}"
+        case "$SNAP_PID" in ''|*[!0-9]*) SNAP_PID="" ;; esac
+        SNAP_ID="D:$SNAP_PID|$SNAP_START|$SNAP_OP"
+    elif [ -e "$_olsa_path" ]; then
+        SNAP_TYPE="other"
+        SNAP_ID="OTHER"
     fi
-    case "$OPS_OWNER_PID" in ''|*[!0-9]*) OPS_OWNER_PID="" ;; esac
+}
+
+ops_lock_snapshot_live() {
+    [ -n "$SNAP_PID" ] && [ -n "$SNAP_START" ] || return 1
+    _olsl_live="$(proc_identity "$SNAP_PID" 2>/dev/null || true)"
+    [ -n "$_olsl_live" ] && [ "$_olsl_live" = "$SNAP_START" ]
 }
 
 ops_lock_acquire() {
@@ -352,77 +496,90 @@ ops_lock_acquire() {
     _ola_wait=${PSIPHON_LOCK_WAIT_SEC:-0}
     case "$_ola_wait" in ''|*[!0-9]*) _ola_wait=0 ;; esac
     _ola_deadline=$(( $(date +%s) + _ola_wait ))
+    _olga_deadline=$(( $(date +%s) + 10 ))
     _ola_reap_try=0
+    _ola_pub_try=0
     _ola_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
     _ola_tok="$$|$_ola_self|$_ola_op"
     while :; do
-        if { [ ! -d "$OPS_LOCK" ] || [ -L "$OPS_LOCK" ]; } && \
-           ln -s "$_ola_tok" "$OPS_LOCK" 2>/dev/null; then
-            OPS_LOCK_TOKEN="$_ola_tok"
-            OPS_LOCK_OWNED=1
-            PSIPHON_LOCK_HELD="$OPS_LOCK_TOKEN"
-            export PSIPHON_LOCK_HELD
-            return 0
+        ops_lock_gate_enter
+        _ola_gate_rc=$?
+        if [ "$_ola_gate_rc" -ne 0 ]; then
+            if [ "$_ola_gate_rc" -eq 2 ]; then
+                printf '%s: another operation is already running; try again later\n' \
+                    "$PSIPHON_LOCK_LABEL" >&2
+            else
+                printf '%s: cannot acquire operation lock gate in %s\n' \
+                    "$PSIPHON_LOCK_LABEL" "$TMPBASE" >&2
+            fi
+            return 1
         fi
-        ops_lock_read_owner
-        if [ -n "$OPS_OWNER_PID" ] && [ -n "$OPS_OWNER_START" ]; then
-            _ola_live="$(proc_identity "$OPS_OWNER_PID" 2>/dev/null || true)"
-            if [ -n "$_ola_live" ] && [ "$_ola_live" = "$OPS_OWNER_START" ]; then
-                if [ "$_ola_wait" -gt 0 ] && [ "$(date +%s)" -lt "$_ola_deadline" ]; then
-                    sleep 1 &
-                    wait $! 2>/dev/null || true
-                    continue
+
+        # Clean up legacy/stale reaper markers only inside the gate.
+        if [ -e "$OPS_LOCK.reap" ] || [ -L "$OPS_LOCK.reap" ]; then
+            ops_lock_snapshot_at "$OPS_LOCK.reap"
+            if ops_lock_snapshot_live; then
+                ops_lock_gate_leave
+                _ola_reap_try=$((_ola_reap_try + 1))
+                if [ "$_ola_reap_try" -ge 30 ]; then
+                    printf '%s: cannot acquire operation lock %s (another recovery is running)\n' \
+                        "$PSIPHON_LOCK_LABEL" "$OPS_LOCK" >&2
+                    return 1
                 fi
-                printf '%s: another operation is already running (PID %s, %s); try again later\n' \
-                    "$PSIPHON_LOCK_LABEL" "$OPS_OWNER_PID" "${OPS_OWNER_OP:-operation}" >&2
-                return 1
+                sleep 1 &
+                wait $! 2>/dev/null || true
+                continue
             fi
-        fi
-        _ola_before=""
-        if [ -L "$OPS_LOCK" ]; then
-            _ola_before="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
-        elif [ -d "$OPS_LOCK" ]; then
-            _ola_before="DIR"
-        fi
-        _ola_rt="$$|$_ola_self|reap"
-        if ln -s "$_ola_rt" "$OPS_LOCK.reap" 2>/dev/null; then
-            _ola_again=""
-            if [ -L "$OPS_LOCK" ]; then
-                _ola_again="$(readlink "$OPS_LOCK" 2>/dev/null || true)"
-            elif [ -d "$OPS_LOCK" ]; then
-                _ola_again="DIR"
-            fi
-            if [ "$_ola_again" = "$_ola_before" ]; then
-                rm -rf "$OPS_LOCK" 2>/dev/null || true
-            fi
-            rm -f "$OPS_LOCK.reap" 2>/dev/null || true
-            _ola_reap_try=0
-            continue
-        fi
-        _ola_rr=""
-        if [ -L "$OPS_LOCK.reap" ]; then
-            _ola_rr="$(readlink "$OPS_LOCK.reap" 2>/dev/null || true)"
-        fi
-        _ola_rp=${_ola_rr%%|*}
-        _ola_rrest=${_ola_rr#*|}
-        _ola_rs=${_ola_rrest%%|*}
-        case "$_ola_rp" in ''|*[!0-9]*) _ola_rp="" ;; esac
-        if [ -n "$_ola_rp" ] && [ -n "$_ola_rs" ]; then
-            _ola_rlive="$(proc_identity "$_ola_rp" 2>/dev/null || true)"
-            if [ -z "$_ola_rlive" ] || [ "$_ola_rlive" != "$_ola_rs" ]; then
-                rm -f "$OPS_LOCK.reap" 2>/dev/null || true
-            fi
-        else
             rm -rf "$OPS_LOCK.reap" 2>/dev/null || true
         fi
-        _ola_reap_try=$((_ola_reap_try + 1))
-        if [ "$_ola_reap_try" -ge 30 ]; then
-            printf '%s: cannot acquire operation lock %s (another recovery is running)\n' \
+        _ola_reap_try=0
+
+        ops_lock_snapshot_at "$OPS_LOCK"
+        _ola_stale_type=$SNAP_TYPE
+        _ola_stale_id=$SNAP_ID
+        if [ "$_ola_stale_type" != "missing" ] && ops_lock_snapshot_live; then
+            _ola_owner_pid=$SNAP_PID
+            _ola_owner_op=${SNAP_OP:-operation}
+            ops_lock_gate_leave
+            if [ "$_ola_wait" -gt 0 ] && [ "$(date +%s)" -lt "$_ola_deadline" ]; then
+                sleep 1 &
+                wait $! 2>/dev/null || true
+                continue
+            fi
+            printf '%s: another operation is already running (PID %s, %s); try again later\n' \
+                "$PSIPHON_LOCK_LABEL" "$_ola_owner_pid" "$_ola_owner_op" >&2
+            return 1
+        fi
+        if [ "$_ola_stale_type" != "missing" ]; then
+            _ola_stale_ok=0
+            ops_lock_snapshot_at "$OPS_LOCK"
+            if [ "$SNAP_TYPE" = "$_ola_stale_type" ] && \
+               [ "$SNAP_ID" = "$_ola_stale_id" ] && ! ops_lock_snapshot_live; then
+                _ola_stale_ok=1
+            fi
+            if [ "$_ola_stale_ok" = 1 ]; then
+                rm -rf "$OPS_LOCK" 2>/dev/null || true
+            fi
+            if [ -e "$OPS_LOCK" ] || [ -L "$OPS_LOCK" ]; then
+                ops_lock_gate_leave
+                continue
+            fi
+        fi
+        if ln -s "$_ola_tok" "$OPS_LOCK" 2>/dev/null; then
+            OPS_LOCK_TOKEN="$_ola_tok"
+            OPS_LOCK_OWNED=1
+            PSIPHON_LOCK_HELD="$_ola_tok"
+            export PSIPHON_LOCK_HELD
+            ops_lock_gate_leave
+            return 0
+        fi
+        ops_lock_gate_leave
+        _ola_pub_try=$((_ola_pub_try + 1))
+        if [ "$_ola_pub_try" -ge 10 ]; then
+            printf '%s: cannot acquire operation lock %s\n' \
                 "$PSIPHON_LOCK_LABEL" "$OPS_LOCK" >&2
             return 1
         fi
-        sleep 1 &
-        wait $! 2>/dev/null || true
     done
 }
 
@@ -513,6 +670,52 @@ read_current_version_only() {
     return 0
 }
 
+save_settings_snapshot() {
+    [ -f "$SETTINGS" ] || return 1
+    mkdir -p "$LIB_DIR" 2>/dev/null || return 1
+    _sss_tmp="$SETTINGS_SNAPSHOT_FILE.tmp.$$"
+    rm -f "$_sss_tmp" 2>/dev/null || true
+    if ! (umask 077; cp "$SETTINGS" "$_sss_tmp") 2>/dev/null; then
+        rm -f "$_sss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod 600 "$_sss_tmp" 2>/dev/null; then
+        rm -f "$_sss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f "$_sss_tmp" "$SETTINGS_SNAPSHOT_FILE" 2>/dev/null; then
+        rm -f "$_sss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    sync 2>/dev/null || true
+    return 0
+}
+
+restore_settings_snapshot() {
+    [ -f "$SETTINGS_SNAPSHOT_FILE" ] || return 1
+    mkdir -p "$SETTINGS_DIR" 2>/dev/null || return 1
+    _rss_tmp="$SETTINGS.tmp.$$"
+    rm -f "$_rss_tmp" 2>/dev/null || true
+    if ! (umask 077; cp "$SETTINGS_SNAPSHOT_FILE" "$_rss_tmp") 2>/dev/null; then
+        rm -f "$_rss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod 600 "$_rss_tmp" 2>/dev/null; then
+        rm -f "$_rss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f "$_rss_tmp" "$SETTINGS" 2>/dev/null; then
+        rm -f "$_rss_tmp" 2>/dev/null || true
+        return 1
+    fi
+    sync 2>/dev/null || true
+    return 0
+}
+
+remove_settings_snapshot() {
+    rm -f "$SETTINGS_SNAPSHOT_FILE" "$SETTINGS_SNAPSHOT_FILE.tmp.$$" 2>/dev/null || true
+}
+
 write_transaction() {
     mkdir -p "$LIB_DIR" 2>/dev/null || return 1
     _wt_tmp="$TRANSACTION_FILE.tmp.$$"
@@ -527,6 +730,7 @@ write_transaction() {
         printf 'fresh=%s\n' "$TXN_FRESH"
         printf 'settings_existed=%s\n' "$TXN_SETTINGS_EXISTED"
         printf 'data_existed=%s\n' "$TXN_DATA_EXISTED"
+        printf 'settings_snapshot=%s\n' "$TXN_SETTINGS_SNAPSHOT"
     } > "$_wt_tmp" 2>/dev/null || {
         rm -f "$_wt_tmp"
         return 1
@@ -550,6 +754,7 @@ read_transaction() {
     TXN_FRESH="0"
     TXN_SETTINGS_EXISTED="1"
     TXN_DATA_EXISTED="1"
+    TXN_SETTINGS_SNAPSHOT="0"
     [ -r "$TRANSACTION_FILE" ] || return 1
     _rt_line=""
     while IFS= read -r _rt_line || [ -n "$_rt_line" ]; do
@@ -571,6 +776,7 @@ read_transaction() {
             fresh) TXN_FRESH=$_rt_val ;;
             settings_existed) TXN_SETTINGS_EXISTED=$_rt_val ;;
             data_existed) TXN_DATA_EXISTED=$_rt_val ;;
+            settings_snapshot) TXN_SETTINGS_SNAPSHOT=$_rt_val ;;
             *) ;;
         esac
     done < "$TRANSACTION_FILE"
@@ -706,7 +912,8 @@ cleanup_stale_state() {
             fi
         done
         if [ ! -f "$TRANSACTION_FILE" ]; then
-            for _css_path in "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
+            for _css_path in "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.* \
+                "$SETTINGS_SNAPSHOT_FILE" "$LIB_DIR"/.settings.prev.tmp.*; do
                 if [ -e "$_css_path" ] || [ -L "$_css_path" ]; then
                     rm -rf "$_css_path" 2>/dev/null || true
                 fi
@@ -746,6 +953,13 @@ recover_transaction() {
     fi
     printf 'install.sh: recovering unfinished %s transaction (phase=%s, %s -> %s)\n' \
         "${TXN_OP:-operation}" "${TXN_PHASE:-unknown}" "${TXN_FROM:-none}" "${TXN_TO:-unknown}"
+    if [ "$TXN_PHASE" != "committed" ] && [ "$TXN_SETTINGS_SNAPSHOT" = "1" ]; then
+        if ! restore_settings_snapshot; then
+            printf 'install.sh: cannot recover transaction: failed to restore settings snapshot %s\n' \
+                "$SETTINGS_SNAPSHOT_FILE" >&2
+            return 1
+        fi
+    fi
     if [ "$TXN_PHASE" = "committed" ]; then
         if ! valid_installed_version_dir "$TXN_TO"; then
             printf 'install.sh: cannot finish committed transaction: target version %s is missing\n' "$TXN_TO" >&2
@@ -764,6 +978,7 @@ recover_transaction() {
         if valid_backup_name "$TXN_BACKUP"; then
             rm -rf "${LIB_DIR:?}/${TXN_BACKUP:?}" 2>/dev/null || true
         fi
+        remove_settings_snapshot
         rm -f "$TRANSACTION_FILE"
         sync 2>/dev/null || true
         return 0
@@ -771,18 +986,33 @@ recover_transaction() {
 
     if [ -n "$TXN_FROM" ]; then
         stop_service_minimal
+        _rt_rb_ok=1
         if [ "$TXN_OP" = "rollback" ]; then
             # Manual rollback never moves/removes version dirs; keep target.
             :
         elif valid_backup_name "$TXN_BACKUP" && [ -d "$LIB_DIR/$TXN_BACKUP" ]; then
-            restore_backup_for_target "$TXN_TO" "$TXN_BACKUP" || true
+            if ! restore_backup_for_target "$TXN_TO" "$TXN_BACKUP"; then
+                _rt_rb_ok=0
+            fi
+        elif [ -n "$TXN_BACKUP" ]; then
+            if ! valid_installed_version_dir "$TXN_TO"; then
+                _rt_rb_ok=0
+            fi
         elif [ -z "$TXN_BACKUP" ] && [ "$TXN_TO" != "$TXN_FROM" ] && [ -n "$TXN_TO" ]; then
             # Target version did not exist before this transaction.
             rm -rf "${LIB_DIR:?}/${TXN_TO:?}" 2>/dev/null || true
+            if [ -e "$LIB_DIR/$TXN_TO" ] || [ -L "$LIB_DIR/$TXN_TO" ]; then
+                _rt_rb_ok=0
+            fi
+        fi
+        if [ "$_rt_rb_ok" != "1" ]; then
+            printf 'install.sh: cannot recover transaction: failed to restore backup/version state\n' >&2
+            return 1
         fi
         if valid_installed_version_dir "$TXN_FROM"; then
             write_current "$TXN_FROM" || return 1
             link_links_for "$TXN_FROM" || return 1
+            remove_settings_snapshot
             rm -f "$TRANSACTION_FILE"
             sync 2>/dev/null || true
             if [ "$TXN_WAS_RUNNING" = "1" ]; then
@@ -805,6 +1035,11 @@ recover_transaction() {
     stop_service_minimal
     if [ -n "$TXN_TO" ]; then
         rm -rf "${LIB_DIR:?}/${TXN_TO:?}" 2>/dev/null || true
+        if [ -e "$LIB_DIR/$TXN_TO" ] || [ -L "$LIB_DIR/$TXN_TO" ]; then
+            printf 'install.sh: cannot recover unfinished fresh install: failed to remove partial target %s\n' \
+                "$TXN_TO" >&2
+            return 1
+        fi
     fi
     if [ -f "$CURRENT_FILE" ]; then
         rm -f "$CURRENT_FILE" 2>/dev/null || true
@@ -821,6 +1056,7 @@ recover_transaction() {
         rm -rf "$DATA_DIR" 2>/dev/null || true
         rmdir "$PREFIX/var/lib/psiphon" 2>/dev/null || true
     fi
+    remove_settings_snapshot
     rm -f "$TRANSACTION_FILE"
     sync 2>/dev/null || true
     cleanup_stale_state
@@ -898,7 +1134,6 @@ OLD_VER=""
 ARCH=""
 HAS_EXISTING_SETTINGS=0
 DATA_DIR_EXISTED=0
-SETTINGS_SNAPSHOT=""
 OPKG_BIN=""
 PROMPT_REPLY=""
 
@@ -1768,6 +2003,7 @@ fresh_cleanup_after_failure() {
         "$INIT_DEST" \
         "$TEMPLATE_LINK" \
         "$CONFIG_FILE" 2>/dev/null || true
+    remove_settings_snapshot
     rm -f "$TRANSACTION_FILE" 2>/dev/null || true
     if [ "$HAS_EXISTING_SETTINGS" = 0 ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
@@ -1830,28 +2066,44 @@ _activate_failed() {
     printf 'install.sh: %s\n' "$_af_msg" >&2
     stop_service_minimal
 
-    if [ -n "$SETTINGS_SNAPSHOT" ] && [ -f "$SETTINGS_SNAPSHOT" ]; then
-        cp "$SETTINGS_SNAPSHOT" "$SETTINGS" 2>/dev/null || true
-        chmod 600 "$SETTINGS" 2>/dev/null || true
+    _rb_ok=1
+    if [ "$TXN_SETTINGS_SNAPSHOT" = "1" ]; then
+        if ! restore_settings_snapshot; then
+            printf 'install.sh: failed to restore settings snapshot %s\n' "$SETTINGS_SNAPSHOT_FILE" >&2
+            _rb_ok=0
+        fi
     fi
 
     if [ "$TXN_FRESH" = 1 ] || [ -z "$TXN_FROM" ]; then
-        fresh_cleanup_after_failure
+        if [ "$_rb_ok" = 1 ]; then
+            fresh_cleanup_after_failure
+            exit 1
+        fi
+        echo "update failed; rollback failed" >&2
+        echo "update failed; rollback failed"
         exit 1
     fi
 
     if valid_backup_name "$TXN_BACKUP" && [ -d "$LIB_DIR/$TXN_BACKUP" ]; then
-        restore_backup_for_target "$TXN_TO" "$TXN_BACKUP" || true
+        restore_backup_for_target "$TXN_TO" "$TXN_BACKUP" || _rb_ok=0
+    elif [ -n "$TXN_BACKUP" ]; then
+        if ! valid_installed_version_dir "$TXN_TO"; then
+            _rb_ok=0
+        fi
     elif [ -z "$TXN_BACKUP" ] && [ "$TXN_TO" != "$TXN_FROM" ] && [ -n "$TXN_TO" ]; then
         rm -rf "${LIB_DIR:?}/${TXN_TO:?}" 2>/dev/null || true
+        if [ -e "$LIB_DIR/$TXN_TO" ] || [ -L "$LIB_DIR/$TXN_TO" ]; then
+            _rb_ok=0
+        fi
     fi
 
-    _rb_ok=1
-    if valid_installed_version_dir "$TXN_FROM"; then
-        write_current "$TXN_FROM" || _rb_ok=0
-        link_links_for "$TXN_FROM" || _rb_ok=0
-    else
-        _rb_ok=0
+    if [ "$_rb_ok" = 1 ]; then
+        if valid_installed_version_dir "$TXN_FROM"; then
+            write_current "$TXN_FROM" || _rb_ok=0
+            link_links_for "$TXN_FROM" || _rb_ok=0
+        else
+            _rb_ok=0
+        fi
     fi
     if [ "$_rb_ok" = 1 ] && [ "$TXN_WAS_RUNNING" = "1" ]; then
         if start_service_minimal && verify_service; then
@@ -1865,6 +2117,7 @@ _activate_failed() {
         STAGE_DIR=""
     fi
     if [ "$_rb_ok" = 1 ]; then
+        remove_settings_snapshot
         rm -f "$TRANSACTION_FILE" 2>/dev/null || true
         sync 2>/dev/null || true
         cleanup_stale_state
@@ -1916,6 +2169,15 @@ TXN_WAS_RUNNING=$WAS_RUNNING
 TXN_SETTINGS_EXISTED=0
 [ "$HAS_EXISTING_SETTINGS" = 1 ] && TXN_SETTINGS_EXISTED=1
 TXN_DATA_EXISTED=$DATA_DIR_EXISTED
+TXN_SETTINGS_SNAPSHOT=0
+if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" = 0 ]; then
+    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || [ "$HAVE_WATCHDOG" = 1 ]; then
+        if ! save_settings_snapshot; then
+            die "cannot snapshot existing settings to $SETTINGS_SNAPSHOT_FILE"
+        fi
+        TXN_SETTINGS_SNAPSHOT=1
+    fi
+fi
 TXN_BACKUP=""
 OLD_BACKUP=""
 if [ -d "$LIB_DIR/$TARGET_VERSION" ]; then
@@ -1928,7 +2190,10 @@ if [ -d "$LIB_DIR/$TARGET_VERSION" ]; then
     TXN_BACKUP="${OLD_BACKUP##*/}"
 fi
 TXN_PHASE="prepared"
-write_transaction || die "cannot write update transaction record in $LIB_DIR"
+write_transaction || {
+    remove_settings_snapshot
+    die "cannot write update transaction record in $LIB_DIR"
+}
 
 # --- Stop existing service, prepare settings/data ---------------------------
 
@@ -1992,16 +2257,6 @@ set_setting() {
 }
 
 mkdir -p "$SETTINGS_DIR" 2>/dev/null || _activate_failed "cannot create $SETTINGS_DIR"
-
-# Snapshot pre-existing settings before a non-update reinstall applies explicit
-# flags, so a failed activation can restore the previous state.
-if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" = 0 ]; then
-    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || [ "$HAVE_WATCHDOG" = 1 ]; then
-        if cp "$SETTINGS" "$WORK_DIR/settings.prev" 2>/dev/null; then
-            SETTINGS_SNAPSHOT="$WORK_DIR/settings.prev"
-        fi
-    fi
-fi
 
 if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
     cp "$NEW_ROOT/etc/psiphon/settings.conf" "$SETTINGS" 2>/dev/null || _activate_failed "cannot install settings.conf"
@@ -2127,6 +2382,7 @@ for _pd in "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
         rm -rf "$_pd" 2>/dev/null || true
     fi
 done
+remove_settings_snapshot
 rm -f "$TRANSACTION_FILE" 2>/dev/null || true
 sync 2>/dev/null || true
 

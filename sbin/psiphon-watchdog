@@ -851,59 +851,238 @@ apply_google_commit() {
 # Locking and cleanup
 # ---------------------------------------------------------------------------
 
+watchdog_gate_id() {
+    _wdgi_sid="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_wdgi_sid" ] || _wdgi_sid="x"
+    printf '%s\n' "$_wdgi_sid"
+}
+
+watchdog_gate_live() {
+    _wdgl_pid=${1%%-*}
+    _wdgl_sid=${1#*-}
+    case "$_wdgl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_wdgl_sid" ] && [ "$_wdgl_sid" != "$1" ] || return 1
+    _wdgl_cur="$(proc_identity "$_wdgl_pid" 2>/dev/null || true)"
+    [ -n "$_wdgl_cur" ] || return 1
+    _wdgl_cs="$(printf '%s' "$_wdgl_cur" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_wdgl_cs" ] || _wdgl_cs="x"
+    [ "$_wdgl_cs" = "$_wdgl_sid" ]
+}
+
+watchdog_gate_leave() {
+    if [ -n "${_wdga_gate:-}" ] && [ -n "${_wdga_id:-}" ]; then
+        rm -f "$_wdga_gate/c.$_wdga_id" "$_wdga_gate/t.$_wdga_id" 2>/dev/null || true
+        rmdir "$_wdga_gate" 2>/dev/null || true
+    fi
+    _wdga_gate=""
+    _wdga_id=""
+    return 0
+}
+
+# Bakery gate around CHECK_LOCK. Per-participant filenames include PID and
+# process start token so stale claims can be deleted without any risk of
+# deleting a live participant's claim. CHECK_LOCK is inspected, reaped and
+# published atomically as a symlink only while holding this gate.
+watchdog_gate_enter() {
+    _wdga_gate="$CHECK_LOCK.gate"
+    _wdga_pid=$$
+    _wdga_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _wdga_sid="$(watchdog_gate_id "$_wdga_self")"
+    _wdga_id="$_wdga_pid-$_wdga_sid"
+    _wdga_made=0
+    _wdga_n=0
+    set +f
+    while [ "$_wdga_n" -lt 3 ]; do
+        _wdga_n=$((_wdga_n + 1))
+        mkdir -p "$_wdga_gate" 2>/dev/null || continue
+        rm -f "$_wdga_gate/c.$_wdga_id" "$_wdga_gate/t.$_wdga_id" 2>/dev/null || true
+        if ln -s "choosing" "$_wdga_gate/c.$_wdga_id" 2>/dev/null; then
+            _wdga_made=1
+            break
+        fi
+    done
+    if [ "$_wdga_made" != 1 ]; then
+        set -f
+        return 1
+    fi
+
+    _wdga_max=0
+    for _wdga_f in "$_wdga_gate"/t.*; do
+        [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+        _wdga_b=${_wdga_f##*/}
+        _wdga_fid=${_wdga_b#t.}
+        [ "$_wdga_fid" = "$_wdga_id" ] && continue
+        if ! watchdog_gate_live "$_wdga_fid"; then
+            rm -f "$_wdga_f" 2>/dev/null || true
+            continue
+        fi
+        _wdga_val="$(readlink "$_wdga_f" 2>/dev/null || true)"
+        case "$_wdga_val" in ''|*[!0-9]*) _wdga_val=0 ;; esac
+        if [ "$_wdga_val" -gt "$_wdga_max" ] 2>/dev/null; then
+            _wdga_max=$_wdga_val
+        fi
+    done
+    _wdga_ticket=$((_wdga_max + 1))
+    if ! ln -s "$_wdga_ticket" "$_wdga_gate/t.$_wdga_id" 2>/dev/null; then
+        rm -f "$_wdga_gate/c.$_wdga_id" 2>/dev/null || true
+        watchdog_gate_leave
+        set -f
+        return 1
+    fi
+    rm -f "$_wdga_gate/c.$_wdga_id" 2>/dev/null || true
+
+    while :; do
+        _wdga_waiting=0
+        for _wdga_f in "$_wdga_gate"/c.*; do
+            [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+            _wdga_b=${_wdga_f##*/}
+            _wdga_fid=${_wdga_b#c.}
+            [ "$_wdga_fid" = "$_wdga_id" ] && continue
+            if watchdog_gate_live "$_wdga_fid"; then
+                _wdga_waiting=1
+            else
+                rm -f "$_wdga_f" 2>/dev/null || true
+            fi
+        done
+        _wdga_ahead=0
+        for _wdga_f in "$_wdga_gate"/t.*; do
+            [ -e "$_wdga_f" ] || [ -L "$_wdga_f" ] || continue
+            _wdga_b=${_wdga_f##*/}
+            _wdga_fid=${_wdga_b#t.}
+            [ "$_wdga_fid" = "$_wdga_id" ] && continue
+            if ! watchdog_gate_live "$_wdga_fid"; then
+                rm -f "$_wdga_f" 2>/dev/null || true
+                continue
+            fi
+            _wdga_val="$(readlink "$_wdga_f" 2>/dev/null || true)"
+            case "$_wdga_val" in ''|*[!0-9]*) _wdga_val=0 ;; esac
+            _wdga_fpid=${_wdga_fid%%-*}
+            if [ "$_wdga_val" -lt "$_wdga_ticket" ] 2>/dev/null; then
+                _wdga_ahead=1
+            elif [ "$_wdga_val" -eq "$_wdga_ticket" ] 2>/dev/null && \
+                 [ "$_wdga_fpid" -lt "$_wdga_pid" ] 2>/dev/null; then
+                _wdga_ahead=1
+            fi
+        done
+        if [ "$_wdga_waiting" = 0 ] && [ "$_wdga_ahead" = 0 ]; then
+            set -f
+            return 0
+        fi
+        if [ "${_wdga_deadline:-0}" -le "$(date +%s)" ] 2>/dev/null; then
+            watchdog_gate_leave
+            set -f
+            return 2
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
+    done
+}
+
+watchdog_lock_snapshot() {
+    WL_TYPE="missing"
+    WL_PID=""
+    WL_START=""
+    WL_OP=""
+    if [ -L "$CHECK_LOCK" ]; then
+        WL_TYPE="symlink"
+        _wls_raw="$(readlink "$CHECK_LOCK" 2>/dev/null || true)"
+        case "$_wls_raw" in
+            *'|'*'|'*)
+                WL_PID=${_wls_raw%%|*}
+                _wls_rest=${_wls_raw#*|}
+                WL_START=${_wls_rest%%|*}
+                WL_OP=${_wls_rest#*|}
+                ;;
+        esac
+        case "$WL_PID" in ''|*[!0-9]*) WL_PID="" ;; esac
+    elif [ -d "$CHECK_LOCK" ]; then
+        WL_TYPE="dir"
+        if [ -r "$CHECK_LOCK/pid" ]; then
+            IFS= read -r WL_PID < "$CHECK_LOCK/pid" || true
+        fi
+        if [ -r "$CHECK_LOCK/start" ]; then
+            IFS= read -r WL_START < "$CHECK_LOCK/start" || true
+        fi
+        if [ -r "$CHECK_LOCK/op" ]; then
+            IFS= read -r WL_OP < "$CHECK_LOCK/op" || true
+        fi
+        WL_PID="${WL_PID%"$CR"}"
+        WL_START="${WL_START%"$CR"}"
+        WL_OP="${WL_OP%"$CR"}"
+        case "$WL_PID" in ''|*[!0-9]*) WL_PID="" ;; esac
+    elif [ -e "$CHECK_LOCK" ]; then
+        WL_TYPE="other"
+    fi
+}
+
+watchdog_lock_live_other() {
+    [ -n "$WL_PID" ] && [ "$WL_PID" != "$$" ] || return 1
+    pid_alive "$WL_PID" || return 1
+    if [ -n "$WL_START" ]; then
+        _wllo_cur="$(proc_identity "$WL_PID" 2>/dev/null || true)"
+        [ -n "$_wllo_cur" ] && [ "$_wllo_cur" = "$WL_START" ] || return 1
+    elif [ "$WL_TYPE" != "dir" ]; then
+        return 1
+    fi
+    if [ "$WL_TYPE" = "symlink" ]; then
+        return 0
+    fi
+    if cmd_matches_name "$WL_PID" "psiphon-watchdog"; then
+        return 0
+    fi
+    if [ -r "/proc/$WL_PID/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/$WL_PID/cmdline" 2>/dev/null | grep -F -e "$PREFIX/sbin/psiphon-watchdog-" -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
+            return 0
+        fi
+    elif command -v ps >/dev/null 2>&1 && \
+         ps -o command= -p "$WL_PID" 2>/dev/null | tr ' ' '\n' | \
+         grep -F -e "$PREFIX/sbin/psiphon-watchdog-" \
+             -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 acquire_lock() {
     LOCK_OWNED=0
+    LOCK_TOKEN=""
+    _al_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _al_tok="$$|$_al_self|watchdog"
+    _wdga_deadline=$(( $(date +%s) + 10 ))
     _al_try=0
     while [ "$_al_try" -lt 3 ]; do
         _al_try=$((_al_try + 1))
-        if mkdir "$CHECK_LOCK" 2>/dev/null; then
+        watchdog_gate_enter
+        _al_gate_rc=$?
+        if [ "$_al_gate_rc" -eq 2 ]; then
+            printf 'psiphon-watchdog: another check is running\n' >&2
+            exit 75
+        fi
+        if [ "$_al_gate_rc" -ne 0 ]; then
+            printf 'psiphon-watchdog: cannot acquire check lock gate: %s\n' "$CHECK_LOCK" >&2
+            return 1
+        fi
+        watchdog_lock_snapshot
+        if watchdog_lock_live_other; then
+            _al_owner=$WL_PID
+            watchdog_gate_leave
+            printf 'psiphon-watchdog: another check is running (PID %s)\n' "$_al_owner" >&2
+            exit 75
+        fi
+        if [ "$WL_TYPE" != "missing" ]; then
+            rm -rf "$CHECK_LOCK" 2>/dev/null || true
+            if [ -e "$CHECK_LOCK" ] || [ -L "$CHECK_LOCK" ]; then
+                watchdog_gate_leave
+                continue
+            fi
+        fi
+        if ln -s "$_al_tok" "$CHECK_LOCK" 2>/dev/null; then
             LOCK_OWNED=1
-            printf '%s\n' "$$" > "$CHECK_LOCK/pid" 2>/dev/null || true
-            _al_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
-            printf '%s\n' "$_al_self" > "$CHECK_LOCK/start" 2>/dev/null || true
+            LOCK_TOKEN="$_al_tok"
+            watchdog_gate_leave
             return 0
         fi
-        _al_owner=""
-        _al_start=""
-        if [ -r "$CHECK_LOCK/pid" ]; then
-            IFS= read -r _al_owner < "$CHECK_LOCK/pid" || true
-        fi
-        if [ -r "$CHECK_LOCK/start" ]; then
-            IFS= read -r _al_start < "$CHECK_LOCK/start" || true
-        fi
-        case "$_al_owner" in
-            ''|*[!0-9]*) _al_owner="" ;;
-        esac
-        _al_start="${_al_start%"$CR"}"
-        if [ -n "$_al_owner" ] && [ "$_al_owner" != "$$" ] && pid_alive "$_al_owner"; then
-            _al_owner_ok=0
-            if [ -n "$_al_start" ]; then
-                _al_cur="$(proc_identity "$_al_owner" 2>/dev/null || true)"
-                [ -n "$_al_cur" ] && [ "$_al_cur" = "$_al_start" ] && _al_owner_ok=1
-            else
-                _al_owner_ok=1
-            fi
-            if [ "$_al_owner_ok" = 1 ]; then
-                _al_owner_ours=0
-                if cmd_matches_name "$_al_owner" "psiphon-watchdog"; then
-                    _al_owner_ours=1
-                elif [ -r "/proc/$_al_owner/cmdline" ]; then
-                    if tr '\0' ' ' < "/proc/$_al_owner/cmdline" 2>/dev/null | grep -F -e "$PREFIX/sbin/psiphon-watchdog-" -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
-                        _al_owner_ours=1
-                    fi
-                elif command -v ps >/dev/null 2>&1 && \
-                     ps -o command= -p "$_al_owner" 2>/dev/null | tr ' ' '\n' | \
-                     grep -F -e "$PREFIX/sbin/psiphon-watchdog-" \
-                         -e "$REAL_PREFIX/sbin/psiphon-watchdog-" >/dev/null 2>&1; then
-                    _al_owner_ours=1
-                fi
-                if [ "$_al_owner_ours" = 1 ]; then
-                    printf 'psiphon-watchdog: another check is running (PID %s)\n' "$_al_owner" >&2
-                    exit 75
-                fi
-            fi
-        fi
-        rm -rf "$CHECK_LOCK" 2>/dev/null || true
+        watchdog_gate_leave
     done
     printf 'psiphon-watchdog: cannot acquire check lock: %s\n' "$CHECK_LOCK" >&2
     return 1
@@ -917,13 +1096,9 @@ cleanup() {
     fi
     if [ "$LOCK_OWNED" = "1" ]; then
         rotate_logs 2>/dev/null || true
-        _cl_owner=""
-        if [ -r "$CHECK_LOCK/pid" ]; then
-            IFS= read -r _cl_owner < "$CHECK_LOCK/pid" || true
-        fi
-        if [ -z "$_cl_owner" ] || [ "$_cl_owner" = "$$" ]; then
-            rm -f "$CHECK_LOCK/pid" "$CHECK_LOCK/start" 2>/dev/null || true
-            rmdir "$CHECK_LOCK" 2>/dev/null || rm -rf "$CHECK_LOCK" 2>/dev/null || true
+        if [ -n "${LOCK_TOKEN:-}" ] && [ -L "$CHECK_LOCK" ] && \
+           [ "$(readlink "$CHECK_LOCK" 2>/dev/null || true)" = "$LOCK_TOKEN" ]; then
+            rm -f "$CHECK_LOCK" 2>/dev/null || true
         fi
     fi
     rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" 2>/dev/null || true

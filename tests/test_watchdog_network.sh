@@ -196,6 +196,97 @@ assert_rc "stale lock is recovered and check proceeds" 2 "$WD_RC"
 assert_eq "stale lock run reaches UPSTREAM_DOWN" "UPSTREAM_DOWN" "$(kv_get "$STATE_FILE" state)"
 assert_file_absent "stale check lock removed" "$RUN_DIR/watchdog.check.lock"
 
+printf '\n--- watchdog lock is published atomically with metadata ---\n'
+setup_watchdog_case
+seed_core_state state=OK last_result=ok last_reason=ok last_success=1000000000 \
+    last_exit_ip=203.0.113.77 last_country=DE slow_fail_count=3 generation=4
+mkdir -p "$ROOT/raceln" "$ROOT/race"
+REAL_LN=$(PATH="$BASE_PATH" command -v ln 2>/dev/null || true)
+[ -n "$REAL_LN" ] || REAL_LN=/bin/ln
+cat > "$ROOT/raceln/ln" <<EOF
+#!/bin/sh
+"$REAL_LN" "\$@"
+_ln_rc=\$?
+_ln_last=""
+for _ln_arg in "\$@"; do _ln_last=\$_ln_arg; done
+if [ "\$_ln_rc" -eq 0 ] && [ -n "\${WATCHDOG_TEST_LOCK:-}" ] && \\
+   [ "\$_ln_last" = "\$WATCHDOG_TEST_LOCK" ] && \\
+   [ -n "\${WATCHDOG_TEST_RACE_DIR:-}" ] && [ -d "\$WATCHDOG_TEST_RACE_DIR" ]; then
+    : > "\$WATCHDOG_TEST_RACE_DIR/published"
+    _li=0
+    while [ ! -f "\$WATCHDOG_TEST_RACE_DIR/released" ] && [ "\$_li" -lt 30 ]; do
+        sleep 1
+        _li=\$((_li + 1))
+    done
+fi
+exit \$_ln_rc
+EOF
+chmod 755 "$ROOT/raceln/ln"
+_real_curl="$MOCK_CURL_DIR/curl"
+cat > "$ROOT/raceln/curl" <<EOF
+#!/bin/sh
+if [ -n "\${WATCHDOG_TEST_CURL_DIR:-}" ] && [ -d "\$WATCHDOG_TEST_CURL_DIR" ] && \
+   [ ! -f "\$WATCHDOG_TEST_CURL_DIR/curl_released" ]; then
+    : > "\$WATCHDOG_TEST_CURL_DIR/curl_started"
+    _ci=0
+    while [ ! -f "\$WATCHDOG_TEST_CURL_DIR/curl_released" ] && [ "\$_ci" -lt 30 ]; do
+        sleep 1
+        _ci=\$((_ci + 1))
+    done
+fi
+exec "$_real_curl" "\$@"
+EOF
+chmod 755 "$ROOT/raceln/curl"
+curl_conf_reset
+curl_conf_set wan_cf_rc=7
+curl_conf_set wan_gh_rc=7
+PATH="$ROOT/raceln:$PATH" \
+    WATCHDOG_TEST_LOCK="$RUN_DIR/watchdog.check.lock" \
+    WATCHDOG_TEST_RACE_DIR="$ROOT/race" \
+    WATCHDOG_TEST_CURL_DIR="$ROOT/race" \
+    "$WATCHDOG_BIN" > "$ROOT/out.race1" 2> "$ROOT/err.race1" &
+_wd_race1=$!
+track_pid "$_wd_race1"
+if wait_for_file "$ROOT/race/published" 50; then
+    pass "watchdog lock: publisher paused after atomic symlink creation"
+else
+    fail "watchdog lock: publisher paused after atomic symlink creation"
+fi
+_race_tok="$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
+case "$_race_tok" in
+    "${_wd_race1}|"*"|watchdog")
+        pass "watchdog lock: symlink carries complete PID/start/op metadata"
+        ;;
+    *)
+        fail "watchdog lock: symlink carries complete PID/start/op metadata (got [$_race_tok])"
+        ;;
+esac
+PATH="$ROOT/raceln:$PATH" "$WATCHDOG_BIN" > "$ROOT/out.race2" 2> "$ROOT/err.race2" &
+_wd_race2=$!
+track_pid "$_wd_race2"
+sleep 2
+assert_eq "watchdog lock: contender keeps first owner's lock" "$_race_tok" \
+    "$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
+: > "$ROOT/race/released"
+if wait_for_file "$ROOT/race/curl_started" 50; then
+    pass "watchdog lock: publisher holds lock while parked in check"
+else
+    fail "watchdog lock: publisher holds lock while parked in check"
+fi
+wait "$_wd_race2" 2>/dev/null
+_wd_race2_rc=$?
+assert_rc "watchdog lock: contender exits 75 while owner is active" 75 "$_wd_race2_rc"
+assert_contains "watchdog lock: contender reports active owner" \
+    "$(cat "$ROOT/err.race2" 2>/dev/null)" "another check is running"
+: > "$ROOT/race/curl_released"
+wait "$_wd_race1" 2>/dev/null
+_wd_race1_rc=$?
+assert_rc "watchdog lock: publisher finishes its check after pause" 2 "$_wd_race1_rc"
+assert_file_absent "watchdog lock: owner lock removed after check" \
+    "$RUN_DIR/watchdog.check.lock"
+assert_file_absent "watchdog lock: gate directory removed after check" \
+    "$RUN_DIR/watchdog.check.lock.gate"
+
 # ---------------------------------------------------------------------------
 # Startup grace and missing process branches (no network, exit 4)
 # ---------------------------------------------------------------------------

@@ -41,6 +41,7 @@ write_transaction_fixture() {
     _wtf_to=$4
     _wtf_backup=$5
     _wtf_was_running=$6
+    _wtf_snapshot=${7:-0}
     {
         printf 'version=1\n'
         printf 'op=%s\n' "$_wtf_op"
@@ -50,7 +51,48 @@ write_transaction_fixture() {
         printf 'backup=%s\n' "$_wtf_backup"
         printf 'was_running=%s\n' "$_wtf_was_running"
         printf 'fresh=0\n'
+        printf 'settings_snapshot=%s\n' "$_wtf_snapshot"
     } > "$P3_LIB_DIR/.transaction"
+}
+
+prepare_snapshot_fixture() {
+    # Simulate an interrupted flagged reinstall/update: old settings saved in
+    # the durable snapshot, settings modified by flags, target half-installed.
+    cp "$P3_SETTINGS" "$ROOT/settings.previous"
+    cp "$ROOT/settings.previous" "$P3_LIB_DIR/.settings.prev"
+    kv_set "$P3_SETTINGS" EGRESS_REGION '"DE"'
+    kv_set "$P3_SETTINGS" SOCKS_PORT 10999
+    kv_set "$P3_SETTINGS" WATCHDOG_ENABLED 0
+    cp -R "$P3_LIB_DIR/0.1.0" "$P3_LIB_DIR/0.9.0"
+    printf '0.9.0\n' > "$P3_LIB_DIR/current"
+    write_version_links 0.9.0
+}
+
+prepare_backup_failure_fixture() {
+    cp -R "$P3_LIB_DIR/0.1.0" "$P3_LIB_DIR/.old.999"
+    printf 'half-installed\n' > "$P3_LIB_DIR/0.1.0/half-marker"
+    printf '0.1.0\n' > "$P3_LIB_DIR/current"
+    write_version_links 0.1.0
+    write_transaction_fixture update activating 0.2.0 0.1.0 .old.999 0 0
+}
+
+make_failing_mv_path() {
+    _mfm_dest=$1
+    mkdir -p "${_mfm_dest%/*}"
+    _mfm_real=$(PATH="$BASE_PATH" command -v mv 2>/dev/null || true)
+    [ -n "$_mfm_real" ] || _mfm_real=/bin/mv
+    cat > "$_mfm_dest" <<EOF
+#!/bin/sh
+case " \$* " in
+    *"\${PSIPHON_TEST_FAIL_MV:?-}"*) exit 1 ;;
+esac
+exec "$_mfm_real" "\$@"
+EOF
+    chmod 755 "$_mfm_dest"
+}
+
+make_failing_mv() {
+    make_failing_mv_path "$ROOT/failmv/mv"
 }
 
 printf '\n--- update chain keeps one previous version and prunes older ---\n'
@@ -364,5 +406,220 @@ p3_assert_current_version "committed recovery keeps new version" 0.2.0
 assert_path_gone "committed recovery removes backup" "$P3_LIB_DIR/.old.999"
 assert_path_gone "committed recovery removes txn" "$P3_LIB_DIR/.transaction"
 assert_service_running "after committed cleanup"
+
+printf '\n--- SIGKILL during flagged reinstall keeps snapshot and recovers ---\n'
+p3_reset_installed_root
+cp "$P3_SETTINGS" "$ROOT/settings.before_reinstall"
+"$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 --force \
+    --region DE --socks-port 10999 --no-watchdog \
+    < /dev/null > "$ROOT/out.kill" 2> "$ROOT/err.kill" &
+_reinstall_pid=$!
+track_pid "$_reinstall_pid"
+_reinstall_ready=0
+_ri=0
+while [ "$_ri" -lt 30 ]; do
+    _backup_seen=0
+    for _bd in "$P3_LIB_DIR"/.old.*; do
+        if [ -d "$_bd" ]; then
+            _backup_seen=1
+        fi
+    done
+    if grep -F -q 'EGRESS_REGION="DE"' "$P3_SETTINGS" 2>/dev/null && \
+       grep -F -q 'SOCKS_PORT=10999' "$P3_SETTINGS" 2>/dev/null && \
+       grep -q '^phase=activating' "$P3_LIB_DIR/.transaction" 2>/dev/null && \
+       [ "$_backup_seen" = 1 ]; then
+        _reinstall_ready=1
+        break
+    fi
+    sleep 1
+    _ri=$((_ri + 1))
+done
+assert_eq "flagged reinstall reached activating with backup/snapshot" 1 "$_reinstall_ready"
+if test_pid_alive "$_reinstall_pid"; then
+    kill -KILL "$_reinstall_pid" 2>/dev/null || true
+    pass "flagged reinstall killed with SIGKILL during activation"
+else
+    fail "flagged reinstall killed with SIGKILL during activation (already exited)"
+fi
+wait "$_reinstall_pid" 2>/dev/null
+_kill_rc=$?
+assert_ne "SIGKILLed reinstall exits nonzero" "0" "$_kill_rc"
+wait_pid_gone "$_reinstall_pid" 30 || true
+assert_file_exists "settings snapshot survives SIGKILL" "$P3_LIB_DIR/.settings.prev"
+assert_file_exists "transaction survives SIGKILL" "$P3_LIB_DIR/.transaction"
+assert_file_contains "explicit flag settings were applied before SIGKILL" \
+    "$P3_SETTINGS" 'EGRESS_REGION="DE"'
+p3_run_install --version 0.1.0
+assert_rc "installer recovery after SIGKILL exits 0" 0 "$WD_RC"
+assert_contains "installer recovery reports unfinished transaction" \
+    "$(combined_output)" "recovering unfinished update transaction"
+assert_contains "installer recovery reports restarted old version" \
+    "$(combined_output)" "recovered and restarted 0.1.0"
+assert_files_equal "recovery restored pre-reinstall settings" \
+    "$ROOT/settings.before_reinstall" "$P3_SETTINGS"
+assert_path_gone "recovery consumed settings snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "recovery consumed transaction" "$P3_LIB_DIR/.transaction"
+assert_eq "recovery left only active version" "0.1.0 current " "$(p3_lib_entries)"
+p3_assert_current_version "after SIGKILL reinstall recovery" 0.1.0
+p3_assert_installed_links "after SIGKILL reinstall recovery" 0.1.0
+assert_service_running "after SIGKILL reinstall recovery"
+p3_assert_no_temp_leftovers "after SIGKILL reinstall recovery"
+p3_stop_service
+
+printf '\n--- settings snapshot is restored by CLI, init and installer recovery ---\n'
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+p3_run_cli start
+assert_rc "CLI recovery restores settings snapshot" 0 "$WD_RC"
+assert_contains "CLI snapshot recovery reports restored version" \
+    "$(combined_output)" "restored 0.1.0"
+assert_files_equal "CLI recovery restored previous settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+assert_path_gone "CLI recovery removed snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "CLI recovery removed half target" "$P3_LIB_DIR/0.9.0"
+assert_path_gone "CLI recovery consumed transaction" "$P3_LIB_DIR/.transaction"
+p3_assert_current_version "after CLI snapshot recovery" 0.1.0
+assert_service_running "after CLI snapshot recovery"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init recovery restores settings snapshot" 0 "$WD_RC"
+assert_contains "init snapshot recovery reports restored version" \
+    "$(combined_output)" "recovered unfinished update; restored 0.1.0"
+assert_files_equal "init recovery restored previous settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+assert_path_gone "init recovery removed snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "init recovery removed half target" "$P3_LIB_DIR/0.9.0"
+assert_path_gone "init recovery consumed transaction" "$P3_LIB_DIR/.transaction"
+p3_assert_current_version "after init snapshot recovery" 0.1.0
+assert_service_running "after init snapshot recovery"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+p3_run_install --version 0.1.0
+assert_rc "installer recovery restores settings snapshot" 0 "$WD_RC"
+assert_contains "installer snapshot recovery reports restored version" \
+    "$(combined_output)" "recovered 0.1.0 (service left stopped)"
+assert_files_equal "installer recovery restored previous settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+assert_path_gone "installer recovery removed snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "installer recovery removed half target" "$P3_LIB_DIR/0.9.0"
+assert_path_gone "installer recovery consumed transaction" "$P3_LIB_DIR/.transaction"
+p3_assert_current_version "after installer snapshot recovery" 0.1.0
+assert_service_stopped "after installer snapshot recovery"
+
+printf '\n--- failed settings snapshot restore fails recovery cleanly ---\n'
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+rm -f "$P3_LIB_DIR/.settings.prev"
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+p3_run_cli start
+assert_rc "CLI snapshot restore failure exits 1" 1 "$WD_RC"
+assert_contains "CLI snapshot restore failure explains" "$(combined_output)" \
+    "failed to restore settings snapshot"
+assert_not_contains "CLI snapshot failure reports no success" "$(combined_output)" \
+    "recovered"
+assert_file_exists "CLI snapshot failure keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_contains "CLI snapshot failure leaves applied settings untouched" \
+    "$P3_SETTINGS" 'EGRESS_REGION="DE"'
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+rm -f "$P3_LIB_DIR/.settings.prev"
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init snapshot restore failure exits 1" 1 "$WD_RC"
+assert_contains "init snapshot restore failure explains" "$(combined_output)" \
+    "failed to restore settings snapshot"
+assert_not_contains "init snapshot failure reports no success" "$(combined_output)" \
+    "recovered"
+assert_file_exists "init snapshot failure keeps transaction" "$P3_LIB_DIR/.transaction"
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+rm -f "$P3_LIB_DIR/.settings.prev"
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+p3_run_install --version 0.1.0
+assert_rc "installer snapshot restore failure exits 1" 1 "$WD_RC"
+assert_contains "installer snapshot restore failure explains" "$(combined_output)" \
+    "failed to restore settings snapshot"
+assert_contains "installer snapshot failure reports cannot recover" "$(combined_output)" \
+    "cannot recover unfinished update transaction"
+assert_not_contains "installer snapshot failure reports no success" "$(combined_output)" \
+    "recovered 0.1.0"
+assert_file_exists "installer snapshot failure keeps transaction" "$P3_LIB_DIR/.transaction"
+
+printf '\n--- failed backup restore fails recovery cleanly ---\n'
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "backup-failure setup update exits 0" 0 "$WD_RC"
+p3_stop_service
+make_failing_mv
+prepare_backup_failure_fixture
+PSIPHON_TEST_FAIL_MV="$P3_LIB_DIR/.old.999" PATH="$ROOT/failmv:$PATH" \
+    "$TEST_SHELL_BIN" "$P3_CLI_PATH" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "CLI backup restore failure exits 1" 1 "$WD_RC"
+assert_contains "CLI backup failure explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_not_contains "CLI backup failure reports no success" "$(combined_output)" \
+    "restored 0.2.0"
+assert_file_exists "CLI backup failure keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_exists "CLI backup failure keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "backup-failure init setup update exits 0" 0 "$WD_RC"
+p3_stop_service
+make_failing_mv_path "$P3_PREFIX/bin/mv"
+prepare_backup_failure_fixture
+PSIPHON_TEST_FAIL_MV="$P3_LIB_DIR/.old.999" \
+    PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init backup restore failure exits 1" 1 "$WD_RC"
+assert_contains "init backup failure explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_not_contains "init backup failure reports no success" "$(combined_output)" \
+    "recovered unfinished"
+assert_file_exists "init backup failure keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_exists "init backup failure keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+
+p3_reset_installed_root
+p3_make_release 0.2.0 working
+p3_run_install --update --version 0.2.0
+assert_rc "backup-failure installer setup update exits 0" 0 "$WD_RC"
+p3_stop_service
+make_failing_mv
+prepare_backup_failure_fixture
+PSIPHON_TEST_FAIL_MV="$P3_LIB_DIR/.old.999" PATH="$ROOT/failmv:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.2.0 \
+    < /dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "installer backup restore failure exits 1" 1 "$WD_RC"
+assert_contains "installer backup failure explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_not_contains "installer backup failure reports no success" "$(combined_output)" \
+    "recovered and restarted"
+assert_file_exists "installer backup failure keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_exists "installer backup failure keeps backup" "$P3_LIB_DIR/.old.999/manifest"
 
 finish_tests

@@ -1223,6 +1223,44 @@ kv_emit() {
     printf '%s=%s\n' "$1" "$KV_VALUE"
 }
 
+# Canonical unsigned decimal: "0" or [1-9][0-9]* with at most 18 digits.
+# Rejects leading zeros (00/08/010), signs, whitespace and overlong input
+# before any shell arithmetic or numeric comparison.
+is_canonical_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 18 ] || return 1
+    case "$1" in
+        0) return 0 ;;
+        0*) return 1 ;;
+    esac
+    return 0
+}
+
+uint_in_range() {
+    _uir_val=${1:-}
+    is_canonical_uint "$_uir_val" || return 1
+    [ "$_uir_val" -ge "$2" ] 2>/dev/null && [ "$_uir_val" -le "$3" ] 2>/dev/null
+}
+
+valid_gomemlimit_value() {
+    _vgm_val=${1:-}
+    if [ "$_vgm_val" = "off" ]; then
+        return 0
+    fi
+    case "$_vgm_val" in
+        ''|*[!0-9A-Za-z]*) return 1 ;;
+    esac
+    _vgm_num=${_vgm_val%%[!0-9]*}
+    _vgm_unit=${_vgm_val#"$_vgm_num"}
+    is_canonical_uint "$_vgm_num" || return 1
+    case "$_vgm_unit" in
+        ''|B|KiB|MiB|GiB|TiB) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Silent settings validation used by status --kv and config set.
 # Sets SETTINGS_VALIDATION_ERROR and returns 1 on the first invalid value.
 settings_validation_check() {
@@ -1247,12 +1285,8 @@ settings_validation_check() {
     if [ "$HTTP_ENABLED" = 1 ] && [ "$SOCKS_PORT" = "$HTTP_PORT" ]; then
         _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SOCKS_PORT and HTTP_PORT must differ"
     fi
-    case "$SSH_CHANNEL_WINDOW" in ''|*[!0-9]*|0*) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid SSH_CHANNEL_WINDOW" ;; *)
-        [ "$SSH_CHANNEL_WINDOW" -ge 1 ] 2>/dev/null && [ "$SSH_CHANNEL_WINDOW" -le 128 ] 2>/dev/null || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SSH_CHANNEL_WINDOW must be 1..128"; } ;;
-    esac
-    if [ "$GOMEMLIMIT" != "off" ]; then
-        printf '%s\n' "$GOMEMLIMIT" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$' || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid GOMEMLIMIT"; }
-    fi
+    uint_in_range "$SSH_CHANNEL_WINDOW" 1 128 || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SSH_CHANNEL_WINDOW must be 1..128"; }
+    valid_gomemlimit_value "$GOMEMLIMIT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid GOMEMLIMIT"; }
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|google) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_PROFILE must be lite or google" ;; esac
@@ -1278,11 +1312,11 @@ settings_validation_check() {
         _svc_mm=${_svc_rest#*:}
         _svc_min=${_svc_mm%%:*}
         _svc_max=${_svc_mm#*:}
-        case "$_svc_v" in
-            ''|*[!0-9]*) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be an integer" ;;
-            *)
-                [ "$_svc_v" -ge "$_svc_min" ] 2>/dev/null && [ "$_svc_v" -le "$_svc_max" ] 2>/dev/null || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be $_svc_min..$_svc_max"; } ;;
-        esac
+        if ! is_canonical_uint "$_svc_v"; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be an integer"
+        elif ! uint_in_range "$_svc_v" "$_svc_min" "$_svc_max"; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_k must be $_svc_min..$_svc_max"
+        fi
     done
     if [ "$_svc_bad" = 0 ]; then
         case "$LOG_MAX_KB:$LOG_KEEP_KB" in
@@ -1962,10 +1996,10 @@ valid_package_version() {
 }
 
 valid_port_value() {
-    case "$1" in
-        ''|*[!0-9]*|0*) return 1 ;;
-    esac
-    [ "$1" -ge 1 ] 2>/dev/null && [ "$1" -le 65535 ] 2>/dev/null
+    _vpv_val=${1:-}
+    is_canonical_uint "$_vpv_val" || return 1
+    [ "${#_vpv_val}" -le 5 ] || return 1
+    [ "$_vpv_val" -ge 1 ] 2>/dev/null && [ "$_vpv_val" -le 65535 ] 2>/dev/null
 }
 
 read_installed_version() {
@@ -2761,18 +2795,13 @@ doctor_validate_settings() {
     if [ "$HTTP_ENABLED" = 1 ] && [ "$SOCKS_PORT" = "$HTTP_PORT" ]; then
         [ -n "$_dvs_err" ] || _dvs_err="SOCKS_PORT and HTTP_PORT must differ"
     fi
-    case "$SSH_CHANNEL_WINDOW" in
-        ''|*[!0-9]*|0*) [ -n "$_dvs_err" ] || _dvs_err="invalid SSH_CHANNEL_WINDOW '$SSH_CHANNEL_WINDOW'" ;;
-        *)
-            [ "$SSH_CHANNEL_WINDOW" -ge 1 ] 2>/dev/null && \
-            [ "$SSH_CHANNEL_WINDOW" -le 128 ] 2>/dev/null || \
-                { [ -n "$_dvs_err" ] || _dvs_err="SSH_CHANNEL_WINDOW must be 1..128"; }
-            ;;
-    esac
-    if [ "$GOMEMLIMIT" != "off" ]; then
-        printf '%s\n' "$GOMEMLIMIT" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$' || \
-            { [ -n "$_dvs_err" ] || _dvs_err="invalid GOMEMLIMIT '$GOMEMLIMIT'"; }
+    if ! is_canonical_uint "$SSH_CHANNEL_WINDOW"; then
+        [ -n "$_dvs_err" ] || _dvs_err="invalid SSH_CHANNEL_WINDOW '$SSH_CHANNEL_WINDOW'"
+    elif ! uint_in_range "$SSH_CHANNEL_WINDOW" 1 128; then
+        [ -n "$_dvs_err" ] || _dvs_err="SSH_CHANNEL_WINDOW must be 1..128"
     fi
+    valid_gomemlimit_value "$GOMEMLIMIT" || \
+        { [ -n "$_dvs_err" ] || _dvs_err="invalid GOMEMLIMIT '$GOMEMLIMIT'"; }
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|google) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_PROFILE must be lite or google" ;; esac
@@ -2798,16 +2827,11 @@ doctor_validate_settings() {
         _dvs_minmax=${_dvs_rest#*:}
         _dvs_min=${_dvs_minmax%%:*}
         _dvs_max=${_dvs_minmax#*:}
-        case "$_dvs_v" in
-            ''|*[!0-9]*)
-                [ -n "$_dvs_err" ] || _dvs_err="$_dvs_k must be an integer"
-                ;;
-            *)
-                [ "$_dvs_v" -ge "$_dvs_min" ] 2>/dev/null && \
-                [ "$_dvs_v" -le "$_dvs_max" ] 2>/dev/null || \
-                    { [ -n "$_dvs_err" ] || _dvs_err="$_dvs_k must be $_dvs_min..$_dvs_max"; }
-                ;;
-        esac
+        if ! is_canonical_uint "$_dvs_v"; then
+            [ -n "$_dvs_err" ] || _dvs_err="$_dvs_k must be an integer"
+        elif ! uint_in_range "$_dvs_v" "$_dvs_min" "$_dvs_max"; then
+            [ -n "$_dvs_err" ] || _dvs_err="$_dvs_k must be $_dvs_min..$_dvs_max"
+        fi
     done
     if [ -n "$_dvs_err" ]; then
         doc_fail "config: invalid settings ($_dvs_err)"
@@ -3679,9 +3703,15 @@ do_wait() {
                 ;;
         esac
     done
-    case "$_wt_timeout" in ''|*[!0-9]*) echo "psiphon: invalid timeout: $_wt_timeout" >&2; return 2 ;; esac
-    case "$_wt_interval" in ''|*[!0-9]*|0*) echo "psiphon: invalid interval: $_wt_interval" >&2; return 2 ;; esac
-    if [ "$_wt_timeout" -gt 86400 ] || [ "$_wt_interval" -gt 3600 ]; then
+    if ! is_canonical_uint "$_wt_timeout"; then
+        echo "psiphon: invalid timeout: $_wt_timeout" >&2
+        return 2
+    fi
+    if ! is_canonical_uint "$_wt_interval" || [ "$_wt_interval" = 0 ]; then
+        echo "psiphon: invalid interval: $_wt_interval" >&2
+        return 2
+    fi
+    if ! uint_in_range "$_wt_timeout" 0 86400 || ! uint_in_range "$_wt_interval" 1 3600; then
         echo "psiphon: timeout must be <= 86400 and interval <= 3600" >&2
         return 2
     fi
@@ -3994,12 +4024,9 @@ config_validate_setting() {
                 CONFIG_VALIDATION_ERROR="SOCKS_PORT and HTTP_PORT must differ"; return 2
             fi ;;
         SSH_CHANNEL_WINDOW)
-            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2 ;; esac
-            [ "$_cvs_val" -ge 1 ] 2>/dev/null && [ "$_cvs_val" -le 128 ] 2>/dev/null || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
+            uint_in_range "$_cvs_val" 1 128 || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
         GOMEMLIMIT)
-            if [ "$_cvs_val" != off ]; then
-                printf '%s\n' "$_cvs_val" | grep -Eq '^[0-9]+(B|KiB|MiB|GiB|TiB)?$' || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; }
-            fi ;;
+            valid_gomemlimit_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; } ;;
         WATCHDOG_ENABLED|AUTOSTART_ENABLED)
             case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac ;;
         WATCHDOG_MODE)
@@ -4011,13 +4038,15 @@ config_validate_setting() {
                 printf '%s\n' "$_cvs_val" | grep -Eq '^[A-Z][A-Z]( [A-Z][A-Z])*$' || { CONFIG_VALIDATION_ERROR="DENY_REGIONS must be space-separated two-letter codes"; return 2; }
             fi ;;
         LOG_KEEP_KB)
-            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2 ;; esac
-            if [ "$_cvs_val" -lt 1 ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2; fi
-            if [ "$_cvs_val" -gt "$LOG_MAX_KB" ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be <= LOG_MAX_KB"; return 2; fi ;;
+            uint_in_range "$_cvs_val" 1 1048576 || { CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2; }
+            if is_canonical_uint "$LOG_MAX_KB" && [ "$_cvs_val" -gt "$LOG_MAX_KB" ] 2>/dev/null; then
+                CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be <= LOG_MAX_KB"; return 2
+            fi ;;
         LOG_MAX_KB)
-            case "$_cvs_val" in ''|*[!0-9]*|0*) CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be an integer 1..1048576"; return 2 ;; esac
-            if [ "$_cvs_val" -lt 1 ] || [ "$_cvs_val" -gt 1048576 ]; then CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be an integer 1..1048576"; return 2; fi
-            if [ "$_cvs_val" -lt "$LOG_KEEP_KB" ] 2>/dev/null; then CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be >= LOG_KEEP_KB"; return 2; fi ;;
+            uint_in_range "$_cvs_val" 1 1048576 || { CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be an integer 1..1048576"; return 2; }
+            if is_canonical_uint "$LOG_KEEP_KB" && [ "$_cvs_val" -lt "$LOG_KEEP_KB" ] 2>/dev/null; then
+                CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be >= LOG_KEEP_KB"; return 2
+            fi ;;
         CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR)
             _cvs_min=0
             _cvs_max=0
@@ -4032,10 +4061,11 @@ config_validate_setting() {
                 POST_ROTATE_POLL_SEC) _cvs_min=1; _cvs_max=30 ;;
                 MAX_ROTATIONS_PER_HOUR) _cvs_min=0; _cvs_max=100 ;;
             esac
-            case "$_cvs_val" in
-                ''|*[!0-9]*) CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2 ;;
-            esac
-            [ "$_cvs_val" -ge "$_cvs_min" ] 2>/dev/null && [ "$_cvs_val" -le "$_cvs_max" ] 2>/dev/null || { CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2; } ;;
+            if ! is_canonical_uint "$_cvs_val"; then
+                CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"
+                return 2
+            fi
+            uint_in_range "$_cvs_val" "$_cvs_min" "$_cvs_max" || { CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2; } ;;
         EGRESS_REGION|DEVICE_REGION)
             CONFIG_VALIDATION_ERROR="$_cvs_key is not editable here; use 'psiphon region <CC|auto>'"; return 2 ;;
         *)
@@ -4062,6 +4092,8 @@ do_config() {
     _cfg_apply=0
     _cfg_key=""
     _cfg_val=""
+    _cfg_have_key=0
+    _cfg_have_val=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --apply) _cfg_apply=1; shift ;;
@@ -4070,10 +4102,12 @@ do_config() {
                 echo "psiphon: unknown config set option: $1" >&2
                 return 2 ;;
             *)
-                if [ -z "$_cfg_key" ]; then
+                if [ "$_cfg_have_key" = 0 ]; then
                     _cfg_key=$1
-                elif [ -z "$_cfg_val" ]; then
+                    _cfg_have_key=1
+                elif [ "$_cfg_have_val" = 0 ]; then
                     _cfg_val=$1
+                    _cfg_have_val=1
                 else
                     echo "psiphon: config set expects KEY VALUE" >&2
                     return 2
@@ -4082,13 +4116,19 @@ do_config() {
         esac
     done
     while [ "$#" -gt 0 ]; do
-        if [ -z "$_cfg_key" ]; then _cfg_key=$1
-        elif [ -z "$_cfg_val" ]; then _cfg_val=$1
-        else echo "psiphon: config set expects KEY VALUE" >&2; return 2
+        if [ "$_cfg_have_key" = 0 ]; then
+            _cfg_key=$1
+            _cfg_have_key=1
+        elif [ "$_cfg_have_val" = 0 ]; then
+            _cfg_val=$1
+            _cfg_have_val=1
+        else
+            echo "psiphon: config set expects KEY VALUE" >&2
+            return 2
         fi
         shift
     done
-    if [ -z "$_cfg_key" ] || [ -z "$_cfg_val" ]; then
+    if [ "$_cfg_have_key" != 1 ] || [ -z "$_cfg_key" ] || [ "$_cfg_have_val" != 1 ]; then
         echo "psiphon: usage: psiphon config set KEY VALUE [--apply]" >&2
         return 2
     fi
@@ -4488,7 +4528,7 @@ case "${1:-status}" in
                                 echo "psiphon: logs count must be an integer 0..1000" >&2
                                 exit 2 ;;
                         esac
-                        if [ "$4" -lt 0 ] || [ "$4" -gt 1000 ]; then
+                        if ! is_canonical_uint "$4" || [ "$4" -gt 1000 ] 2>/dev/null; then
                             echo "psiphon: logs count must be an integer 0..1000" >&2
                             exit 2
                         fi
@@ -4502,7 +4542,7 @@ case "${1:-status}" in
                             exit 2
                             ;;
                     esac
-                    if [ "$2" -lt 1 ] || [ "$2" -gt 1000 ]; then
+                    if ! is_canonical_uint "$2" || [ "$2" -lt 1 ] 2>/dev/null || [ "$2" -gt 1000 ] 2>/dev/null; then
                         echo "psiphon: logs count must be an integer 1..1000" >&2
                         exit 2
                     fi

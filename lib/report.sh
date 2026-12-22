@@ -139,6 +139,69 @@ report_emit_section() {
     printf '%s\n' "== $_res_title =="
 }
 
+# Exact no-clobber publication (no directory interpretation): `link` fails
+# with EEXIST for an existing file, directory or symlink and never follows it.
+report_publish_link() {
+    _rpl_src=$1
+    _rpl_dst=$2
+    if command -v link >/dev/null 2>&1; then
+        link "$_rpl_src" "$_rpl_dst" 2>/dev/null
+        return $?
+    fi
+    if ln -T "$_rpl_src" "$_rpl_dst" 2>/dev/null; then
+        return 0
+    fi
+    if [ -e "$_rpl_dst" ] || [ -L "$_rpl_dst" ]; then
+        return 1
+    fi
+    ln "$_rpl_src" "$_rpl_dst" 2>/dev/null
+}
+
+# Atomic exact-path replacement for --force. BusyBox/GNU `mv -T` never moves
+# into a directory; BSD/macOS lacks -T and uses `-h` (never follow symlinks)
+# plus directory guards and nested-temp cleanup for the remaining race.
+report_publish_force() {
+    _rpf_src=$1
+    _rpf_dst=$2
+    _rpf_base=${_rpf_src##*/}
+    _rpf_out=$(mv -f -T "$_rpf_src" "$_rpf_dst" 2>&1)
+    _rpf_rc=$?
+    if [ "$_rpf_rc" = 0 ]; then
+        return 0
+    fi
+    case "$_rpf_out" in
+        *"illegal option"*|*"unrecognized option"*|*"invalid option"*|*"unknown option"*)
+            if [ -d "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
+                return 1
+            fi
+            if ! mv -f -h "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
+                return 1
+            fi
+            if [ -d "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
+                if [ -f "$_rpf_dst/$_rpf_base" ] && [ ! -L "$_rpf_dst/$_rpf_base" ]; then
+                    rm -f "$_rpf_dst/$_rpf_base" 2>/dev/null || true
+                fi
+                return 1
+            fi
+            if [ ! -f "$_rpf_dst" ] || [ -L "$_rpf_dst" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+    esac
+    if [ -L "$_rpf_dst" ] && [ -d "$_rpf_dst" ]; then
+        if ln -f -T "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
+            rm -f "$_rpf_src" 2>/dev/null || true
+            return 0
+        fi
+        if ln -f -h "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
+            rm -f "$_rpf_src" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # Usage: report_generate OUTPUT_FILE FORCE(0|1)
 report_generate() {
     _rg_out=$1
@@ -154,7 +217,7 @@ report_generate() {
         *'
 '*|*"$CR"*) echo "psiphon: invalid report output path" >&2; return 1 ;;
     esac
-    if [ -d "$_rg_out" ]; then
+    if [ -d "$_rg_out" ] && [ ! -L "$_rg_out" ]; then
         echo "psiphon: report output path is a directory: $_rg_out" >&2
         return 1
     fi
@@ -221,17 +284,23 @@ report_generate() {
     }
     chmod 600 "$_rg_tmp" 2>/dev/null || true
     if [ "$_rg_force" = 1 ]; then
-        if ! mv -f "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+        if ! report_publish_force "$_rg_tmp" "$_rg_out"; then
             rm -f "$_rg_tmp" 2>/dev/null || true
             REPORT_TMP=""
-            echo "psiphon: cannot install report file: $_rg_out" >&2
+            if [ -d "$_rg_out" ] && [ ! -L "$_rg_out" ]; then
+                echo "psiphon: report output path is a directory: $_rg_out" >&2
+            else
+                echo "psiphon: cannot install report file: $_rg_out" >&2
+            fi
             return 1
         fi
     else
-        if ! ln "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+        if ! report_publish_link "$_rg_tmp" "$_rg_out"; then
             rm -f "$_rg_tmp" 2>/dev/null || true
             REPORT_TMP=""
-            if [ -e "$_rg_out" ]; then
+            if [ -d "$_rg_out" ] && [ ! -L "$_rg_out" ]; then
+                echo "psiphon: report output path is a directory: $_rg_out" >&2
+            elif [ -e "$_rg_out" ] || [ -L "$_rg_out" ]; then
                 echo "psiphon: report already exists: $_rg_out" >&2
             else
                 echo "psiphon: cannot install report file: $_rg_out" >&2

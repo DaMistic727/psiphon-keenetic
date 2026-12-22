@@ -60,6 +60,36 @@ p3_assert_current_version "stopped rollback to 0.1.0" 0.1.0
 assert_service_stopped "stopped rollback remains stopped"
 assert_eq "stopped rollback preserves AUTOSTART_ENABLED=0" "0" "$(kv_get "$P3_SETTINGS" AUTOSTART_ENABLED)"
 
+printf '\n--- v0.1.3 -> v0.2.0 update and rollback ---\n'
+p3_root_new
+p3_make_release 0.1.3 working
+p3_set_latest 0.1.3
+p3_run_install --version 0.1.3
+assert_rc "fresh v0.1.3 install exits 0" 0 "$WD_RC"
+p3_assert_current_version "fresh v0.1.3 install" 0.1.3
+assert_service_running "fresh v0.1.3 install"
+p3_run_cli config set DENY_REGIONS ""
+assert_rc "clear DENY_REGIONS before upgrade" 0 "$WD_RC"
+p3_make_release 0.2.0 working
+p3_set_latest 0.2.0
+p3_run_cli update --version 0.2.0
+assert_rc "update v0.1.3 -> v0.2.0 exits 0" 0 "$WD_RC"
+p3_assert_current_version "update v0.1.3 -> v0.2.0" 0.2.0
+assert_service_running "update v0.1.3 -> v0.2.0"
+p3_run_cli version --json
+assert_eq "v0.2.0 version json project after upgrade" "0.2.0" "$(json_field project)"
+assert_eq "v0.2.0 version json previous after upgrade" "0.1.3" "$(json_field previous)"
+assert_eq "v0.2.0 rollback available after upgrade" "true" "$(json_field rollback_available)"
+assert_eq "empty DENY_REGIONS preserved after update" "" "$(kv_get "$P3_SETTINGS" DENY_REGIONS)"
+p3_run_cli status --kv
+assert_contains "status --kv previous v0.1.3" "$(cat "$ROOT/out")" "version.previous=0.1.3"
+assert_contains "status --kv config valid after update" "$(cat "$ROOT/out")" "config.valid=1"
+p3_run_cli rollback
+assert_rc "rollback v0.2.0 -> v0.1.3 exits 0" 0 "$WD_RC"
+p3_assert_current_version "rollback v0.2.0 -> v0.1.3" 0.1.3
+assert_service_running "rollback v0.2.0 -> v0.1.3"
+assert_eq "empty DENY_REGIONS preserved after rollback" "" "$(kv_get "$P3_SETTINGS" DENY_REGIONS)"
+
 printf '\n--- update --check --json / version --json ---\n'
 p3_reset_installed_root
 p3_make_release 0.2.0 working

@@ -60,8 +60,12 @@ speedtest_run() {
         esac
     done
     case "$_st_size" in
-        ''|*[!0-9]*) speedtest_emit_error "--size must be an integer 1..32"; return 2 ;;
+        ''|*[!0-9]*|0*) speedtest_emit_error "--size must be an integer 1..32"; return 2 ;;
     esac
+    if [ "${#_st_size}" -gt 2 ]; then
+        speedtest_emit_error "--size must be an integer 1..32"
+        return 2
+    fi
     if [ "$_st_size" -lt 1 ] || [ "$_st_size" -gt 32 ]; then
         speedtest_emit_error "--size must be an integer 1..32"
         return 2

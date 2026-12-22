@@ -74,7 +74,14 @@ TS_CONFIG_VALID=1
 # ---------------------------------------------------------------------------
 
 tui_is_uint() {
-    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 9 ] || return 1
+    case "$1" in
+        0) return 0 ;;
+        0*) return 1 ;;
+    esac
     return 0
 }
 
@@ -2155,6 +2162,10 @@ tui_do_edit_setting() {
             none|*) ui_t effect_none ;;
         esac
         ui_card_row "$_tdes_albl" "$UI_MSG"
+        if [ "$_tdes_key" = DENY_REGIONS ]; then
+            ui_t hint_clear_deny_regions
+            ui_card_text "$UI_MSG"
+        fi
         ui_card_end
         printf '\n'
         tui_prompt_only prompt_new_value
@@ -2173,6 +2184,12 @@ tui_do_edit_setting() {
             ui_t act_fix_value; TUI_ERROR=$UI_MSG
             continue
         fi
+        _tdes_submit=$_tdes_new
+        if [ "$_tdes_key" = DENY_REGIONS ]; then
+            case "$_tdes_new" in
+                [Cc][Ll][Ee][Aa][Rr]|none|NONE|None|-) _tdes_submit="" ;;
+            esac
+        fi
         # Explicit warning for enabling periodic watchdog speed tests.
         if [ "$_tdes_key" = BULK_TEST_MB ] && [ "$_tdes_new" != 0 ] && [ "$_tdes_val" = 0 ]; then
             ui_restore_terminal
@@ -2190,7 +2207,7 @@ tui_do_edit_setting() {
                 *) return 0 ;;
             esac
         fi
-        tui_do_config_set "$_tdes_key" "$_tdes_new" "$_tdes_effect"
+        tui_do_config_set "$_tdes_key" "$_tdes_submit" "$_tdes_effect"
         return 0
     done
 }

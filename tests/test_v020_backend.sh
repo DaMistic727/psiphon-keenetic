@@ -166,6 +166,76 @@ assert_rc "config set EGRESS_REGION rejected" 2 "$WD_RC"
 run_cli config set BULK_TEST_MB 33
 assert_rc "config set BULK_TEST_MB out of range rejected" 2 "$WD_RC"
 
+printf '\n--- DENY_REGIONS clear / empty value ---\n'
+reset_runtime
+run_cli config set DENY_REGIONS "RU BY"
+assert_rc "config set DENY_REGIONS accepts codes" 0 "$WD_RC"
+run_cli config set DENY_REGIONS
+assert_rc "config set DENY_REGIONS missing value rejected" 2 "$WD_RC"
+assert_eq "DENY_REGIONS unchanged without value" "RU BY" "$(kv_get "$SETTINGS" DENY_REGIONS)"
+run_cli config set SOCKS_PORT ""
+assert_rc "empty value rejected for numeric setting" 2 "$WD_RC"
+run_cli config set DENY_REGIONS ""
+assert_rc "config set DENY_REGIONS empty clears list" 0 "$WD_RC"
+assert_eq "DENY_REGIONS empty stored" "" "$(kv_get "$SETTINGS" DENY_REGIONS)"
+if grep -F -x -q 'DENY_REGIONS=' "$SETTINGS"; then
+    pass "DENY_REGIONS empty written as key="
+else
+    fail "DENY_REGIONS empty written as key="
+fi
+run_cli status --kv
+assert_contains "empty DENY_REGIONS keeps config valid" "$(cat "$ROOT/out")" "config.valid=1"
+run_cli config set DENY_REGIONS "de nl"
+assert_rc "DENY_REGIONS can be set again after clear" 0 "$WD_RC"
+assert_eq "DENY_REGIONS normalized after clear" "DE NL" "$(kv_get "$SETTINGS" DENY_REGIONS)"
+
+printf '\n--- numeric validation hardening ---\n'
+reset_runtime
+_nt_long=999999999999999999999999999999999999999
+cp "$SETTINGS" "$ROOT/settings.num.before"
+_nt_corrupt=0
+for _nt_field in \
+    SOCKS_PORT HTTP_PORT SSH_CHANNEL_WINDOW \
+    CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC \
+    FAIL_THRESHOLD MIN_THROUGHPUT_KBPS ROTATE_TIMEOUT_SEC \
+    TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC LOG_MAX_KB LOG_KEEP_KB \
+    GOOGLE_CHECK_INTERVAL_SEC MAX_ROTATIONS_PER_HOUR BULK_TEST_MB
+do
+    for _nt_val in 00 08 09 010 "$_nt_long"; do
+        run_cli config set "$_nt_field" "$_nt_val"
+        assert_rc "config set $_nt_field rejects invalid numeric $_nt_val" 2 "$WD_RC"
+        if ! cmp -s "$SETTINGS" "$ROOT/settings.num.before"; then _nt_corrupt=1; fi
+    done
+    case "$_nt_field" in
+        GOOGLE_CHECK_INTERVAL_SEC|MAX_ROTATIONS_PER_HOUR|BULK_TEST_MB) ;;
+        *)
+            run_cli config set "$_nt_field" 0
+            assert_rc "config set $_nt_field rejects zero" 2 "$WD_RC"
+            if ! cmp -s "$SETTINGS" "$ROOT/settings.num.before"; then _nt_corrupt=1; fi
+            ;;
+    esac
+done
+for _nt_gm in 00MiB 08MiB 09GiB 010 "$_nt_long"B; do
+    run_cli config set GOMEMLIMIT "$_nt_gm"
+    assert_rc "config set GOMEMLIMIT rejects invalid numeric $_nt_gm" 2 "$WD_RC"
+done
+if [ "$_nt_corrupt" = 0 ]; then
+    pass "invalid numeric config set leaves settings unchanged"
+else
+    fail "invalid numeric config set modified settings"
+fi
+run_cli config set BULK_TEST_MB 0
+assert_rc "config set BULK_TEST_MB accepts canonical zero" 0 "$WD_RC"
+assert_eq "BULK_TEST_MB zero persisted" "0" "$(kv_get "$SETTINGS" BULK_TEST_MB)"
+run_cli config set GOOGLE_CHECK_INTERVAL_SEC 0
+assert_rc "config set GOOGLE_CHECK_INTERVAL_SEC accepts canonical zero" 0 "$WD_RC"
+run_cli config set MAX_ROTATIONS_PER_HOUR 0
+assert_rc "config set MAX_ROTATIONS_PER_HOUR accepts canonical zero" 0 "$WD_RC"
+run_cli config set GOMEMLIMIT 64MiB
+assert_rc "config set GOMEMLIMIT canonical value accepted" 0 "$WD_RC"
+run_cli config set GOMEMLIMIT off
+assert_rc "config set GOMEMLIMIT off accepted" 0 "$WD_RC"
+
 printf '\n--- autostart command ---\n'
 reset_runtime
 run_cli autostart status
@@ -306,6 +376,12 @@ assert_contains "logs prints client header" "$(cat "$ROOT/out")" "client.log (la
 assert_contains "logs prints sanitized text" "$(cat "$ROOT/out")" "red plain line"
 assert_no_ansi "logs output strips ANSI" "$ROOT/out"
 if grep -F -q 'plain line' "$ROOT/out"; then pass "logs sanitized line present"; else fail "logs sanitized line present"; fi
+for _lg_bad in 00 08 09 010 "$_nt_long"; do
+    run_cli logs --follow client "$_lg_bad"
+    assert_rc "logs --follow rejects invalid count $_lg_bad" 2 "$WD_RC"
+done
+run_cli logs 08
+assert_rc "logs rejects legacy leading-zero count" 2 "$WD_RC"
 
 # --follow: initial tail + appended line + truncation handling.
 _follow_out="$ROOT/follow.out"
@@ -417,6 +493,19 @@ assert_rc "speedtest --json unknown argument exits 2" 2 "$WD_RC"
 if json_ok "$ROOT/out"; then pass "speedtest --json error is valid JSON"; else fail "speedtest --json error is valid JSON: $(cat "$ROOT/out")"; fi
 assert_no_ansi "speedtest --json error has no ANSI" "$ROOT/out"
 
+: > "$MOCK_CURL_DIR/speedtest.log"
+for _st_bad in 0 00 08 09 010 "$_nt_long" 33; do
+    run_cli speedtest --size "$_st_bad"
+    assert_rc "speedtest rejects invalid --size $_st_bad" 2 "$WD_RC"
+done
+run_cli speedtest --size=08
+assert_rc "speedtest rejects --size=08" 2 "$WD_RC"
+if [ -s "$MOCK_CURL_DIR/speedtest.log" ]; then
+    fail "invalid speedtest sizes make no curl call"
+else
+    pass "invalid speedtest sizes make no curl call"
+fi
+
 cat > "$ROOT/mockcurl/curl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$$" > "$MOCK_CURL_DIR/slow.pid"
@@ -509,5 +598,131 @@ if [ ! -e "$ROOT/report/dangling-target" ] && [ -L "$ROOT/report/link.txt" ]; th
 else
     fail "report symlink refusal does not overwrite its target"
 fi
+
+printf '\n--- deterministic report publication TOCTOU ---\n'
+_rep_wrap="$ROOT/reportwrap"
+mkdir -p "$_rep_wrap"
+_rep_mktemp=$(command -v mktemp)
+cat > "$_rep_wrap/mktemp" <<EOF
+#!/bin/sh
+case "\$*" in
+    *report-toctou*)
+        if [ -n "\${REPORT_TOCTOU_READY:-}" ]; then
+            : > "\$REPORT_TOCTOU_READY"
+            while [ ! -e "\$REPORT_TOCTOU_GO" ]; do sleep 0.05; done
+        fi
+        ;;
+esac
+exec "$_rep_mktemp" "\$@"
+EOF
+chmod 755 "$_rep_wrap/mktemp"
+_rep_tdir="$ROOT/report-toctou"
+mkdir -p "$_rep_tdir"
+_rep_protected="$_rep_tdir/protected"
+mkdir -p "$_rep_protected"
+printf 'sentinel\n' > "$_rep_protected/sentinel.txt"
+
+start_rep_toctou() {
+    _srt_force=$1
+    _srt_dest=$2
+    rm -f "$ROOT/report-ready" "$ROOT/report-go"
+    if [ "$_srt_force" = 1 ]; then
+        REPORT_TOCTOU_READY="$ROOT/report-ready" REPORT_TOCTOU_GO="$ROOT/report-go" \
+            PATH="$_rep_wrap:$PATH" "$CLI_BIN" report --output "$_srt_dest" --force \
+            > "$ROOT/toctou.out" 2> "$ROOT/toctou.err" &
+    else
+        REPORT_TOCTOU_READY="$ROOT/report-ready" REPORT_TOCTOU_GO="$ROOT/report-go" \
+            PATH="$_rep_wrap:$PATH" "$CLI_BIN" report --output "$_srt_dest" \
+            > "$ROOT/toctou.out" 2> "$ROOT/toctou.err" &
+    fi
+    REP_TOCTOU_PID=$!
+    track_pid "$REP_TOCTOU_PID"
+    wait_for_file "$ROOT/report-ready" 100
+}
+
+finish_rep_toctou() {
+    : > "$ROOT/report-go"
+    wait "$REP_TOCTOU_PID" 2>/dev/null
+    REP_TOCTOU_RC=$?
+}
+
+rep_protected_only_sentinel() {
+    for _rps in "$_rep_protected"/* "$_rep_protected"/.[!.]* "$_rep_protected"/..?*; do
+        if [ -e "$_rps" ] || [ -L "$_rps" ]; then
+            case "${_rps##*/}" in
+                sentinel.txt) ;;
+                *) return 1 ;;
+            esac
+        fi
+    done
+    [ -f "$_rep_protected/sentinel.txt" ]
+}
+
+# --force: destination swapped from regular file to directory after precheck.
+_dst="$_rep_tdir/report-toctou-force-dir.txt"
+printf 'old\n' > "$_dst"
+start_rep_toctou 1 "$_dst"
+rm -f "$_dst"
+mkdir "$_dst"
+finish_rep_toctou
+assert_rc "report --force refuses directory swapped after precheck" 1 "$REP_TOCTOU_RC"
+if [ -d "$_dst" ] && [ -z "$(ls -A "$_dst" 2>/dev/null)" ]; then
+    pass "report --force directory swap leaves no nested report"
+else
+    fail "report --force directory swap leaves no nested report"
+fi
+
+# --force: destination swapped to symlink-to-directory after precheck.
+_dst="$_rep_tdir/report-toctou-force-link.txt"
+printf 'old\n' > "$_dst"
+start_rep_toctou 1 "$_dst"
+rm -f "$_dst"
+ln -s "$_rep_protected" "$_dst"
+finish_rep_toctou
+assert_rc "report --force replaces directory-symlink swapped after precheck" 0 "$REP_TOCTOU_RC"
+if [ -f "$_dst" ] && [ ! -L "$_dst" ]; then
+    pass "report --force publishes exact requested path over directory-symlink"
+else
+    fail "report --force publishes exact requested path over directory-symlink"
+fi
+assert_file_mode "report --force symlink race keeps mode 600" "$_dst" "-rw-------"
+if rep_protected_only_sentinel; then
+    pass "report --force symlink race never follows target directory"
+else
+    fail "report --force symlink race never follows target directory"
+fi
+
+# no --force: destination swapped from absent to directory after precheck.
+_dst="$_rep_tdir/report-toctou-noforce-dir.txt"
+rm -rf "$_dst"
+start_rep_toctou 0 "$_dst"
+mkdir "$_dst"
+finish_rep_toctou
+assert_rc "report without --force refuses directory swapped after precheck" 1 "$REP_TOCTOU_RC"
+if [ -d "$_dst" ] && [ -z "$(ls -A "$_dst" 2>/dev/null)" ]; then
+    pass "report no-force directory swap leaves no nested report"
+else
+    fail "report no-force directory swap leaves no nested report"
+fi
+
+# no --force: destination swapped from absent to symlink-to-directory.
+_dst="$_rep_tdir/report-toctou-noforce-link.txt"
+rm -rf "$_dst"
+start_rep_toctou 0 "$_dst"
+ln -s "$_rep_protected" "$_dst"
+finish_rep_toctou
+assert_rc "report without --force refuses directory-symlink swapped after precheck" 1 "$REP_TOCTOU_RC"
+if [ -L "$_dst" ] && rep_protected_only_sentinel; then
+    pass "report no-force symlink race keeps symlink and target untouched"
+else
+    fail "report no-force symlink race keeps symlink and target untouched"
+fi
+_rep_left=""
+for _rlf in "$_rep_tdir"/report-toctou-*.txt.tmp.*; do
+    if [ -e "$_rlf" ] || [ -L "$_rlf" ]; then
+        _rep_left="$_rep_left $_rlf"
+    fi
+done
+assert_eq "report TOCTOU cases leave no temporary files" "" "$_rep_left"
 
 finish_tests

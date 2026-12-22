@@ -1029,4 +1029,87 @@ assert_eq "invalid input re-prompts and exits 0" "0" "$PTY_RC"
 assert_clean "invalid input explained" "Invalid choice 'x'"
 assert_clean "unknown menu number explained" "Invalid choice '9'"
 
+printf '\n--- numeric input hardening in menus/region ---\n'
+_pty_long=999999999999999999999999999999999999999
+state_setup status_connected.kv yes
+cp "$FIXTURES/regions_confirmed.kv" "$STATE/regions.out"
+write_script <<EOF
+wait Select action 5
+sendline 08
+wait Invalid choice 3
+sendline 00
+sendline 09
+sendline 010
+sendline $_pty_long
+sendline 1
+wait Reconnect 3
+sendline 3
+wait Automatic mode 3
+sendline 08
+wait Invalid choice 3
+sendline 09
+sendline 010
+sendline $_pty_long
+sendline b
+sleep 0.2
+sendline 4
+sleep 0.2
+sendline 2
+wait Export configuration 3
+sendline 1
+wait SSH channel window 3
+sendline 08
+wait Invalid choice 3
+sendline 09
+sendline 010
+sendline $_pty_long
+sendline b
+sleep 0.2
+sendline 6
+sleep 0.2
+sendline 0
+expect-exit
+EOF
+run_tui
+assert_eq "numeric invalid selections exit cleanly" "0" "$PTY_RC"
+assert_clean "main menu rejects leading-zero 08" "Invalid choice '08'"
+assert_clean "main menu rejects leading-zero 010" "Invalid choice '010'"
+assert_clean "main menu rejects overlong number" "Invalid choice '$_pty_long'"
+assert_clean "region menu rejects leading-zero selection" "Invalid choice '08'"
+assert_clean "settings list rejects leading-zero selection" "Invalid choice '09'"
+
+printf '\n--- DENY_REGIONS clear in TUI ---\n'
+state_setup status_connected.kv yes
+write_script <<'EOF'
+wait Select action 5
+sendline 2
+wait Export configuration 3
+sendline 2
+wait Bulk test size 3
+sendline 7
+wait New value 3
+wait remove all blocked 3
+sendline clear
+wait set to 3
+wait Press Enter 3
+sendline
+sleep 0.3
+sendline b
+sleep 0.2
+sendline 6
+sleep 0.2
+sendline 0
+expect-exit
+EOF
+run_tui
+assert_eq "DENY_REGIONS clear flow exits 0" "0" "$PTY_RC"
+assert_clean "DENY editor shows clear hint" "Type 'clear' to remove all blocked"
+assert_clean "DENY clear reports saved setting" "set to"
+assert_no_call "clear sentinel is not sent literally" "config set DENY_REGIONS clear"
+if grep -F -x -q 'config set DENY_REGIONS ' "$STATE/calls.log"; then
+    pass "DENY clear sends empty value to backend"
+else
+    fail "DENY clear sends empty value to backend ($(tail -n 3 "$STATE/calls.log" | tr '\n' '|'))"
+fi
+
 finish_tests

@@ -1385,6 +1385,7 @@ ui_t_en() {
         hint_edited_press) UI_MSG="Press Enter to edit, or choose a menu item." ;;
         hint_live_logs) UI_MSG="Ctrl+C to return" ;;
         hint_cancel) UI_MSG="Ctrl+C to cancel" ;;
+        hint_clear_deny_regions) UI_MSG="Type 'clear' to remove all blocked regions." ;;
         hint_not_uploaded) UI_MSG="Not uploaded to any service." ;;
         # Settings labels
         cfg_SOCKS_PORT) UI_MSG="SOCKS5 port" ;;
@@ -1740,6 +1741,7 @@ ui_t_ru() {
         hint_edited_press) UI_MSG="Нажмите Enter для изменения или выберите пункт меню." ;;
         hint_live_logs) UI_MSG="Ctrl+C — вернуться" ;;
         hint_cancel) UI_MSG="Ctrl+C — отмена" ;;
+        hint_clear_deny_regions) UI_MSG="Введите 'clear', чтобы очистить список запрещённых регионов." ;;
         hint_not_uploaded) UI_MSG="Никуда не отправляется." ;;
         cfg_SOCKS_PORT) UI_MSG="Порт SOCKS5" ;;
         cfg_HTTP_ENABLED) UI_MSG="HTTP-прокси" ;;

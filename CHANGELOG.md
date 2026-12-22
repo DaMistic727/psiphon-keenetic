@@ -2,6 +2,53 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.2.1 — 2026-12-22
+
+BusyBox compatibility hotfix for the v0.2.0 installer. CLI contracts,
+configuration format, transaction semantics, runtime dependencies and the
+pinned upstream security build are unchanged; the approved TUI layout is kept
+except that all menu Back items now use the `b` key instead of numeric
+shortcuts as requested.
+
+### Changed
+
+- All TUI menu Back entries now display and accept the `b` key (case-insensitive)
+  instead of numeric shortcuts; the main menu Exit item remains `0`. Numeric
+  keys that previously acted as Back are no longer bound to Back; golden
+  snapshots and PTY navigation tests cover every menu.
+
+### Fixed
+
+- Archive inspection now works with BusyBox tar builds that do not enable
+  automatic gzip detection (`FEATURE_TAR_AUTODETECT`): verbose member type
+  inspection uses `tar -tzvf` (explicit `-z`), and listing/extraction keep
+  explicit gzip flags (`tar -tzf`, `tar -xzf`). This fixes the reported
+  Keenetic install failure `install.sh: failed to inspect archive`.
+- Hardlink detection in verbose archive inspection now also recognizes the
+  BusyBox verbose format (regular-file mode line with a ` -> target` suffix),
+  so the existing pre-extraction rejection of symlinks, hardlinks and other
+  non-regular member types holds with BusyBox tar as well as GNU/BSD tar.
+- SHA-256 verification, path traversal/absolute path rejection, single
+  top-level directory validation and member type checks remain enforced
+  before extraction.
+- Tar failure diagnostics now include the first stderr line from tar,
+  sanitized of terminal control sequences and truncated to a bounded length,
+  while missing/empty diagnostics still fail closed with the original message.
+
+### Tests and CI
+
+- Retained the existing Alpine BusyBox ash full-suite CI job and added a
+  separate mandatory installer compatibility job in a minimal Alpine
+  environment with stock BusyBox tar and without GNU `tar`/coreutils packages;
+  the job verifies that PATH/command resolution uses BusyBox tar.
+- Added deterministic BusyBox-without-`FEATURE_TAR_AUTODETECT` regression
+  coverage for fresh install, update, corrupted archives with valid checksums,
+  unsafe archive paths/member types (traversal, absolute path, symlink,
+  hardlink, FIFO), explicit `-z` on every gzip tar call, and bounded/sanitized
+  tar diagnostics.
+- Added stock BusyBox install/update/corrupted/unsafe archive coverage and
+  updated workflow/metadata assertions.
+
 ## 0.2.0 — 2026-12-22
 
 Minimal TUI/UX and backend UX release built on the v0.1.3 reliability

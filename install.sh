@@ -3893,11 +3893,39 @@ fi
 
 ARCHIVE_ROOT_NAME="psiphon-keenetic-${TARGET_VERSION}-${ARCH}"
 
+tar_error_detail() {
+    _ted_file=$1
+    [ -r "$_ted_file" ] || return 0
+    _ted_line=""
+    _ted_found=0
+    while IFS= read -r _ted_line || [ -n "$_ted_line" ]; do
+        _ted_line="${_ted_line%"$CR"}"
+        [ -n "$_ted_line" ] || continue
+        _ted_found=1
+        break
+    done < "$_ted_file"
+    [ "$_ted_found" = 1 ] || return 0
+    _ted_line="$(ui_sanitize "$_ted_line")"
+    _ted_line="$(printf '%s' "$_ted_line" | cut -c1-160)"
+    [ -n "$_ted_line" ] || return 0
+    printf '%s' "$_ted_line"
+}
+
+tar_die() {
+    _td_message=$1
+    _td_errfile=$2
+    _td_detail="$(tar_error_detail "$_td_errfile" 2>/dev/null || true)"
+    if [ -n "$_td_detail" ]; then
+        die "$_td_message: $_td_detail"
+    fi
+    die "$_td_message"
+}
+
 # Validate archive members before extraction: only regular files/directories
 # under the expected single top-level directory, no absolute paths, no '..',
 # no symlinks or hardlinks (prevents writes outside the staging directory).
-if ! tar -tzf "$WORK_DIR/$ARCHIVE_NAME" > "$WORK_DIR/archive.list" </dev/null 2>/dev/null; then
-    die "failed to list archive $ARCHIVE_NAME"
+if ! tar -tzf "$WORK_DIR/$ARCHIVE_NAME" > "$WORK_DIR/archive.list" 2> "$WORK_DIR/archive.list.err" </dev/null; then
+    tar_die "failed to list archive $ARCHIVE_NAME" "$WORK_DIR/archive.list.err"
 fi
 if [ ! -s "$WORK_DIR/archive.list" ]; then
     die "archive $ARCHIVE_NAME is empty"
@@ -3922,14 +3950,24 @@ done < "$WORK_DIR/archive.list"
 if [ -n "$_archive_bad" ]; then
     die "unsafe archive layout in $ARCHIVE_NAME: $_archive_bad"
 fi
-if ! tar -tvf "$WORK_DIR/$ARCHIVE_NAME" > "$WORK_DIR/archive.verbose" </dev/null 2>/dev/null; then
-    die "failed to inspect archive $ARCHIVE_NAME"
+if ! tar -tzvf "$WORK_DIR/$ARCHIVE_NAME" > "$WORK_DIR/archive.verbose" 2> "$WORK_DIR/archive.verbose.err" </dev/null; then
+    tar_die "failed to inspect archive $ARCHIVE_NAME" "$WORK_DIR/archive.verbose.err"
 fi
 while IFS= read -r _ar_vline || [ -n "$_ar_vline" ]; do
     _ar_vline="${_ar_vline%"$CR"}"
     [ -n "$_ar_vline" ] || continue
     case "$_ar_vline" in
-        -*|d*) ;;
+        -*|d*)
+            # BusyBox tar marks hardlinks with a leading '-' (regular-file
+            # mode) plus a " -> target" suffix in verbose listings; GNU/BSD
+            # tar use an 'h' type. Reject the suffix too so hardlinks are
+            # rejected with every tar implementation.
+            case "$_ar_vline" in
+                *" -> "*)
+                    die "unsafe archive member type in $ARCHIVE_NAME: $(printf '%s' "$_ar_vline" | cut -c1-80)"
+                    ;;
+            esac
+            ;;
         *)
             die "unsafe archive member type in $ARCHIVE_NAME: $(printf '%s' "$_ar_vline" | cut -c1-80)"
             ;;
@@ -3939,8 +3977,8 @@ done < "$WORK_DIR/archive.verbose"
 mkdir -p "$LIB_DIR" 2>/dev/null || die "cannot create $LIB_DIR"
 ensure_stage_dir || die "cannot create staging directory under $LIB_DIR"
 
-if ! tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR" </dev/null 2>/dev/null; then
-    die "failed to extract $ARCHIVE_NAME"
+if ! tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR" 2> "$WORK_DIR/archive.extract.err" </dev/null; then
+    tar_die "failed to extract $ARCHIVE_NAME" "$WORK_DIR/archive.extract.err"
 fi
 
 _entry_count=0

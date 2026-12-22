@@ -8,6 +8,6 @@
 +-------------------------------------------+
 
   1  Disable autostart
-  2  Back
+  b  Back
 
   > Select action: 

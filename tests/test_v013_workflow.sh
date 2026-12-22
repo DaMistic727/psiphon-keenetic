@@ -52,7 +52,27 @@ assert_file_not_contains "release never uses --clobber" "$WF" "--clobber"
 assert_file_contains "release refuses overwriting existing release" "$WF" \
     "refusing to overwrite immutable release assets"
 assert_file_contains "release job waits for security audit" "$WF" \
-    "needs: [resolve, build, package, tests, security]"
+    "needs: [resolve, build, package, tests, tests-busybox, security]"
+assert_file_contains "release job waits for BusyBox tar compatibility" "$WF" \
+    "needs: [resolve, build, package, tests, tests-busybox, security]"
+assert_file_contains "separate BusyBox tar CI job present" "$WF" "tests-busybox:"
+assert_file_contains "BusyBox tar CI job requires stock BusyBox tar" "$WF" \
+    "-e PSIPHON_REQUIRE_BUSYBOX_TAR=1"
+assert_file_contains "BusyBox tar CI job forbids GNU tar package" "$WF" \
+    "apk info -e tar"
+assert_file_contains "BusyBox tar CI job resolves tar to BusyBox" "$WF" \
+    "resolved_tar"
+assert_file_contains "BusyBox tar CI job verifies BusyBox tar help" "$WF" \
+    "tar is not BusyBox tar"
+assert_file_contains "BusyBox tar CI job runs regression test" "$WF" \
+    "ash tests/test_v021_busybox.sh"
+assert_file_contains "BusyBox tar CI job checks installer suites" "$WF" \
+    "ash tests/test_p3_install.sh"
+assert_file_contains "release job reads versioned release notes" "$WF" \
+    '.github/release-notes/v${PACKAGE_VERSION}.md'
+assert_file_contains "release job uses notes file" "$WF" "--notes-file"
+assert_file_contains "release job derives title from notes heading" "$WF" \
+    "release_title"
 
 printf '\n--- provenance permissions and vulnerability audit ---\n'
 assert_file_contains "attest action present" "$WF" "actions/attest-build-provenance@"
@@ -131,7 +151,7 @@ done
 assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
 
 printf '\n--- version, docs, security and issue templates ---\n'
-assert_eq "VERSION is 0.2.0" "0.2.0" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+assert_eq "VERSION is 0.2.1" "0.2.1" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
 for _rel in \
     CHANGELOG.md \
     SECURITY.md \
@@ -153,6 +173,17 @@ assert_file_contains "README documents rotate datastore caveat" "$REPO_DIR/READM
     "datastore"
 assert_file_contains "report records P1.3 NO-GO" "$REPO_DIR/V0.1.3_REPORT.md" "NO-GO"
 assert_file_contains "CHANGELOG records 0.1.3" "$REPO_DIR/CHANGELOG.md" "0.1.3"
+assert_file_contains "CHANGELOG records 0.2.1" "$REPO_DIR/CHANGELOG.md" "## 0.2.1"
+RELEASE_NOTES_V021="$REPO_DIR/.github/release-notes/v0.2.1.md"
+assert_file_exists "v0.2.1 release notes present" "$RELEASE_NOTES_V021"
+assert_file_contains "v0.2.1 release notes title" "$RELEASE_NOTES_V021" \
+    "# v0.2.1 — BusyBox Compatibility Hotfix"
+assert_file_contains "v0.2.1 release notes explain gzip tar fix" \
+    "$RELEASE_NOTES_V021" "FEATURE_TAR_AUTODETECT"
+assert_file_contains "v0.2.1 release notes describe CI compatibility" \
+    "$RELEASE_NOTES_V021" "BusyBox ash"
+assert_file_contains "v0.2.1 release notes thank reporter" \
+    "$RELEASE_NOTES_V021" "Thank you to the user who reported"
 assert_file_contains "SECURITY documents reporting process" "$REPO_DIR/SECURITY.md" \
     "Report"
 

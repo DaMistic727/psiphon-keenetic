@@ -945,7 +945,7 @@ tui_draw_connection() {
     fi
     ui_t conn_reconnect; ui_menu_item 2 "$UI_MSG"
     ui_t conn_select_region; ui_menu_item 3 "$UI_MSG"
-    ui_t conn_back; ui_menu_item 4 "$UI_MSG"
+    ui_t conn_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -1022,7 +1022,7 @@ tui_draw_settings() {
     ui_t settings_memory; ui_menu_item 3 "$UI_MSG"
     ui_t settings_autostart; ui_menu_item 4 "$UI_MSG"
     ui_t settings_export; ui_menu_item 5 "$UI_MSG"
-    ui_t settings_back; ui_menu_item 6 "$UI_MSG"
+    ui_t settings_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -1131,7 +1131,7 @@ tui_draw_autostart() {
     else
         ui_t autostart_enable; ui_menu_item 1 "$UI_MSG"
     fi
-    ui_t settings_back; ui_menu_item 2 "$UI_MSG"
+    ui_t settings_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -1156,7 +1156,7 @@ tui_draw_export() {
     ui_t export_singbox; ui_menu_item 3 "$UI_MSG"
     ui_t export_xray; ui_menu_item 4 "$UI_MSG"
     ui_t export_save; ui_menu_item 5 "$UI_MSG"
-    ui_t settings_back; ui_menu_item 6 "$UI_MSG"
+    ui_t settings_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_format
 }
@@ -1185,7 +1185,7 @@ tui_draw_diagnostics() {
     ui_t diag_logs; ui_menu_item 3 "$UI_MSG"
     ui_t diag_doctor; ui_menu_item 4 "$UI_MSG"
     ui_t diag_report; ui_menu_item 5 "$UI_MSG"
-    ui_t diag_back; ui_menu_item 6 "$UI_MSG"
+    ui_t diag_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -1202,7 +1202,7 @@ tui_draw_speedtest_size() {
     ui_menu_item 1 "1 MiB"
     ui_menu_item 2 "5 MiB" "(default)"
     ui_menu_item 3 "10 MiB"
-    ui_t conn_back; ui_menu_item 4 "$UI_MSG"
+    ui_t conn_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_size
 }
@@ -1213,7 +1213,7 @@ tui_draw_logs() {
     ui_t log_client; ui_menu_item 1 "$UI_MSG"
     ui_t log_supervisor; ui_menu_item 2 "$UI_MSG"
     ui_t log_watchdog; ui_menu_item 3 "$UI_MSG"
-    ui_t log_back; ui_menu_item 4 "$UI_MSG"
+    ui_t log_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_log
 }
@@ -1249,7 +1249,7 @@ tui_draw_update() {
     ui_t update_check; ui_menu_item 1 "$UI_MSG"
     ui_t update_install; ui_menu_item 2 "$UI_MSG"
     ui_t update_rollback; ui_menu_item 3 "$UI_MSG"
-    ui_t update_back; ui_menu_item 4 "$UI_MSG"
+    ui_t update_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -1282,7 +1282,7 @@ tui_draw_uninstall() {
     _tdu2_rl2=$(ui_pad "$_tdu2_rem" 7)
     printf '     %s  %s\n' "$_tdu2_rl2" "$_tdu2_r2"
     printf '\n'
-    ui_t uninstall_back; ui_menu_item 3 "$UI_MSG"
+    ui_t uninstall_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
 }
@@ -2258,7 +2258,7 @@ tui_menu_connection() {
                 tui_reload_or_die ;;
             2) tui_do_reconnect; tui_reload_or_die ;;
             3) tui_menu_region ;;
-            4|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) tui_reload_or_die ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2334,7 +2334,7 @@ tui_menu_region() {
                     esac
                 fi
                 tui_do_region_change "$_tmr_code" ;;
-            b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '')
                 ;;
@@ -2381,7 +2381,7 @@ tui_settings_list_loop() {
         esac
         tui_trim_input
         case "$TUI_INPUT" in
-            b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '')
                 ;;
@@ -2438,7 +2438,7 @@ tui_menu_autostart() {
                     TUI_SIGNAL=0
                     tui_show_error_panel "$_tma_r" "$_tma_a"
                 fi ;;
-            2|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2470,7 +2470,7 @@ tui_menu_export() {
             3) tui_do_export_format sing-box ;;
             4) tui_do_export_format xray ;;
             5) tui_do_export_save ;;
-            6|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2494,7 +2494,7 @@ tui_menu_settings() {
             3) tui_settings_list_loop "GOMEMLIMIT" memory ;;
             4) tui_menu_autostart ;;
             5) tui_menu_export ;;
-            6|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2518,7 +2518,7 @@ tui_menu_diagnostics() {
             3) tui_menu_logs ;;
             4) tui_do_doctor; tui_reload_or_die ;;
             5) tui_do_report; tui_reload_or_die ;;
-            6|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) tui_reload_or_die ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2578,7 +2578,7 @@ tui_menu_speedtest() {
                     tui_pause_enter
                 fi
                 return 0 ;;
-            4|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2626,7 +2626,7 @@ tui_menu_logs() {
                     ui_message_error "$_tml_e (rc $_tml_rc)"
                     tui_pause_enter
                 fi ;;
-            4|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
         esac
@@ -2647,7 +2647,7 @@ tui_menu_update() {
             1) tui_do_update_check ;;
             2) tui_do_install_update ;;
             3) tui_do_rollback ;;
-            4|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) tui_reload_or_die ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;
@@ -2668,7 +2668,7 @@ tui_menu_uninstall() {
         case "$TUI_INPUT" in
             1) tui_do_uninstall 1 ;;
             2) tui_do_uninstall 0 ;;
-            3|b|B|0) return 0 ;;
+            b|B) return 0 ;;
             r|R) ;;
             '') ;;
             *) tui_invalid_choice "$TUI_INPUT" ;;

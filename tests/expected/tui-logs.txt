@@ -3,6 +3,6 @@
   1  Client log (client.log)
   2  Supervisor log (supervisor.log)
   3  Watchdog log (watchdog.log)
-  4  Back
+  b  Back
 
   ❯ Select log: 

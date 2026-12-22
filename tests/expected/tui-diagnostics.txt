@@ -9,6 +9,6 @@
   3  Logs
   4  System diagnostics
   5  Export diagnostic report
-  6  Back
+  b  Back
 
   ❯ Select action: 

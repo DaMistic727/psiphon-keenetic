@@ -7,6 +7,6 @@
   1  Start
   2  Reconnect
   3  Select region
-  4  Back
+  b  Back
 
   ❯ Select action: 

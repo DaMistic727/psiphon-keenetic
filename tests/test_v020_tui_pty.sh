@@ -196,7 +196,7 @@ sendline 3
 wait Automatic mode 3
 sendline b
 sleep 0.2
-sendline 4
+sendline b
 sleep 0.2
 sendline 2
 wait Export configuration 3
@@ -214,25 +214,25 @@ sendline b
 sleep 0.2
 sendline 4
 wait Disable autostart 3
-sendline 2
+sendline b
 sleep 0.2
 sendline 5
 wait Select format 3
-sendline 6
+sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 3
 wait Export diagnostic report 3
-sendline 6
+sendline b
 sleep 0.2
 sendline 4
 wait Check for updates 3
-sendline 4
+sendline b
 sleep 0.2
 sendline 5
 wait Keep configuration 3
-sendline 3
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -259,7 +259,7 @@ sendline 1
 wait Start requested 3
 sendline 
 sleep 0.3
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -279,7 +279,7 @@ wait Result 3
 sleep 0.2
 sendline 
 sleep 0.3
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -298,7 +298,7 @@ wait New client started 3
 wait guaranteed to change 3
 sendline 
 sleep 0.3
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -328,7 +328,7 @@ sendline
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -360,7 +360,7 @@ sendline n
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -383,7 +383,7 @@ wait Automatic mode 3
 sleep 0.1
 sendline b
 sleep 0.2
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -413,7 +413,7 @@ sendline
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -446,7 +446,7 @@ sendline
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -477,7 +477,7 @@ sendline
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -499,9 +499,9 @@ sendline 1
 wait Saved 3
 sendline 
 sleep 0.3
-sendline 2
+sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -526,9 +526,9 @@ sendline 2
 wait HTTP proxy is disabled 3
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -551,7 +551,7 @@ wait Verified 3
 sleep 0.1
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -575,7 +575,7 @@ wait TLS error 3
 sleep 0.1
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -603,7 +603,7 @@ wait transparent proxy detected 3
 sleep 0.1
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -627,7 +627,7 @@ wait Completed 3
 sleep 0.1
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -650,7 +650,7 @@ wait Speed test requires 3
 sleep 0.1
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -673,7 +673,7 @@ sleep 0.4
 ctrl-c
 wait Cancelled 3
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -694,9 +694,9 @@ wait mock log line for client 3
 sleep 0.2
 ctrl-c
 sleep 0.4
-sendline 4
+sendline b
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -726,7 +726,7 @@ grep -v '^assert$' "$SCRIPT" > "$SCRIPT.tmp" && mv "$SCRIPT.tmp" "$SCRIPT"
 cat >> "$SCRIPT" <<'EOF'
 sendline 
 sleep 0.3
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -793,7 +793,7 @@ sendline 3
 wait No previous version 3
 sendline 
 sleep 0.3
-sendline 4
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -847,7 +847,7 @@ sendline no
 sleep 0.2
 sendline 
 sleep 0.3
-sendline 3
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -866,7 +866,7 @@ sendline 1
 wait Uninstall psiphon-keenetic 3
 eof
 sleep 0.3
-sendline 3
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -916,7 +916,7 @@ sendline 1
 wait Uninstall psiphon-keenetic 3
 ctrl-c
 sleep 0.4
-sendline 3
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -1029,6 +1029,22 @@ assert_eq "invalid input re-prompts and exits 0" "0" "$PTY_RC"
 assert_clean "invalid input explained" "Invalid choice 'x'"
 assert_clean "unknown menu number explained" "Invalid choice '9'"
 
+state_setup status_connected.kv
+write_script <<'EOF'
+wait Select action 5
+sendline 1
+wait Reconnect 3
+sendline 4
+wait Invalid choice 3
+sendline b
+sleep 0.2
+sendline 0
+expect-exit
+EOF
+run_tui
+assert_eq "numeric back shortcut is rejected and b returns" "0" "$PTY_RC"
+assert_clean "old numeric back shortcut is not accepted" "Invalid choice '4'"
+
 printf '\n--- numeric input hardening in menus/region ---\n'
 _pty_long=999999999999999999999999999999999999999
 state_setup status_connected.kv yes
@@ -1052,7 +1068,7 @@ sendline 010
 sendline $_pty_long
 sendline b
 sleep 0.2
-sendline 4
+sendline b
 sleep 0.2
 sendline 2
 wait Export configuration 3
@@ -1065,7 +1081,7 @@ sendline 010
 sendline $_pty_long
 sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit
@@ -1096,7 +1112,7 @@ sendline
 sleep 0.3
 sendline b
 sleep 0.2
-sendline 6
+sendline b
 sleep 0.2
 sendline 0
 expect-exit

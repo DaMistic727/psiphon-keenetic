@@ -1115,11 +1115,70 @@ init_remove_settings_snapshot() {
     rm -f "$SETTINGS_SNAPSHOT_FILE" "$SETTINGS_SNAPSHOT_FILE.tmp.$$" 2>/dev/null || true
 }
 
+init_remove_transaction_file() {
+    rm -f "$TRANSACTION_FILE" 2>/dev/null || return 1
+    if [ -e "$TRANSACTION_FILE" ] || [ -L "$TRANSACTION_FILE" ]; then
+        return 1
+    fi
+    return 0
+}
+
+init_cleanup_finished_recovery_artifacts() {
+    init_remove_settings_snapshot
+    if [ -d "$LIB_DIR" ]; then
+        for _icfra_path in "$SETTINGS_SNAPSHOT_FILE.tmp."* \
+            "$LIB_DIR"/.staging.* "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
+            if [ -e "$_icfra_path" ] || [ -L "$_icfra_path" ]; then
+                rm -rf "$_icfra_path" 2>/dev/null || true
+            fi
+        done
+    fi
+    return 0
+}
+
+init_restore_backup_for_target() {
+    _irbt_to=$1
+    _irbt_backup=$2
+    case "$_irbt_to" in ''|.*|*[!0-9A-Za-z._-]*) return 1 ;; esac
+    case "$_irbt_backup" in .old.*|.backup.*) ;; *) return 1 ;; esac
+    case "$_irbt_backup" in */*|*..*) return 1 ;; esac
+    _irbt_target="$LIB_DIR/$_irbt_to"
+    _irbt_source="$LIB_DIR/$_irbt_backup"
+    [ -d "$_irbt_source" ] || return 1
+    [ ! -L "$_irbt_source" ] || return 1
+    if [ -e "$_irbt_target" ] || [ -L "$_irbt_target" ]; then
+        rm -rf "${LIB_DIR:?}/${_irbt_to:?}" 2>/dev/null || return 1
+        if [ -e "$_irbt_target" ] || [ -L "$_irbt_target" ]; then
+            return 1
+        fi
+    fi
+    if [ -e "$_irbt_target" ] || [ -L "$_irbt_target" ]; then
+        return 1
+    fi
+    if ! mv "$_irbt_source" "$_irbt_target" 2>/dev/null; then
+        return 1
+    fi
+    if [ -e "$_irbt_source" ] || [ -L "$_irbt_source" ]; then
+        return 1
+    fi
+    if [ ! -d "$_irbt_target" ] || [ -L "$_irbt_target" ]; then
+        return 1
+    fi
+    if [ -e "$_irbt_target/${_irbt_backup##*/}" ] || [ -L "$_irbt_target/${_irbt_backup##*/}" ]; then
+        mv "$_irbt_target/${_irbt_backup##*/}" "$_irbt_source" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
 init_recover_transaction() {
     if [ "$INIT_LOCK_PREHELD" = "1" ]; then
         return 0
     fi
-    [ -f "$TRANSACTION_FILE" ] || return 0
+    if [ ! -f "$TRANSACTION_FILE" ]; then
+        init_cleanup_finished_recovery_artifacts
+        return 0
+    fi
     _irt_op=""
     _irt_phase=""
     _irt_from=""
@@ -1180,11 +1239,11 @@ init_recover_transaction() {
             echo "psiphon: cannot finish committed transaction: cannot update stable symlinks" >&2
             return 1
         fi
-        if [ -n "$_irt_backup" ] && [ -d "$LIB_DIR/$_irt_backup" ]; then
-            rm -rf "${LIB_DIR:?}/${_irt_backup:?}" 2>/dev/null || true
+        if ! init_remove_transaction_file; then
+            echo "psiphon: cannot finish committed transaction: cannot remove $TRANSACTION_FILE" >&2
+            return 1
         fi
-        init_remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+        init_cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         return 0
     fi
@@ -1196,8 +1255,9 @@ init_recover_transaction() {
         if [ "$_irt_op" = "rollback" ]; then
             :
         elif [ -n "$_irt_backup" ] && [ -d "$LIB_DIR/$_irt_backup" ]; then
-            rm -rf "${LIB_DIR:?}/${_irt_to:?}" 2>/dev/null || true
-            mv "$LIB_DIR/$_irt_backup" "$LIB_DIR/$_irt_to" 2>/dev/null || _irt_rb_ok=0
+            if ! init_restore_backup_for_target "$_irt_to" "$_irt_backup"; then
+                _irt_rb_ok=0
+            fi
         elif [ -n "$_irt_backup" ]; then
             if ! init_valid_version "$_irt_to"; then
                 _irt_rb_ok=0
@@ -1215,8 +1275,11 @@ init_recover_transaction() {
         if init_valid_version "$_irt_from"; then
             init_write_current "$_irt_from" || return 1
             init_link_links_for "$_irt_from" || return 1
-            init_remove_settings_snapshot
-            rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+            if ! init_remove_transaction_file; then
+                echo "psiphon: cannot finalize recovered transaction: cannot remove $TRANSACTION_FILE" >&2
+                return 1
+            fi
+            init_cleanup_finished_recovery_artifacts
             echo "psiphon: recovered unfinished ${_irt_op:-update}; restored $_irt_from"
             sync 2>/dev/null || true
         else
@@ -1241,8 +1304,11 @@ init_recover_transaction() {
         rm -rf "$DATA_DIR" 2>/dev/null || true
         rmdir "$PREFIX/var/lib/psiphon" 2>/dev/null || true
     fi
-    init_remove_settings_snapshot
-    rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+    if ! init_remove_transaction_file; then
+        echo "psiphon: cannot recover unfinished fresh install: cannot remove $TRANSACTION_FILE" >&2
+        return 1
+    fi
+    init_cleanup_finished_recovery_artifacts
     sync 2>/dev/null || true
     return 0
 }

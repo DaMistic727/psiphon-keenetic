@@ -923,21 +923,68 @@ cleanup_stale_state() {
     return 0
 }
 
+remove_transaction_file() {
+    rm -f "$TRANSACTION_FILE" 2>/dev/null || return 1
+    if [ -e "$TRANSACTION_FILE" ] || [ -L "$TRANSACTION_FILE" ]; then
+        return 1
+    fi
+    return 0
+}
+
+cleanup_finished_recovery_artifacts() {
+    remove_settings_snapshot
+    if [ -d "$LIB_DIR" ]; then
+        for _cfra_path in "$LIB_DIR"/.settings.prev.tmp.* "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
+            if [ -e "$_cfra_path" ] || [ -L "$_cfra_path" ]; then
+                rm -rf "$_cfra_path" 2>/dev/null || true
+            fi
+        done
+    fi
+    return 0
+}
+
 restore_backup_for_target() {
     _rbt_to=$1
     _rbt_backup=$2
     [ -n "$_rbt_to" ] || return 1
     valid_version "$_rbt_to" || return 1
-    if valid_backup_name "$_rbt_backup" && [ -d "$LIB_DIR/$_rbt_backup" ]; then
-        rm -rf "${LIB_DIR:?}/${_rbt_to:?}" 2>/dev/null || true
-        mv "${LIB_DIR:?}/${_rbt_backup:?}" "${LIB_DIR:?}/${_rbt_to:?}" 2>/dev/null || return 1
-        return 0
+    valid_backup_name "$_rbt_backup" || return 1
+    _rbt_target="$LIB_DIR/$_rbt_to"
+    _rbt_source="$LIB_DIR/$_rbt_backup"
+    [ -d "$_rbt_source" ] || return 1
+    [ ! -L "$_rbt_source" ] || return 1
+    if [ -e "$_rbt_target" ] || [ -L "$_rbt_target" ]; then
+        rm -rf "${LIB_DIR:?}/${_rbt_to:?}" 2>/dev/null || return 1
+        if [ -e "$_rbt_target" ] || [ -L "$_rbt_target" ]; then
+            return 1
+        fi
     fi
-    return 1
+    if [ -e "$_rbt_target" ] || [ -L "$_rbt_target" ]; then
+        return 1
+    fi
+    if ! mv "$_rbt_source" "$_rbt_target" 2>/dev/null; then
+        return 1
+    fi
+    if [ -e "$_rbt_source" ] || [ -L "$_rbt_source" ]; then
+        return 1
+    fi
+    if [ ! -d "$_rbt_target" ] || [ -L "$_rbt_target" ]; then
+        return 1
+    fi
+    # A nested mv (target existed as a directory) would place the backup at
+    # target/<backup-basename>; reject and restore its original path.
+    if [ -e "$_rbt_target/${_rbt_backup##*/}" ] || [ -L "$_rbt_target/${_rbt_backup##*/}" ]; then
+        mv "$_rbt_target/${_rbt_backup##*/}" "$_rbt_source" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 recover_transaction() {
-    [ -f "$TRANSACTION_FILE" ] || return 0
+    if [ ! -f "$TRANSACTION_FILE" ]; then
+        cleanup_finished_recovery_artifacts
+        return 0
+    fi
     read_transaction || return 0
     if [ -n "$TXN_FROM" ] && ! valid_version "$TXN_FROM"; then
         printf 'install.sh: refusing invalid transaction from version: %s\n' "$TXN_FROM" >&2
@@ -975,11 +1022,12 @@ recover_transaction() {
             printf 'install.sh: cannot finish committed transaction: cannot update stable symlinks\n' >&2
             return 1
         fi
-        if valid_backup_name "$TXN_BACKUP"; then
-            rm -rf "${LIB_DIR:?}/${TXN_BACKUP:?}" 2>/dev/null || true
+        if ! remove_transaction_file; then
+            printf 'install.sh: cannot finish committed transaction: cannot remove %s\n' \
+                "$TRANSACTION_FILE" >&2
+            return 1
         fi
-        remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE"
+        cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         return 0
     fi
@@ -1012,11 +1060,21 @@ recover_transaction() {
         if valid_installed_version_dir "$TXN_FROM"; then
             write_current "$TXN_FROM" || return 1
             link_links_for "$TXN_FROM" || return 1
-            remove_settings_snapshot
-            rm -f "$TRANSACTION_FILE"
-            sync 2>/dev/null || true
+            _rt_restarted=0
             if [ "$TXN_WAS_RUNNING" = "1" ]; then
                 if start_service_minimal; then
+                    _rt_restarted=1
+                fi
+            fi
+            if ! remove_transaction_file; then
+                printf 'install.sh: cannot finalize recovered transaction: cannot remove %s\n' \
+                    "$TRANSACTION_FILE" >&2
+                return 1
+            fi
+            cleanup_finished_recovery_artifacts
+            sync 2>/dev/null || true
+            if [ "$TXN_WAS_RUNNING" = "1" ]; then
+                if [ "$_rt_restarted" = "1" ]; then
                     printf 'install.sh: recovered and restarted %s\n' "$TXN_FROM"
                 else
                     printf 'install.sh: recovered %s but service restart failed\n' "$TXN_FROM" >&2
@@ -1056,8 +1114,12 @@ recover_transaction() {
         rm -rf "$DATA_DIR" 2>/dev/null || true
         rmdir "$PREFIX/var/lib/psiphon" 2>/dev/null || true
     fi
-    remove_settings_snapshot
-    rm -f "$TRANSACTION_FILE"
+    if ! remove_transaction_file; then
+        printf 'install.sh: cannot recover unfinished fresh install: cannot remove %s\n' \
+            "$TRANSACTION_FILE" >&2
+        return 1
+    fi
+    cleanup_finished_recovery_artifacts
     sync 2>/dev/null || true
     cleanup_stale_state
     return 0
@@ -2003,8 +2065,6 @@ fresh_cleanup_after_failure() {
         "$INIT_DEST" \
         "$TEMPLATE_LINK" \
         "$CONFIG_FILE" 2>/dev/null || true
-    remove_settings_snapshot
-    rm -f "$TRANSACTION_FILE" 2>/dev/null || true
     if [ "$HAS_EXISTING_SETTINGS" = 0 ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
         if [ "$PRE_SETTINGS_DIR" = 0 ]; then
@@ -2033,10 +2093,19 @@ fresh_cleanup_after_failure() {
     fi
     if [ -n "$TXN_TO" ]; then
         rm -rf "${LIB_DIR:?}/${TXN_TO:?}" 2>/dev/null || true
-        if valid_backup_name "$TXN_BACKUP" && [ -d "$LIB_DIR/$TXN_BACKUP" ]; then
-            rm -rf "${LIB_DIR:?}/${TXN_BACKUP:?}" 2>/dev/null || true
+        if [ -e "$LIB_DIR/$TXN_TO" ] || [ -L "$LIB_DIR/$TXN_TO" ]; then
+            printf 'install.sh: cannot finalize fresh rollback: failed to remove partial target %s\n' \
+                "$TXN_TO" >&2
+            return 1
         fi
     fi
+    if ! remove_transaction_file; then
+        printf 'install.sh: cannot finalize fresh rollback: cannot remove %s\n' \
+            "$TRANSACTION_FILE" >&2
+        return 1
+    fi
+    cleanup_finished_recovery_artifacts
+    sync 2>/dev/null || true
     if [ "$PRE_LIB" = 0 ]; then
         rmdir "$LIB_DIR" 2>/dev/null || true
     fi
@@ -2059,6 +2128,7 @@ fresh_cleanup_after_failure() {
     if [ "$PRE_TMPBASE" = 0 ]; then
         rmdir "$TMPBASE" 2>/dev/null || true
     fi
+    return 0
 }
 
 _activate_failed() {
@@ -2075,8 +2145,7 @@ _activate_failed() {
     fi
 
     if [ "$TXN_FRESH" = 1 ] || [ -z "$TXN_FROM" ]; then
-        if [ "$_rb_ok" = 1 ]; then
-            fresh_cleanup_after_failure
+        if [ "$_rb_ok" = 1 ] && fresh_cleanup_after_failure; then
             exit 1
         fi
         echo "update failed; rollback failed" >&2
@@ -2117,8 +2186,14 @@ _activate_failed() {
         STAGE_DIR=""
     fi
     if [ "$_rb_ok" = 1 ]; then
-        remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+        if ! remove_transaction_file; then
+            printf 'install.sh: cannot finalize rollback: cannot remove %s\n' \
+                "$TRANSACTION_FILE" >&2
+            _rb_ok=0
+        fi
+    fi
+    if [ "$_rb_ok" = 1 ]; then
+        cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         cleanup_stale_state
         echo "update failed; rolled back to $TXN_FROM"
@@ -2382,8 +2457,12 @@ for _pd in "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
         rm -rf "$_pd" 2>/dev/null || true
     fi
 done
-remove_settings_snapshot
-rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+if ! remove_transaction_file; then
+    printf 'install.sh: cannot finalize installation: cannot remove %s\n' \
+        "$TRANSACTION_FILE" >&2
+    exit 1
+fi
+cleanup_finished_recovery_artifacts
 sync 2>/dev/null || true
 
 if [ -n "$OLD_VER" ]; then

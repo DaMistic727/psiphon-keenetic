@@ -95,6 +95,81 @@ make_failing_mv() {
     make_failing_mv_path "$ROOT/failmv/mv"
 }
 
+make_failing_rm_path() {
+    _mfr_dest=$1
+    mkdir -p "${_mfr_dest%/*}"
+    _mfr_real=$(PATH="$BASE_PATH" command -v rm 2>/dev/null || true)
+    [ -n "$_mfr_real" ] || _mfr_real=/bin/rm
+    cat > "$_mfr_dest" <<EOF
+#!/bin/sh
+case " \$* " in
+    *"\${PSIPHON_TEST_FAIL_RM:?-}"*) exit 1 ;;
+esac
+exec "$_mfr_real" "\$@"
+EOF
+    chmod 755 "$_mfr_dest"
+}
+
+make_noop_rm_path() {
+    _mnr_dest=$1
+    mkdir -p "${_mnr_dest%/*}"
+    _mnr_real=$(PATH="$BASE_PATH" command -v rm 2>/dev/null || true)
+    [ -n "$_mnr_real" ] || _mnr_real=/bin/rm
+    cat > "$_mnr_dest" <<EOF
+#!/bin/sh
+case " \$* " in
+    *"\${PSIPHON_TEST_NOOP_RM:?-}"*) exit 0 ;;
+esac
+exec "$_mnr_real" "\$@"
+EOF
+    chmod 755 "$_mnr_dest"
+}
+
+make_kill_after_rm_path() {
+    _mkr_dest=$1
+    mkdir -p "${_mkr_dest%/*}"
+    _mkr_real=$(PATH="$BASE_PATH" command -v rm 2>/dev/null || true)
+    [ -n "$_mkr_real" ] || _mkr_real=/bin/rm
+    cat > "$_mkr_dest" <<EOF
+#!/bin/sh
+case " \$* " in
+    *"\${PSIPHON_TEST_KILL_RM:?-}"*)
+        "$_mkr_real" "\$@" || exit \$?
+        kill -KILL "\$PPID" 2>/dev/null || true
+        exit 0
+        ;;
+esac
+exec "$_mkr_real" "\$@"
+EOF
+    chmod 755 "$_mkr_dest"
+}
+
+install_stable_link_fail_wrapper() {
+    _islf_real="$P3_SYSTEM_ALLOWED/ln"
+    _islf_target="$P3_PREFIX/bin/psiphon.tmp."
+    cat > "$P3_MOCKBIN/ln" <<EOF
+#!/bin/sh
+case " \$* " in
+    *"${_islf_target}"*)
+        if [ ! -e "\$PSIPHON_ROOT/ln.failed" ]; then
+            : > "\$PSIPHON_ROOT/ln.failed"
+            exit 1
+        fi
+        ;;
+esac
+exec "$_islf_real" "\$@"
+EOF
+    chmod 755 "$P3_MOCKBIN/ln"
+}
+
+prepare_backup_failure_root() {
+    p3_reset_installed_root
+    p3_make_release 0.2.0 working
+    p3_run_install --update --version 0.2.0
+    p3_stop_service
+    prepare_backup_failure_fixture
+}
+
 printf '\n--- update chain keeps one previous version and prunes older ---\n'
 p3_reset_installed_root
 cp "$P3_SETTINGS" "$ROOT/settings.expected"
@@ -621,5 +696,340 @@ assert_not_contains "installer backup failure reports no success" "$(combined_ou
     "recovered and restarted"
 assert_file_exists "installer backup failure keeps transaction" "$P3_LIB_DIR/.transaction"
 assert_file_exists "installer backup failure keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+
+printf '\n--- backup restore refuses rm failure and never nests backup ---\n'
+prepare_backup_failure_root
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/0.1.0" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$P3_CLI_PATH" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "CLI rm-failed backup restore exits 1" 1 "$WD_RC"
+assert_contains "CLI rm-failed backup restore explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_not_contains "CLI rm-failed backup restore reports no success" "$(combined_output)" \
+    "restored 0.2.0"
+assert_file_exists "CLI rm-failed restore keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_exists "CLI rm-failed restore keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+assert_file_exists "CLI rm-failed restore keeps target for retry" \
+    "$P3_LIB_DIR/0.1.0/half-marker"
+assert_path_gone "CLI rm-failed restore did not nest backup" \
+    "$P3_LIB_DIR/0.1.0/.old.999"
+p3_run_cli start
+assert_rc "CLI backup restore succeeds on clean retry" 0 "$WD_RC"
+assert_contains "CLI clean retry reports restored version" "$(combined_output)" \
+    "restored 0.2.0"
+assert_path_gone "CLI clean retry moved backup into target" "$P3_LIB_DIR/.old.999"
+assert_path_gone "CLI clean retry consumed half target" "$P3_LIB_DIR/0.1.0/half-marker"
+assert_path_gone "CLI clean retry removed transaction" "$P3_LIB_DIR/.transaction"
+p3_stop_service
+
+prepare_backup_failure_root
+make_noop_rm_path "$ROOT/nooprm/rm"
+PSIPHON_TEST_NOOP_RM="$P3_LIB_DIR/0.1.0" PATH="$ROOT/nooprm:$PATH" \
+    "$TEST_SHELL_BIN" "$P3_CLI_PATH" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "CLI no-op rm backup restore is detected" 1 "$WD_RC"
+assert_contains "CLI no-op rm backup restore explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_file_exists "CLI no-op rm keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+assert_file_exists "CLI no-op rm keeps target" "$P3_LIB_DIR/0.1.0/half-marker"
+assert_path_gone "CLI no-op rm did not nest backup" "$P3_LIB_DIR/0.1.0/.old.999"
+assert_file_exists "CLI no-op rm keeps transaction" "$P3_LIB_DIR/.transaction"
+
+prepare_backup_failure_root
+make_failing_rm_path "$P3_PREFIX/bin/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/0.1.0" \
+    PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init rm-failed backup restore exits 1" 1 "$WD_RC"
+assert_contains "init rm-failed backup restore explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_file_exists "init rm-failed restore keeps transaction" "$P3_LIB_DIR/.transaction"
+assert_file_exists "init rm-failed restore keeps backup" "$P3_LIB_DIR/.old.999/manifest"
+assert_path_gone "init rm-failed restore did not nest backup" \
+    "$P3_LIB_DIR/0.1.0/.old.999"
+
+prepare_backup_failure_root
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/0.1.0" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.2.0 \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "installer rm-failed backup restore exits 1" 1 "$WD_RC"
+assert_contains "installer rm-failed backup restore explains" "$(combined_output)" \
+    "failed to restore backup/version state"
+assert_file_exists "installer rm-failed restore keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "installer rm-failed restore keeps backup" \
+    "$P3_LIB_DIR/.old.999/manifest"
+assert_path_gone "installer rm-failed restore did not nest backup" \
+    "$P3_LIB_DIR/0.1.0/.old.999"
+
+printf '\n--- automatic rollback keeps backup when target rm fails ---\n'
+p3_reset_installed_root
+cp "$P3_SETTINGS" "$ROOT/settings.rollback.expected"
+install_stable_link_fail_wrapper
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/0.1.0" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 --force \
+    --region DE --socks-port 10999 --no-watchdog \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "automatic rollback rm failure exits 1" 1 "$WD_RC"
+assert_contains "automatic rollback rm failure names link failure" "$(combined_output)" \
+    "cannot create stable symlinks"
+assert_contains "automatic rollback rm failure reports rollback failure" \
+    "$(combined_output)" "rollback failed"
+assert_not_contains "automatic rollback rm failure reports no rollback success" \
+    "$(combined_output)" "rolled back to 0.1.0"
+assert_file_exists "automatic rollback rm failure keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "automatic rollback rm failure keeps settings snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "automatic rollback rm failure restored settings bytes" \
+    "$ROOT/settings.rollback.expected" "$P3_SETTINGS"
+_rollback_backup=""
+for _bd in "$P3_LIB_DIR"/.old.*; do
+    if [ -d "$_bd" ]; then
+        _rollback_backup=$_bd
+    fi
+done
+if [ -n "$_rollback_backup" ] && [ -f "$_rollback_backup/manifest" ]; then
+    pass "automatic rollback rm failure keeps backup directory"
+else
+    fail "automatic rollback rm failure keeps backup directory"
+fi
+_nested_old=0
+for _nd in "$P3_LIB_DIR/0.1.0"/.old.*; do
+    if [ -e "$_nd" ]; then
+        _nested_old=1
+    fi
+done
+assert_eq "automatic rollback rm failure did not nest backup in target" 0 "$_nested_old"
+rm -f "$P3_MOCKBIN/ln" "$ROOT/failrm/rm"
+p3_run_install --version 0.1.0
+assert_rc "automatic rollback state recovers on clean retry" 0 "$WD_RC"
+assert_contains "clean retry after failed rollback reports recovery" \
+    "$(combined_output)" "recovered and restarted 0.1.0"
+assert_path_gone "clean retry after failed rollback removed transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_path_gone "clean retry after failed rollback removed snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "clean retry after failed rollback preserved settings" \
+    "$ROOT/settings.rollback.expected" "$P3_SETTINGS"
+assert_service_running "after retry of failed automatic rollback"
+p3_assert_no_temp_leftovers "after retry of failed automatic rollback"
+p3_stop_service
+
+printf '\n--- transaction removal failure fails recovery and keeps snapshot ---\n'
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$P3_CLI_PATH" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "CLI transaction rm failure exits 1" 1 "$WD_RC"
+assert_contains "CLI transaction rm failure explains" "$(combined_output)" \
+    "cannot finalize recovered transaction"
+assert_not_contains "CLI transaction rm failure reports no recovery success" \
+    "$(combined_output)" "recovered unfinished"
+assert_file_exists "CLI transaction rm failure keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "CLI transaction rm failure keeps snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "CLI transaction rm failure already restored settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+p3_run_cli start
+assert_rc "CLI transaction removal retry succeeds" 0 "$WD_RC"
+assert_path_gone "CLI retry removes transaction" "$P3_LIB_DIR/.transaction"
+assert_path_gone "CLI retry removes snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "CLI retry keeps restored settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+assert_service_running "after CLI transaction removal retry"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_failing_rm_path "$P3_PREFIX/bin/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/.transaction" \
+    PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init transaction rm failure exits 1" 1 "$WD_RC"
+assert_contains "init transaction rm failure explains" "$(combined_output)" \
+    "cannot finalize recovered transaction"
+assert_not_contains "init transaction rm failure reports no recovery success" \
+    "$(combined_output)" "recovered unfinished"
+assert_file_exists "init transaction rm failure keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "init transaction rm failure keeps snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+rm -f "$P3_PREFIX/bin/rm"
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init transaction removal retry succeeds" 0 "$WD_RC"
+assert_path_gone "init retry removes transaction" "$P3_LIB_DIR/.transaction"
+assert_path_gone "init retry removes snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "init retry keeps restored settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+assert_service_running "after init transaction removal retry"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "installer transaction rm failure exits 1" 1 "$WD_RC"
+assert_contains "installer transaction rm failure explains" "$(combined_output)" \
+    "cannot finalize recovered transaction"
+assert_contains "installer transaction rm failure aborts recovery" "$(combined_output)" \
+    "cannot recover unfinished update transaction"
+assert_file_exists "installer transaction rm failure keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "installer transaction rm failure keeps snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+p3_run_install --version 0.1.0
+assert_rc "installer transaction removal retry succeeds" 0 "$WD_RC"
+assert_path_gone "installer retry removes transaction" "$P3_LIB_DIR/.transaction"
+assert_path_gone "installer retry removes snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "installer retry keeps restored settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+p3_assert_no_temp_leftovers "after installer transaction removal retry"
+
+printf '\n--- SIGKILL between transaction and snapshot cleanup is idempotent ---\n'
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_kill_after_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_KILL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$P3_CLI_PATH" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_ne "CLI killed between finalization ops exits nonzero" 0 "$WD_RC"
+assert_path_gone "CLI transaction gone before kill window" "$P3_LIB_DIR/.transaction"
+assert_file_exists "CLI snapshot left at kill window" "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "CLI settings restored before kill window" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+p3_run_cli start
+assert_rc "CLI restart after finalization kill succeeds" 0 "$WD_RC"
+assert_path_gone "CLI restart cleans orphan snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "CLI restart leaves no transaction" "$P3_LIB_DIR/.transaction"
+assert_service_running "after CLI finalization kill restart"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_kill_after_rm_path "$P3_PREFIX/bin/rm"
+PSIPHON_TEST_KILL_RM="$P3_LIB_DIR/.transaction" \
+    PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_ne "init killed between finalization ops exits nonzero" 0 "$WD_RC"
+assert_path_gone "init transaction gone before kill window" "$P3_LIB_DIR/.transaction"
+assert_file_exists "init snapshot left at kill window" "$P3_LIB_DIR/.settings.prev"
+rm -f "$P3_PREFIX/bin/rm"
+PSIPHON_ROOT="$ROOT" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$P3_INIT" start </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "init restart after finalization kill succeeds" 0 "$WD_RC"
+assert_path_gone "init restart cleans orphan snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "init restart leaves no transaction" "$P3_LIB_DIR/.transaction"
+assert_service_running "after init finalization kill restart"
+p3_stop_service
+
+p3_reset_installed_root
+p3_stop_service
+prepare_snapshot_fixture
+write_transaction_fixture update activating 0.1.0 0.9.0 "" 0 1
+make_kill_after_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_KILL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_ne "installer killed between finalization ops exits nonzero" 0 "$WD_RC"
+assert_path_gone "installer transaction gone before kill window" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "installer snapshot left at kill window" \
+    "$P3_LIB_DIR/.settings.prev"
+p3_run_install --version 0.1.0
+assert_rc "installer rerun after finalization kill succeeds" 0 "$WD_RC"
+assert_path_gone "installer rerun cleans orphan snapshot" "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "installer rerun leaves no transaction" "$P3_LIB_DIR/.transaction"
+assert_files_equal "installer rerun keeps restored settings" \
+    "$ROOT/settings.previous" "$P3_SETTINGS"
+p3_assert_no_temp_leftovers "after installer finalization kill recovery"
+
+printf '\n--- automatic rollback finalization failure/kill is idempotent ---\n'
+p3_reset_installed_root
+cp "$P3_SETTINGS" "$ROOT/settings.auto.finalize"
+install_stable_link_fail_wrapper
+make_failing_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_FAIL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 --force \
+    --region DE --socks-port 10999 --no-watchdog \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_rc "automatic rollback txn rm failure exits 1" 1 "$WD_RC"
+assert_contains "automatic rollback txn rm failure explains" "$(combined_output)" \
+    "cannot finalize rollback"
+assert_contains "automatic rollback txn rm failure reports rollback failure" \
+    "$(combined_output)" "rollback failed"
+assert_not_contains "automatic rollback txn rm failure reports no rollback success" \
+    "$(combined_output)" "rolled back to 0.1.0"
+assert_file_exists "automatic rollback txn rm failure keeps transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "automatic rollback txn rm failure keeps snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "automatic rollback txn rm failure restored settings" \
+    "$ROOT/settings.auto.finalize" "$P3_SETTINGS"
+rm -f "$P3_MOCKBIN/ln" "$ROOT/failrm/rm"
+p3_run_install --version 0.1.0
+assert_rc "automatic rollback txn failure clean retry exits 0" 0 "$WD_RC"
+assert_path_gone "automatic rollback txn retry removes transaction" \
+    "$P3_LIB_DIR/.transaction"
+assert_path_gone "automatic rollback txn retry removes snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_service_running "after automatic rollback txn retry"
+p3_stop_service
+
+p3_reset_installed_root
+cp "$P3_SETTINGS" "$ROOT/settings.auto.kill"
+install_stable_link_fail_wrapper
+make_kill_after_rm_path "$ROOT/failrm/rm"
+PSIPHON_TEST_KILL_RM="$P3_LIB_DIR/.transaction" PATH="$ROOT/failrm:$PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/install.sh" --version 0.1.0 --force \
+    --region DE --socks-port 10999 --no-watchdog \
+    </dev/null >"$ROOT/out" 2>"$ROOT/err"
+WD_RC=$?
+assert_ne "automatic rollback finalization SIGKILL exits nonzero" 0 "$WD_RC"
+assert_path_gone "automatic rollback transaction gone at kill window" \
+    "$P3_LIB_DIR/.transaction"
+assert_file_exists "automatic rollback snapshot left at kill window" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_files_equal "automatic rollback settings restored at kill window" \
+    "$ROOT/settings.auto.kill" "$P3_SETTINGS"
+assert_service_running "automatic rollback service restored before kill window"
+rm -f "$P3_MOCKBIN/ln"
+p3_run_install --version 0.1.0
+assert_rc "automatic rollback kill clean retry exits 0" 0 "$WD_RC"
+assert_path_gone "automatic rollback kill retry cleans snapshot" \
+    "$P3_LIB_DIR/.settings.prev"
+assert_path_gone "automatic rollback kill retry leaves no transaction" \
+    "$P3_LIB_DIR/.transaction"
+p3_assert_no_temp_leftovers "after automatic rollback kill recovery"
+assert_service_running "after automatic rollback kill recovery"
 
 finish_tests

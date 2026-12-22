@@ -2976,12 +2976,34 @@ cli_restore_backup() {
     _crb_backup=$2
     [ -n "$_crb_to" ] || return 1
     valid_package_version "$_crb_to" || return 1
-    if cli_backup_valid "$_crb_backup" && [ -d "$LIB_DIR/$_crb_backup" ]; then
-        rm -rf "${LIB_DIR:?}/${_crb_to:?}" 2>/dev/null || true
-        mv "${LIB_DIR:?}/${_crb_backup:?}" "${LIB_DIR:?}/${_crb_to:?}" 2>/dev/null || return 1
-        return 0
+    cli_backup_valid "$_crb_backup" || return 1
+    _crb_target="$LIB_DIR/$_crb_to"
+    _crb_source="$LIB_DIR/$_crb_backup"
+    [ -d "$_crb_source" ] || return 1
+    [ ! -L "$_crb_source" ] || return 1
+    if [ -e "$_crb_target" ] || [ -L "$_crb_target" ]; then
+        rm -rf "${LIB_DIR:?}/${_crb_to:?}" 2>/dev/null || return 1
+        if [ -e "$_crb_target" ] || [ -L "$_crb_target" ]; then
+            return 1
+        fi
     fi
-    return 1
+    if [ -e "$_crb_target" ] || [ -L "$_crb_target" ]; then
+        return 1
+    fi
+    if ! mv "$_crb_source" "$_crb_target" 2>/dev/null; then
+        return 1
+    fi
+    if [ -e "$_crb_source" ] || [ -L "$_crb_source" ]; then
+        return 1
+    fi
+    if [ ! -d "$_crb_target" ] || [ -L "$_crb_target" ]; then
+        return 1
+    fi
+    if [ -e "$_crb_target/${_crb_backup##*/}" ] || [ -L "$_crb_target/${_crb_backup##*/}" ]; then
+        mv "$_crb_target/${_crb_backup##*/}" "$_crb_source" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 cli_restore_settings_snapshot() {
@@ -3010,8 +3032,32 @@ cli_remove_settings_snapshot() {
     rm -f "$SETTINGS_SNAPSHOT_FILE" "$SETTINGS_SNAPSHOT_FILE.tmp.$$" 2>/dev/null || true
 }
 
+cli_remove_transaction_file() {
+    rm -f "$TRANSACTION_FILE" 2>/dev/null || return 1
+    if [ -e "$TRANSACTION_FILE" ] || [ -L "$TRANSACTION_FILE" ]; then
+        return 1
+    fi
+    return 0
+}
+
+cli_cleanup_finished_recovery_artifacts() {
+    cli_remove_settings_snapshot
+    if [ -d "$LIB_DIR" ]; then
+        for _ccfra_path in "$SETTINGS_SNAPSHOT_FILE.tmp."* \
+            "$LIB_DIR"/.staging.* "$LIB_DIR"/.old.* "$LIB_DIR"/.backup.*; do
+            if [ -e "$_ccfra_path" ] || [ -L "$_ccfra_path" ]; then
+                rm -rf "$_ccfra_path" 2>/dev/null || true
+            fi
+        done
+    fi
+    return 0
+}
+
 cli_recover_transaction() {
-    [ -f "$TRANSACTION_FILE" ] || return 0
+    if [ ! -f "$TRANSACTION_FILE" ]; then
+        cli_cleanup_finished_recovery_artifacts
+        return 0
+    fi
     cli_read_transaction || return 0
     if [ -n "$CLI_TXN_FROM" ] && ! valid_package_version "$CLI_TXN_FROM"; then
         echo "psiphon: refusing invalid transaction from version: $CLI_TXN_FROM" >&2
@@ -3044,11 +3090,11 @@ cli_recover_transaction() {
             echo "psiphon: cannot finish committed transaction: cannot update stable symlinks" >&2
             return 1
         fi
-        if cli_backup_valid "$CLI_TXN_BACKUP"; then
-            rm -rf "${LIB_DIR:?}/${CLI_TXN_BACKUP:?}" 2>/dev/null || true
+        if ! cli_remove_transaction_file; then
+            echo "psiphon: cannot finish committed transaction: cannot remove $TRANSACTION_FILE" >&2
+            return 1
         fi
-        cli_remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE"
+        cli_cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         return 0
     fi
@@ -3081,11 +3127,20 @@ cli_recover_transaction() {
         fi
         cli_write_current "$CLI_TXN_FROM" || return 1
         cli_link_links_for "$CLI_TXN_FROM" || return 1
-        cli_remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE"
-        sync 2>/dev/null || true
+        _crt_restarted=0
         if [ "$CLI_TXN_WAS_RUNNING" = "1" ]; then
             if cli_start_and_verify; then
+                _crt_restarted=1
+            fi
+        fi
+        if ! cli_remove_transaction_file; then
+            echo "psiphon: cannot finalize recovered transaction: cannot remove $TRANSACTION_FILE" >&2
+            return 1
+        fi
+        cli_cleanup_finished_recovery_artifacts
+        sync 2>/dev/null || true
+        if [ "$CLI_TXN_WAS_RUNNING" = "1" ]; then
+            if [ "$_crt_restarted" = "1" ]; then
                 echo "psiphon: recovered unfinished ${CLI_TXN_OP:-update}; restored $CLI_TXN_FROM and restarted service"
             else
                 echo "psiphon: recovered $CLI_TXN_FROM; service restart failed; run 'psiphon start'" >&2
@@ -3115,8 +3170,11 @@ cli_recover_transaction() {
         rm -rf "$DATA_DIR" 2>/dev/null || true
         rmdir "$PREFIX/var/lib/psiphon" 2>/dev/null || true
     fi
-    cli_remove_settings_snapshot
-    rm -f "$TRANSACTION_FILE"
+    if ! cli_remove_transaction_file; then
+        echo "psiphon: cannot recover unfinished fresh install: cannot remove $TRANSACTION_FILE" >&2
+        return 1
+    fi
+    cli_cleanup_finished_recovery_artifacts
     sync 2>/dev/null || true
     return 0
 }
@@ -3228,9 +3286,7 @@ do_rollback() {
     fi
     require_root || return 1
     ops_lock_acquire "rollback" || return 1
-    if [ -f "$TRANSACTION_FILE" ]; then
-        cli_recover_transaction || return 1
-    fi
+    cli_recover_transaction || return 1
     if ! read_installed_version; then
         echo "psiphon: psiphon-keenetic is not installed (missing or invalid $CURRENT_FILE)" >&2
         return 1
@@ -3289,8 +3345,11 @@ do_rollback() {
         cli_write_transaction || _rb_ok=0
     fi
     if [ "$_rb_ok" = 1 ]; then
-        cli_remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+        if ! cli_remove_transaction_file; then
+            echo "psiphon: rollback applied but cannot finalize: cannot remove $TRANSACTION_FILE" >&2
+            return 1
+        fi
+        cli_cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         echo "psiphon: rolled back $_rb_from -> $_rb_to"
         if [ "$_rb_was_running" != 1 ]; then
@@ -3308,8 +3367,11 @@ do_rollback() {
         cli_start_and_verify || _rb_restored=0
     fi
     if [ "$_rb_restored" = 1 ]; then
-        cli_remove_settings_snapshot
-        rm -f "$TRANSACTION_FILE" 2>/dev/null || true
+        if ! cli_remove_transaction_file; then
+            echo "psiphon: rollback failed; restored $_rb_from but cannot remove $TRANSACTION_FILE" >&2
+            return 1
+        fi
+        cli_cleanup_finished_recovery_artifacts
         sync 2>/dev/null || true
         echo "psiphon: rollback failed; restored $_rb_from" >&2
     else
@@ -3331,7 +3393,7 @@ case "${1:-status}" in
         }
         require_root || exit 1
         ops_lock_acquire "$1" || exit 1
-        if [ "$1" = "start" ] && [ -f "$TRANSACTION_FILE" ]; then
+        if [ "$1" = "start" ]; then
             cli_recover_transaction || exit 1
         fi
         if [ ! -x "$INIT_SCRIPT" ]; then

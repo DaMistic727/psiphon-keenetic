@@ -4,11 +4,16 @@
 # No direct/WAN fallback; all failures are reported as errors, never as
 # fabricated numbers.
 
-speedtest_emit_error() {
-    _see_msg=$1
+speedtest_sanitize_message() {
+    _ssm_in=${1:-}
     if [ "${UI_INITIALIZED:-0}" = 1 ]; then
-        _see_msg=$(printf '%s' "$_see_msg" | ui_sanitize_stream)
+        _ssm_in=$(printf '%s' "$_ssm_in" | ui_sanitize_stream)
     fi
+    printf '%s' "$_ssm_in" | LC_ALL=C tr '\015\012\011' '   ' | LC_ALL=C tr -d '\000-\010\013-\037\177'
+}
+
+speedtest_emit_error() {
+    _see_msg=$(speedtest_sanitize_message "${1:-}")
     if [ "${SPEEDTEST_JSON:-0}" = 1 ]; then
         printf '{"ok":false,"error":"%s"}\n' "$(printf '%s' "$_see_msg" | sed 's/["\\]/\\&/g')"
     else
@@ -16,8 +21,26 @@ speedtest_emit_error() {
     fi
 }
 
+speedtest_curl_capture() {
+    _stcc_out=$1
+    _stcc_err=$2
+    _stcc_keep_err=$3
+    shift 3
+    if [ "$_stcc_keep_err" = 1 ]; then
+        curl "$@" < /dev/null > "$_stcc_out" &
+    else
+        curl "$@" < /dev/null > "$_stcc_out" 2> "$_stcc_err" &
+    fi
+    SPEEDTEST_CURL_PID=$!
+    wait "$SPEEDTEST_CURL_PID"
+    _stcc_rc=$?
+    SPEEDTEST_CURL_PID=""
+    return "$_stcc_rc"
+}
+
 speedtest_run() {
     SPEEDTEST_JSON=0
+    SPEEDTEST_CURL_PID=""
     _st_size=5
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -94,16 +117,21 @@ speedtest_run() {
     : > "$_st_lat_file"
     _st_i=1
     while [ "$_st_i" -le 3 ]; do
-        _st_res=$(curl -q -sS --socks5-hostname "$_st_socks" --proto =https \
+        speedtest_curl_capture "$_st_work/lat.out" "$_st_work/curl.err" 0 \
+            -q -sS --socks5-hostname "$_st_socks" --proto =https \
             --connect-timeout 5 --max-time 10 -o /dev/null \
-            -w '%{http_code} %{time_starttransfer}' "$_st_lat_url" 2>"$_st_work/curl.err" </dev/null)
+            -w '%{http_code} %{time_starttransfer}' "$_st_lat_url"
         _st_rc=$?
         if [ "$_st_rc" != 0 ]; then
             _st_err=$(head -n 1 "$_st_work/curl.err" 2>/dev/null | tr -d '\r')
             rm -rf "$_st_work"; SPEEDTEST_TMP_DIR=""
+            if [ "$_st_rc" = 130 ] || [ "$_st_rc" = 143 ]; then
+                return "$_st_rc"
+            fi
             speedtest_emit_error "HTTPS latency failed (curl-rc-$_st_rc): $_st_err"
             return 1
         fi
+        _st_res=$(cat "$_st_work/lat.out" 2>/dev/null || true)
         _st_code=${_st_res%% *}
         _st_ttfb=${_st_res#* }
         if [ "$_st_code" != "200" ]; then
@@ -135,15 +163,17 @@ speedtest_run() {
         printf '  Downloading %s MiB via SOCKS5 %s\n' "$_st_size" "$_st_socks"
     fi
     if [ "$_st_progress" = 1 ]; then
-        _st_dl=$(curl -q -sS --socks5-hostname "$_st_socks" --proto =https \
+        speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 1 \
+            -q -sS --socks5-hostname "$_st_socks" --proto =https \
             --connect-timeout 5 --max-time 60 -o /dev/null --progress-bar \
-            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url" </dev/null)
+            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
         _st_rc=$?
         printf '\r\033[K' >&2
     else
-        _st_dl=$(curl -q -sS --socks5-hostname "$_st_socks" --proto =https \
+        speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 0 \
+            -q -sS --socks5-hostname "$_st_socks" --proto =https \
             --connect-timeout 5 --max-time 60 -o /dev/null \
-            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url" 2>"$_st_work/dl.err" </dev/null)
+            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
         _st_rc=$?
     fi
     if [ "$_st_rc" != 0 ]; then
@@ -155,6 +185,7 @@ speedtest_run() {
         speedtest_emit_error "HTTPS download failed (curl-rc-$_st_rc): $_st_cerr"
         return 1
     fi
+    _st_dl=$(cat "$_st_work/dl.out" 2>/dev/null || true)
     _st_code=${_st_dl%% *}
     _st_rest=${_st_dl#* }
     _st_bytes=${_st_rest%% *}

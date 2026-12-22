@@ -100,6 +100,20 @@ seed_fresh_ok_state OK 1
 run_cli status --kv
 assert_rc "malformed settings status --kv exits 0 while supervisor alive" 0 "$WD_RC"
 assert_contains "malformed settings config.valid=0" "$(cat "$ROOT/out")" "config.valid=0"
+assert_contains "malformed autostart falls back to enabled in kv" "$(cat "$ROOT/out")" "autostart.enabled=1"
+run_cli autostart status
+assert_contains "malformed autostart status reports enabled=1" "$(cat "$ROOT/out")" "enabled=1"
+
+printf 'EGRESS_REGION=AB\tCD\\EF\n' >> "$SETTINGS"
+seed_fresh_ok_state OK 1
+run_cli status --kv
+assert_rc "status --kv control escaping exits 0 while supervisor alive" 0 "$WD_RC"
+assert_contains "kv escapes tab and backslash values" "$(cat "$ROOT/out")" 'region.requested=AB\tCD\\EF'
+assert_no_ansi "control-escaped status --kv keeps no raw controls" "$ROOT/out"
+run_cli config schema
+assert_rc "config schema works with control characters in settings" 0 "$WD_RC"
+_csp_bad_rows=$(awk -F "$(printf '\t')" 'NF != 6 { c++ } END { print c + 0 }' "$ROOT/out")
+assert_eq "config schema keeps exactly six columns with embedded tabs" "0" "$_csp_bad_rows"
 
 printf '\n--- config schema / set / validation / atomic write ---\n'
 reset_runtime
@@ -325,6 +339,13 @@ if grep -F -q 'after truncate' "$_follow_out2"; then
 else
     fail "logs --follow handles in-place truncation: $(tr '\n' '|' < "$_follow_out2")"
 fi
+_follow_left=""
+for _flf in "$ROOT/tmp"/psiphon-logs-follow.*; do
+    if [ -e "$_flf" ]; then
+        _follow_left="$_follow_left $_flf"
+    fi
+done
+assert_eq "logs --follow cleans its temporary directory" "" "$_follow_left"
 
 printf '\n--- speedtest over local SOCKS5 only ---\n'
 setup_running_stack
@@ -390,6 +411,45 @@ assert_no_ansi "speedtest --json has no ANSI" "$ROOT/out"
 assert_contains "speedtest --json ok true" "$(cat "$ROOT/out")" '"ok":true'
 assert_contains "speedtest --json latency" "$(cat "$ROOT/out")" '"latency_ms_median":142'
 
+_json_bad=$(printf 'bad\n"quote"\\\033[31m')
+run_cli speedtest --json "$_json_bad"
+assert_rc "speedtest --json unknown argument exits 2" 2 "$WD_RC"
+if json_ok "$ROOT/out"; then pass "speedtest --json error is valid JSON"; else fail "speedtest --json error is valid JSON: $(cat "$ROOT/out")"; fi
+assert_no_ansi "speedtest --json error has no ANSI" "$ROOT/out"
+
+cat > "$ROOT/mockcurl/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$$" > "$MOCK_CURL_DIR/slow.pid"
+exec sleep 30
+EOF
+chmod 755 "$ROOT/mockcurl/curl"
+rm -f "$MOCK_CURL_DIR/slow.pid"
+"$CLI_BIN" speedtest --size 1 > "$ROOT/slow.out" 2> "$ROOT/slow.err" &
+_speed_pid=$!
+track_pid "$_speed_pid"
+wait_for_file "$MOCK_CURL_DIR/slow.pid" 50
+if [ -r "$MOCK_CURL_DIR/slow.pid" ]; then
+    _slow_curl_pid=$(tr -d ' \t\r\n' < "$MOCK_CURL_DIR/slow.pid")
+else
+    _slow_curl_pid=""
+fi
+kill -TERM "$_speed_pid" 2>/dev/null || true
+wait "$_speed_pid" 2>/dev/null
+_speed_rc=$?
+assert_eq "speedtest SIGTERM exits 143" 143 "$_speed_rc"
+if [ -n "$_slow_curl_pid" ] && wait_pid_gone "$_slow_curl_pid" 30; then
+    pass "speedtest SIGTERM terminates in-flight curl"
+else
+    fail "speedtest SIGTERM terminates in-flight curl (pid=$_slow_curl_pid)"
+fi
+_speed_tmp_left=""
+for _st_left in "$ROOT/tmp"/psiphon-speedtest.*; do
+    if [ -e "$_st_left" ]; then
+        _speed_tmp_left="$_speed_tmp_left $_st_left"
+    fi
+done
+assert_eq "speedtest SIGTERM cleans its temporary directory" "" "$_speed_tmp_left"
+
 reset_runtime
 apply_fast_settings
 seed_net_tcp no
@@ -408,6 +468,7 @@ loopback 127.0.0.1 stays
 mac aa:bb:cc:dd:ee:ff
 {"noticeType":"ClientAddress","address":"203.0.113.9:5555"}
 token=supersecret123 url=https://example.test/?token=abc&x=1
+{"noticeType":"Event","accessToken":"jsontokensecret","nested":{"password": "jsonpasssecret","note":"keep"}}
 Authorization: Bearer verysecret
 EOF
 _rpt_out="$ROOT/report/diag.txt"
@@ -427,10 +488,26 @@ if grep -F -q 'supersecret123' "$_rpt_out" || grep -F -q 'verysecret' "$_rpt_out
 else
     pass "report masks tokens/authorization"
 fi
+if grep -F -q 'jsontokensecret' "$_rpt_out" || grep -F -q 'jsonpasssecret' "$_rpt_out"; then
+    fail "report masks quoted JSON token/password values"
+else
+    pass "report masks quoted JSON token/password values"
+fi
+assert_file_contains "report keeps non-secret fields on masked JSON lines" "$_rpt_out" '"note":"keep"'
 assert_no_ansi "report contains no ESC sequences" "$_rpt_out"
 run_cli report --output "$_rpt_out"
 assert_rc "report refuses existing output without --force" 1 "$WD_RC"
 run_cli report --output "$_rpt_out" --force
 assert_rc "report overwrites with --force" 0 "$WD_RC"
+run_cli report --output "$ROOT/report"
+assert_rc "report refuses directory output" 1 "$WD_RC"
+ln -s "$ROOT/report/dangling-target" "$ROOT/report/link.txt"
+run_cli report --output "$ROOT/report/link.txt"
+assert_rc "report refuses existing symlink without --force" 1 "$WD_RC"
+if [ ! -e "$ROOT/report/dangling-target" ] && [ -L "$ROOT/report/link.txt" ]; then
+    pass "report symlink refusal does not overwrite its target"
+else
+    fail "report symlink refusal does not overwrite its target"
+fi
 
 finish_tests

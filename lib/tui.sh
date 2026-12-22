@@ -149,10 +149,19 @@ tui_backend_capture() {
     _tbc_out=$1
     _tbc_err=$2
     shift 2
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        return "$TUI_SIGNAL"
+    fi
     : > "$_tbc_out" 2>/dev/null || return 1
     : > "$_tbc_err" 2>/dev/null || return 1
     "$TUI_BACKEND" "$@" < /dev/null > "$_tbc_out" 2> "$_tbc_err" &
     TUI_ACTION_PID=$!
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        kill -TERM "$TUI_ACTION_PID" 2>/dev/null || true
+        wait "$TUI_ACTION_PID" 2>/dev/null || true
+        TUI_ACTION_PID=""
+        return "$TUI_SIGNAL"
+    fi
     _tbc_rc=0
     while :; do
         wait "$TUI_ACTION_PID"
@@ -173,9 +182,19 @@ tui_backend_capture() {
 }
 
 tui_run_stream() {
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        ui_restore_terminal
+        return "$TUI_SIGNAL"
+    fi
     ui_restore_terminal
     "$@" < /dev/null &
     TUI_ACTION_PID=$!
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        kill -TERM "$TUI_ACTION_PID" 2>/dev/null || true
+        wait "$TUI_ACTION_PID" 2>/dev/null || true
+        TUI_ACTION_PID=""
+        return "$TUI_SIGNAL"
+    fi
     _trs_rc=0
     while :; do
         wait "$TUI_ACTION_PID"
@@ -245,6 +264,10 @@ tui_exit_now() {
 tui_read_line() {
     TUI_INPUT=""
     TUI_ERROR=""
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        TUI_READ_STATUS=signal
+        return 0
+    fi
     : > "$TUI_TMP/input" 2>/dev/null || true
     (
         IFS= read -r _trl_line <&3
@@ -258,6 +281,13 @@ tui_read_line() {
         exit 1
     ) &
     TUI_READER_PID=$!
+    if [ "$TUI_SIGNAL" != 0 ]; then
+        kill -TERM "$TUI_READER_PID" 2>/dev/null || true
+        wait "$TUI_READER_PID" 2>/dev/null || true
+        TUI_READER_PID=""
+        TUI_READ_STATUS=signal
+        return 0
+    fi
     _trl_wait_rc=1
     while :; do
         wait "$TUI_READER_PID"

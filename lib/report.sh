@@ -62,7 +62,7 @@ report_mask_stream() {
             }
             return 0
         }
-        function mask_kv(s, key,    low, idx, pre, rest, j, v, out) {
+        function mask_kv(s, key,    low, idx, pre, rest, j, k, q, c, v, out) {
             out = ""
             low = tolower(s)
             while ((idx = index(low, key)) > 0) {
@@ -70,15 +70,35 @@ report_mask_stream() {
                 rest = substr(s, idx + length(key))
                 j = sep_pos(rest)
                 if (j > 0) {
-                    j++
-                    while (j <= length(rest) && substr(rest, j, 1) == " ") j++
-                    v = j
-                    while (v <= length(rest) && substr(rest, v, 1) !~ /[ ,&;}\]"]/) v++
-                    if (v > j) {
-                        out = out pre key "=***"
-                        s = substr(rest, v)
-                        low = tolower(s)
-                        continue
+                    k = j + 1
+                    while (k <= length(rest) && substr(rest, k, 1) == " ") k++
+                    if (k <= length(rest)) {
+                        c = substr(rest, k, 1)
+                        if (c == "\"" || c == sq) {
+                            q = c
+                            v = k + 1
+                            while (v <= length(rest)) {
+                                c = substr(rest, v, 1)
+                                if (c == "\\") { v += 2; continue }
+                                if (c == q) { v++; break }
+                                v++
+                            }
+                            if (v > k + 1) {
+                                out = out pre key substr(rest, 1, k - 1) q "***" q
+                                s = substr(rest, v)
+                                low = tolower(s)
+                                continue
+                            }
+                        } else if (c != " " && c != "," && c != "&" && c != ";" && c != "}" && c != "]" && c != "\"") {
+                            v = k
+                            while (v <= length(rest) && substr(rest, v, 1) !~ /[ ,&;}\]"]/) v++
+                            if (v > k) {
+                                out = out pre key substr(rest, 1, k - 1) "***"
+                                s = substr(rest, v)
+                                low = tolower(s)
+                                continue
+                            }
+                        }
                     }
                 }
                 out = out pre key
@@ -128,9 +148,16 @@ report_generate() {
         return 1
     fi
     case "$_rg_out" in
+        */)
+            echo "psiphon: invalid report output path" >&2
+            return 1 ;;
         *'
 '*|*"$CR"*) echo "psiphon: invalid report output path" >&2; return 1 ;;
     esac
+    if [ -d "$_rg_out" ]; then
+        echo "psiphon: report output path is a directory: $_rg_out" >&2
+        return 1
+    fi
     if [ -e "$_rg_out" ] && [ "$_rg_force" != 1 ]; then
         echo "psiphon: report already exists: $_rg_out" >&2
         return 1
@@ -143,11 +170,10 @@ report_generate() {
         echo "psiphon: cannot create report directory: $_rg_dir" >&2
         return 1
     fi
-    _rg_tmp="${_rg_out}.tmp.$$"
-    if ! (umask 077; : > "$_rg_tmp") 2>/dev/null; then
+    _rg_tmp=$(umask 077; mktemp "${_rg_out}.tmp.XXXXXX" 2>/dev/null) || {
         echo "psiphon: cannot write report file: $_rg_out" >&2
         return 1
-    fi
+    }
     REPORT_TMP="$_rg_tmp"
     {
         printf 'psiphon-keenetic diagnostic report\n'
@@ -194,11 +220,25 @@ report_generate() {
         return 1
     }
     chmod 600 "$_rg_tmp" 2>/dev/null || true
-    if ! mv -f "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+    if [ "$_rg_force" = 1 ]; then
+        if ! mv -f "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+            rm -f "$_rg_tmp" 2>/dev/null || true
+            REPORT_TMP=""
+            echo "psiphon: cannot install report file: $_rg_out" >&2
+            return 1
+        fi
+    else
+        if ! ln "$_rg_tmp" "$_rg_out" 2>/dev/null; then
+            rm -f "$_rg_tmp" 2>/dev/null || true
+            REPORT_TMP=""
+            if [ -e "$_rg_out" ]; then
+                echo "psiphon: report already exists: $_rg_out" >&2
+            else
+                echo "psiphon: cannot install report file: $_rg_out" >&2
+            fi
+            return 1
+        fi
         rm -f "$_rg_tmp" 2>/dev/null || true
-        REPORT_TMP=""
-        echo "psiphon: cannot install report file: $_rg_out" >&2
-        return 1
     fi
     REPORT_TMP=""
     printf 'psiphon: report saved to %s\n' "$_rg_out"

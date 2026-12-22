@@ -88,7 +88,8 @@ audit_no_match() {
 }
 
 printf '\n--- POSIX/BusyBox forbidden constructs (production) ---\n'
-audit_no_match "no bash [[ ]] tests" '(^|[[:space:];|&])\[\[([[:space:]]|\$)|' '[[:space:]]\]\]([[:space:];|&)]|$)' $PROD_FILES
+audit_no_match "no bash [[ ]] tests" \
+    '(^|[[:space:];|&])\[\[([[:space:]]|\$)|[[:space:]]\]\]([[:space:];|&)]|$)' $PROD_FILES
 audit_no_match "no POSIX-incompatible local keyword" \
     '(^|[^A-Za-z0-9_])local[[:space:]]+[A-Za-z_]' $PROD_FILES
 audit_no_match "no process substitution" '[<>]\(' $PROD_FILES

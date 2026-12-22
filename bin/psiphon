@@ -77,9 +77,11 @@ TRANSACTION_FILE="$LIB_DIR/.transaction"
 SETTINGS_SNAPSHOT_FILE="$LIB_DIR/.settings.prev"
 UPDATE_TMP_DIR=""
 CLI_CURL_PID=""
+SPEEDTEST_CURL_PID=""
 REPORT_TMP=""
 SPEEDTEST_TMP_DIR=""
 LOGS_FOLLOW_TMP=""
+LOGS_FOLLOW_SLEEP_PID=""
 STATUS_STATE="UNKNOWN"
 STATUS_SERVICE_RUNNING=0
 STATUS_SERVICE_PID=""
@@ -1192,7 +1194,8 @@ kv_escape() {
     _kve_s=${1:-}
     _kve_o=""
     _kve_bs=$(printf '\134')
-    _kve_lf=$(printf '\n')
+    _kve_lf=$(printf '\nx')
+    _kve_lf=${_kve_lf%x}
     _kve_tab=$(printf '\t')
     while [ -n "$_kve_s" ]; do
         _kve_c=${_kve_s%"${_kve_s#?}"}
@@ -1346,8 +1349,14 @@ compute_status_extras() {
     [ -n "$STATUS_ERROR_CLASS" ] || STATUS_ERROR_CLASS="none"
     _cse_ls_rc=0
     load_settings 2>/dev/null || _cse_ls_rc=$?
-    STATUS_AUTOSTART_ENABLED="${AUTOSTART_ENABLED:-1}"
-    STATUS_HTTP_ENABLED="${HTTP_ENABLED:-0}"
+    STATUS_AUTOSTART_ENABLED=1
+    case "${AUTOSTART_ENABLED:-1}" in
+        0) STATUS_AUTOSTART_ENABLED=0 ;;
+    esac
+    STATUS_HTTP_ENABLED=0
+    case "${HTTP_ENABLED:-0}" in
+        1) STATUS_HTTP_ENABLED=1 ;;
+    esac
     if [ "$_cse_ls_rc" = 0 ] && [ -r "$SETTINGS" ] && settings_validation_check; then
         STATUS_CONFIG_VALID=1
     else
@@ -1727,9 +1736,13 @@ do_logs_follow() {
     esac
     _dlf_san=0
     if cli_logs_sanitize_ready; then _dlf_san=1; fi
-    LOGS_FOLLOW_TMP="${TMPBASE:-/tmp}/psiphon-logs-follow.$$"
-    _dlf_sigfile="$LOGS_FOLLOW_TMP"
-    _dlf_signow="$LOGS_FOLLOW_TMP.now"
+    if ! LOGS_FOLLOW_TMP=$(umask 077; mktemp -d "${TMPBASE:-/tmp}/psiphon-logs-follow.XXXXXX" 2>/dev/null); then
+        LOGS_FOLLOW_TMP=""
+        echo "psiphon: cannot create temporary directory for logs --follow" >&2
+        return 1
+    fi
+    _dlf_sigfile="$LOGS_FOLLOW_TMP/sig"
+    _dlf_signow="$LOGS_FOLLOW_TMP/now"
     _dlf_off=0
     if [ -f "$_dlf_file" ]; then
         _dlf_off=$(wc -c < "$_dlf_file" 2>/dev/null | tr -d ' ')
@@ -1782,7 +1795,9 @@ do_logs_follow() {
         fi
         sleep 1 &
         _dlf_sleep=$!
+        LOGS_FOLLOW_SLEEP_PID=$_dlf_sleep
         wait "$_dlf_sleep" 2>/dev/null || true
+        LOGS_FOLLOW_SLEEP_PID=""
     done
 }
 
@@ -1812,13 +1827,16 @@ do_watchdog_status() {
 set_setting() {
     _ss_key=$1
     _ss_val=$2
-    _ss_tmp="$SETTINGS.tmp.$$"
     _ss_dir="${SETTINGS%/*}"
     if [ "$_ss_dir" = "$SETTINGS" ]; then
         _ss_dir="."
     fi
     mkdir -p "$_ss_dir" 2>/dev/null || {
         echo "psiphon: cannot create settings directory $_ss_dir" >&2
+        return 1
+    }
+    _ss_tmp=$(umask 077; mktemp "${SETTINGS}.tmp.XXXXXX" 2>/dev/null) || {
+        echo "psiphon: cannot create temporary settings file" >&2
         return 1
     }
     if [ -r "$SETTINGS" ]; then
@@ -3109,12 +3127,22 @@ cleanup_cli() {
         rm -f "$REPORT_TMP" 2>/dev/null || true
     fi
     REPORT_TMP=""
+    if [ -n "$SPEEDTEST_CURL_PID" ]; then
+        kill -TERM "$SPEEDTEST_CURL_PID" 2>/dev/null || true
+        wait "$SPEEDTEST_CURL_PID" 2>/dev/null || true
+        SPEEDTEST_CURL_PID=""
+    fi
     if [ -n "$SPEEDTEST_TMP_DIR" ] && [ -d "$SPEEDTEST_TMP_DIR" ]; then
         rm -rf "$SPEEDTEST_TMP_DIR" 2>/dev/null || true
     fi
     SPEEDTEST_TMP_DIR=""
-    if [ -n "$LOGS_FOLLOW_TMP" ]; then
-        rm -f "$LOGS_FOLLOW_TMP" "$LOGS_FOLLOW_TMP.now" 2>/dev/null || true
+    if [ -n "$LOGS_FOLLOW_SLEEP_PID" ]; then
+        kill -TERM "$LOGS_FOLLOW_SLEEP_PID" 2>/dev/null || true
+        wait "$LOGS_FOLLOW_SLEEP_PID" 2>/dev/null || true
+        LOGS_FOLLOW_SLEEP_PID=""
+    fi
+    if [ -n "$LOGS_FOLLOW_TMP" ] && [ -d "$LOGS_FOLLOW_TMP" ]; then
+        rm -rf "$LOGS_FOLLOW_TMP" 2>/dev/null || true
     fi
     LOGS_FOLLOW_TMP=""
     if [ -n "$UPDATE_TMP_DIR" ] && [ -d "$UPDATE_TMP_DIR" ]; then
@@ -3880,7 +3908,7 @@ config_effect_for() {
 
 config_schema_print() {
     _csp_row() {
-        _csp_v=$(printf '%s' "$2" | LC_ALL=C tr -d '\000-\010\013-\037\177')
+        _csp_v=$(printf '%s' "$2" | LC_ALL=C tr '\011\012\015' '   ' | LC_ALL=C tr -d '\000-\010\013-\037\177')
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$_csp_v" "$3" "$4" "$5" "$6"
     }
     config_effect_for SOCKS_PORT
@@ -4065,15 +4093,16 @@ do_config() {
         return 2
     fi
     require_root || return 1
+    ops_lock_acquire "config" || return 1
     load_settings 2>/dev/null || true
     if [ "$_cfg_key" = DENY_REGIONS ]; then
         _cfg_val=$(printf '%s' "$_cfg_val" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     fi
     if ! config_validate_setting "$_cfg_key" "$_cfg_val"; then
         echo "psiphon: $_cfg_key: $CONFIG_VALIDATION_ERROR" >&2
+        ops_lock_release
         return 2
     fi
-    ops_lock_acquire "config" || return 1
     set_setting "$_cfg_key" "$_cfg_val" || {
         echo "psiphon: failed to update $SETTINGS" >&2
         return 1
@@ -4131,7 +4160,11 @@ do_autostart() {
     load_settings 2>/dev/null || true
     case "$_au_cmd" in
         status)
-            printf 'enabled=%s\nmechanism=entware-rc.unslung\n' "${AUTOSTART_ENABLED:-1}"
+            _au_cur=1
+            case "${AUTOSTART_ENABLED:-1}" in
+                0) _au_cur=0 ;;
+            esac
+            printf 'enabled=%s\nmechanism=entware-rc.unslung\n' "$_au_cur"
             return 0 ;;
         on|off)
             require_root || return 1

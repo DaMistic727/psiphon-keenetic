@@ -47,7 +47,16 @@ We aim to acknowledge reports within 7 days.
 ## Known third-party advisories
 
 `govulncheck` against pinned upstream `psiphon-tunnel-core` v2.0.44 currently
-reports advisories in upstream Go modules (not in project shell code). They
-are documented in `V0.1.3_REPORT.md`; updating upstream is required when
-fixed releases are available. Release provenance and SHA-256 sums allow
-operators to verify the exact artifacts built from the pinned revision.
+reports 10 advisories with the upstream-pinned Go 1.26.10 toolchain: six in
+`github.com/pion/dtls/v3` (reachable through the inproxy/WebRTC path, inactive
+in the default SOCKS configuration), GO-2026-7051/7052 in `golang.org/x/net`
+(also affecting stdlib), and two stdlib-only `net/http` entries. With Go
+1.26.12 the two stdlib-only entries and stdlib parts of 7051/7052 are fixed,
+leaving 8 module advisories until dependencies are updated. All are
+documented in `V0.1.3_REPORT.md`, together with a separate GO/NO-GO and local
+build evidence for a minimal controlled patch (Go 1.26.12, `pion/dtls/v3`
+v3.1.14, `golang.org/x/net` v0.64.0; patched scan: no vulnerabilities).
+Upstream v2.0.44 remains pinned in this release; the patch requires separate
+review, and switching to unreleased `master` is a NO-GO. Release provenance
+and SHA-256 sums allow operators to verify the exact artifacts built from the
+pinned revision.

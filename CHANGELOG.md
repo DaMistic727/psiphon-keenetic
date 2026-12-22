@@ -2,7 +2,7 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
-## 0.1.3 — 2026-12-21
+## 0.1.3 — 2026-12-22
 
 Reliability, security and lifecycle release for v0.1.x. No router runtime
 dependencies were added; `GOMEMLIMIT=64MiB`, `GOGC=50`, the single-tunnel
@@ -13,10 +13,18 @@ model and the existing CLI/config formats are preserved.
 - Unified operation lock for install/update/uninstall/start/stop/restart/
   rotate/region/watchdog changes with atomic metadata, stale-lock recovery,
   PID-reuse protection and re-entry through the inherited lock token.
+  Fixed-lock inspection/reaping/publication is serialized through a
+  per-participant bakery gate, and the watchdog check lock is published as an
+  atomic symlink with PID/start/op metadata; concurrent recovery or a paused
+  stale check cannot delete a live lock.
 - Transactional update/rollback:
   - one previous working version is kept next to the active version;
   - `.transaction` phases (`prepared`/`activating`/`committed`) with `sync`;
   - unfinished transactions are recovered by the installer, CLI and init;
+  - non-update reinstalls with explicit config flags snapshot the previous
+    settings in `$LIB_DIR/.settings.prev` before the transaction; recovery
+    restores the snapshot, and failed snapshot/backup restoration is reported
+    as a recovery failure without deleting the transaction;
   - automatic rollback when activation/verification fails;
   - manual `psiphon rollback`;
   - stopped services remain stopped after successful or failed updates and
@@ -78,9 +86,14 @@ model and the existing CLI/config formats are preserved.
 
 ### Known issues
 
-- Upstream `psiphon-tunnel-core` v2.0.44 dependencies currently report Go
-  vulnerability advisories via `govulncheck`; they are recorded in
-  `V0.1.3_REPORT.md` and tracked as an upstream update item.
+- Upstream `psiphon-tunnel-core` v2.0.44 currently reports Go vulnerability
+  advisories via `govulncheck`: 10 entries with its pinned Go 1.26.10
+  toolchain (6 in `pion/dtls/v3`, 2 in `golang.org/x/net` also affecting
+  stdlib, plus 2 stdlib-only `net/http` entries); 8 module advisories remain
+  with Go 1.26.12. They are recorded in `V0.1.3_REPORT.md` together with
+  evaluated build evidence for a controlled minimal dependency/toolchain
+  patch. Upstream v2.0.44 remains pinned; the patch requires a separate
+  reviewed change.
 
 ## 0.1.2
 

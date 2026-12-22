@@ -167,23 +167,22 @@ ui_sanitize() {
     printf '%s' "$_uis_in" | ui_sanitize_stream
 }
 
-# Prints visible display width. ASCII fast path avoids any fork.
+# Prints visible display width. Printable-ASCII fast path avoids any fork;
+# anything else (UTF-8 multibyte, combining marks, controls) uses LC_ALL=C awk.
 ui_width() {
     _uiw_in=${1:-}
     if [ -z "$_uiw_in" ]; then
         printf '0'
         return 0
     fi
-    if [ "$UI_MB_LOCALE" != 1 ]; then
-        case "$_uiw_in" in
-            *[![:print:]]*)
-                ;;
-            *)
-                printf '%s' "${#_uiw_in}"
-                return 0
-                ;;
-        esac
-    fi
+    case "$_uiw_in" in
+        *[!\ -~]*)
+            ;;
+        *)
+            printf '%s' "${#_uiw_in}"
+            return 0
+            ;;
+    esac
     printf '%s' "$_uiw_in" | LC_ALL=C awk '
         BEGIN {
             for (i = 1; i < 256; i++) ORD[sprintf("%c", i)] = i
@@ -286,18 +285,15 @@ ui_truncate() {
     if [ "$_uit_w" -le 0 ]; then
         return 0
     fi
-    if [ "$UI_MB_LOCALE" != 1 ]; then
-        case "$_uit_in" in
-            *[![:print:]]*)
-                ;;
-            *)
-                if [ "${#_uit_in}" -le "$_uit_w" ]; then
-                    printf '%s' "$_uit_in"
-                    return 0
-                fi
-                ;;
-        esac
-    fi
+    case "$_uit_in" in
+        *[!\ -~]*) ;;
+        *)
+            if [ "${#_uit_in}" -le "$_uit_w" ]; then
+                printf '%s' "$_uit_in"
+                return 0
+            fi
+            ;;
+    esac
     UI_TRUNC_TEXT=$_uit_in UI_TRUNC_WIDTH=$_uit_w UI_TRUNC_ELLIPSIS=$_uit_e LC_ALL=C awk '
         BEGIN {
             for (i = 1; i < 256; i++) ORD[sprintf("%c", i)] = i

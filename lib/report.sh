@@ -141,6 +141,8 @@ report_emit_section() {
 
 # Exact no-clobber publication (no directory interpretation): `link` fails
 # with EEXIST for an existing file, directory or symlink and never follows it.
+# Fail closed if neither `link` nor `ln -T` is available: plain ln may create
+# the link inside a destination directory.
 report_publish_link() {
     _rpl_src=$1
     _rpl_dst=$2
@@ -148,13 +150,22 @@ report_publish_link() {
         link "$_rpl_src" "$_rpl_dst" 2>/dev/null
         return $?
     fi
-    if ln -T "$_rpl_src" "$_rpl_dst" 2>/dev/null; then
+    ln -T "$_rpl_src" "$_rpl_dst" 2>/dev/null
+}
+
+# Removes only our regular, non-symlink temporary file if a directory race
+# moved it inside the destination directory. Returns 0 when dst is a real
+# directory (publication must be treated as failed).
+_report_force_cleanup_nested() {
+    _rfc_dst=$1
+    _rfc_base=$2
+    if [ -d "$_rfc_dst" ] && [ ! -L "$_rfc_dst" ]; then
+        if [ -f "$_rfc_dst/$_rfc_base" ] && [ ! -L "$_rfc_dst/$_rfc_base" ]; then
+            rm -f "$_rfc_dst/$_rfc_base" 2>/dev/null || true
+        fi
         return 0
     fi
-    if [ -e "$_rpl_dst" ] || [ -L "$_rpl_dst" ]; then
-        return 1
-    fi
-    ln "$_rpl_src" "$_rpl_dst" 2>/dev/null
+    return 1
 }
 
 # Atomic exact-path replacement for --force. BusyBox/GNU `mv -T` never moves
@@ -167,7 +178,11 @@ report_publish_force() {
     _rpf_out=$(mv -f -T "$_rpf_src" "$_rpf_dst" 2>&1)
     _rpf_rc=$?
     if [ "$_rpf_rc" = 0 ]; then
-        return 0
+        if [ -f "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
+            return 0
+        fi
+        _report_force_cleanup_nested "$_rpf_dst" "$_rpf_base" || true
+        return 1
     fi
     case "$_rpf_out" in
         *"illegal option"*|*"unrecognized option"*|*"invalid option"*|*"unknown option"*)
@@ -177,10 +192,7 @@ report_publish_force() {
             if ! mv -f -h "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
                 return 1
             fi
-            if [ -d "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
-                if [ -f "$_rpf_dst/$_rpf_base" ] && [ ! -L "$_rpf_dst/$_rpf_base" ]; then
-                    rm -f "$_rpf_dst/$_rpf_base" 2>/dev/null || true
-                fi
+            if _report_force_cleanup_nested "$_rpf_dst" "$_rpf_base"; then
                 return 1
             fi
             if [ ! -f "$_rpf_dst" ] || [ -L "$_rpf_dst" ]; then
@@ -191,12 +203,20 @@ report_publish_force() {
     esac
     if [ -L "$_rpf_dst" ] && [ -d "$_rpf_dst" ]; then
         if ln -f -T "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
-            rm -f "$_rpf_src" 2>/dev/null || true
-            return 0
+            if [ -f "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
+                rm -f "$_rpf_src" 2>/dev/null || true
+                return 0
+            fi
+            _report_force_cleanup_nested "$_rpf_dst" "$_rpf_base" || true
+            return 1
         fi
         if ln -f -h "$_rpf_src" "$_rpf_dst" 2>/dev/null; then
-            rm -f "$_rpf_src" 2>/dev/null || true
-            return 0
+            if [ -f "$_rpf_dst" ] && [ ! -L "$_rpf_dst" ]; then
+                rm -f "$_rpf_src" 2>/dev/null || true
+                return 0
+            fi
+            _report_force_cleanup_nested "$_rpf_dst" "$_rpf_base" || true
+            return 1
         fi
     fi
     return 1

@@ -725,4 +725,112 @@ for _rlf in "$_rep_tdir"/report-toctou-*.txt.tmp.*; do
 done
 assert_eq "report TOCTOU cases leave no temporary files" "" "$_rep_left"
 
+printf '\n--- report publication fail-closed fallback guarantees ---\n'
+# Without `link`, a failing `ln -T` must not fall back to plain ln.
+_rep_nolink="$ROOT/report-nolink"
+mkdir -p "$_rep_nolink"
+cat > "$_rep_nolink/ln" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$REPORT_LN_LOG"
+exit 1
+EOF
+chmod 755 "$_rep_nolink/ln"
+_rep_lsrc="$ROOT/report-link-src"
+_rep_ldst="$ROOT/report-link-dst"
+printf 'link-src\n' > "$_rep_lsrc"
+rm -f "$_rep_ldst" "$ROOT/report-ln.log"
+_rep_lrc=0
+PATH="$_rep_nolink" REPORT_LN_LOG="$ROOT/report-ln.log" \
+    "$TEST_SHELL_BIN" -c '. "$1"; report_publish_link "$2" "$3"' \
+    _ "$REPO_DIR/lib/report.sh" "$_rep_lsrc" "$_rep_ldst" >/dev/null 2>&1 || _rep_lrc=$?
+assert_eq "report_publish_link fails closed without link or ln -T" "1" "$_rep_lrc"
+if [ ! -e "$_rep_ldst" ] && [ ! -L "$_rep_ldst" ]; then
+    pass "report_publish_link fail-closed leaves destination absent"
+else
+    fail "report_publish_link fail-closed leaves destination absent"
+fi
+_rep_ln_calls=$(wc -l < "$ROOT/report-ln.log" 2>/dev/null | tr -d ' ')
+assert_eq "report_publish_link invokes ln only once" "1" "$_rep_ln_calls"
+assert_file_contains "report_publish_link only attempts ln -T" "$ROOT/report-ln.log" "-T $_rep_lsrc $_rep_ldst"
+if grep -F -x -q "$_rep_lsrc $_rep_ldst" "$ROOT/report-ln.log" 2>/dev/null; then
+    fail "report_publish_link never falls back to plain ln"
+else
+    pass "report_publish_link never falls back to plain ln"
+fi
+
+# Simulated BSD mv: rejects -T, optionally fails -h, or simulates the
+# destination-directory race while "supporting" -h.
+_rep_mvwrap="$ROOT/report-mvwrap"
+mkdir -p "$_rep_mvwrap"
+_rep_real_mv=$(command -v mv)
+_rep_real_rm=$(command -v rm)
+_rep_real_mkdir=$(command -v mkdir)
+cat > "$_rep_mvwrap/mv" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$REPORT_MV_LOG"
+case "\$1:\$2" in
+    -f:-T)
+        printf 'mv: illegal option -- T\n' >&2
+        exit 64
+        ;;
+    -f:-h)
+        if [ "\${REPORT_MV_RACE_DIR:-0}" = 1 ]; then
+            "$_rep_real_rm" -rf "\$4" 2>/dev/null || true
+            "$_rep_real_mkdir" "\$4" || exit 1
+            "$_rep_real_mv" "\$3" "\$4/" || exit 1
+            exit 0
+        fi
+        exit 1
+        ;;
+    *)
+        printf 'UNSAFE %s\n' "\$*" >> "\$REPORT_MV_LOG"
+        exit 99
+        ;;
+esac
+EOF
+chmod 755 "$_rep_mvwrap/mv"
+_rep_msrc="$ROOT/report-mv-src"
+_rep_mdst="$ROOT/report-mv-dst"
+printf 'mv-src\n' > "$_rep_msrc"
+rm -f "$_rep_mdst" "$ROOT/report-mv.log"
+_rep_mrc=0
+PATH="$_rep_mvwrap:$PATH" REPORT_MV_LOG="$ROOT/report-mv.log" REPORT_MV_RACE_DIR=0 \
+    "$TEST_SHELL_BIN" -c '. "$1"; report_publish_force "$2" "$3"' \
+    _ "$REPO_DIR/lib/report.sh" "$_rep_msrc" "$_rep_mdst" >/dev/null 2>&1 || _rep_mrc=$?
+assert_eq "report_publish_force fails closed when -T/-h unavailable" "1" "$_rep_mrc"
+if [ -f "$_rep_msrc" ] && [ ! -e "$_rep_mdst" ] && [ ! -L "$_rep_mdst" ]; then
+    pass "report_publish_force fail-closed leaves source intact and destination absent"
+else
+    fail "report_publish_force fail-closed leaves source intact and destination absent"
+fi
+if grep -F -q 'UNSAFE ' "$ROOT/report-mv.log" 2>/dev/null; then
+    fail "report_publish_force never invokes plain mv"
+else
+    pass "report_publish_force never invokes plain mv"
+fi
+_rep_mv_calls=$(wc -l < "$ROOT/report-mv.log" 2>/dev/null | tr -d ' ')
+assert_eq "report_publish_force only tries -T then -h" "2" "$_rep_mv_calls"
+
+# BSD fallback: a directory swapped mid-race must be rejected and the nested
+# temporary file removed; no successful publication may be reported.
+_rep_rsrc="$ROOT/report-mv-race-src"
+_rep_rdst="$ROOT/report-mv-race-dst"
+printf 'race-src\n' > "$_rep_rsrc"
+rm -rf "$_rep_rdst" "$ROOT/report-mv-race.log"
+_rep_rrc=0
+PATH="$_rep_mvwrap:$PATH" REPORT_MV_LOG="$ROOT/report-mv-race.log" REPORT_MV_RACE_DIR=1 \
+    "$TEST_SHELL_BIN" -c '. "$1"; report_publish_force "$2" "$3"' \
+    _ "$REPO_DIR/lib/report.sh" "$_rep_rsrc" "$_rep_rdst" >/dev/null 2>&1 || _rep_rrc=$?
+assert_eq "report_publish_force BSD fallback rejects mid-race directory" "1" "$_rep_rrc"
+if [ -d "$_rep_rdst" ] && [ -z "$(ls -A "$_rep_rdst" 2>/dev/null)" ]; then
+    pass "report_publish_force BSD fallback removes nested temp and publishes nothing"
+else
+    fail "report_publish_force BSD fallback removes nested temp and publishes nothing"
+fi
+if grep -F -q 'UNSAFE ' "$ROOT/report-mv-race.log" 2>/dev/null; then
+    fail "BSD force fallback never invokes plain mv"
+else
+    pass "BSD force fallback never invokes plain mv"
+fi
+
 finish_tests

@@ -41,6 +41,13 @@ env:
   # commit SHA is still recorded and used for all build jobs.
   DEFAULT_UPSTREAM_TAG: v2.0.44
   DEFAULT_UPSTREAM_SHA: 97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21
+  # Verified downstream patch over the pinned v2.0.44 source tree (go.mod,
+  # go.sum and vendor only). The upstream tag/SHA above stay unchanged.
+  DOWNSTREAM_PATCH_FILE: patches/upstream-v2.0.44-security.patch
+  DOWNSTREAM_PATCH_SHA256: 81ded7494d73e06d75b7898a6c266ecfc712f0a09d4e61a39e0e1ef25db7367c
+  DOWNSTREAM_GO_VERSION: "1.26.12"
+  DOWNSTREAM_PION_DTLS_VERSION: v3.1.14
+  DOWNSTREAM_XNET_VERSION: v0.64.0
 
 concurrency:
   group: build-psiphon-${{ github.ref }}-${{ github.event_name }}
@@ -56,6 +63,10 @@ jobs:
       upstream_sha: ${{ steps.go.outputs.upstream_sha }}
       upstream_rev: ${{ steps.go.outputs.upstream_rev }}
       go_version: ${{ steps.go.outputs.go_version }}
+      downstream_patch_file: ${{ steps.go.outputs.downstream_patch_file }}
+      downstream_patch_sha256: ${{ steps.go.outputs.downstream_patch_sha256 }}
+      pion_dtls_version: ${{ steps.go.outputs.pion_dtls_version }}
+      xnet_version: ${{ steps.go.outputs.xnet_version }}
       build_date: ${{ steps.go.outputs.build_date }}
       source_date_epoch: ${{ steps.go.outputs.source_date_epoch }}
       package_version: ${{ steps.resolve.outputs.package_version }}
@@ -162,24 +173,45 @@ jobs:
           INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
           PINNED_UPSTREAM_TAG: ${{ env.DEFAULT_UPSTREAM_TAG }}
           PINNED_UPSTREAM_SHA: ${{ env.DEFAULT_UPSTREAM_SHA }}
+          DOWNSTREAM_PATCH_FILE: ${{ env.DOWNSTREAM_PATCH_FILE }}
+          DOWNSTREAM_PATCH_SHA256: ${{ env.DOWNSTREAM_PATCH_SHA256 }}
+          DOWNSTREAM_GO_VERSION: ${{ env.DOWNSTREAM_GO_VERSION }}
+          DOWNSTREAM_PION_DTLS_VERSION: ${{ env.DOWNSTREAM_PION_DTLS_VERSION }}
+          DOWNSTREAM_XNET_VERSION: ${{ env.DOWNSTREAM_XNET_VERSION }}
         run: |
           set -eu
-          go_version="$(awk '
+          upstream_go_version="$(awk '
             $1 == "toolchain" && $2 ~ /^go[0-9]/ { tc = $2; sub(/^go/, "", tc) }
             $1 == "go" && $2 ~ /^[0-9]/ { gv = $2 }
             END { if (tc != "") print tc; else print gv }
           ' upstream/go.mod)"
-          if [ -z "$go_version" ]; then
+          if [ -z "$upstream_go_version" ]; then
             echo "::error::Could not determine Go version from upstream/go.mod" >&2
             cat upstream/go.mod >&2
             exit 1
           fi
-          case "$go_version" in
+          case "$upstream_go_version" in
             *[!0-9.]*|"")
-              echo "::error::Invalid Go version '$go_version' from upstream/go.mod" >&2
+              echo "::error::Invalid Go version '$upstream_go_version' from upstream/go.mod" >&2
               exit 1
               ;;
           esac
+          go_version="$DOWNSTREAM_GO_VERSION"
+          case "$go_version" in
+            *[!0-9.]*|"")
+              echo "::error::Invalid downstream Go version '$go_version'" >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -f "project/$DOWNSTREAM_PATCH_FILE" ]; then
+            echo "::error::Downstream patch file is missing: project/$DOWNSTREAM_PATCH_FILE" >&2
+            exit 1
+          fi
+          actual_patch_sha256="$(sha256sum "project/$DOWNSTREAM_PATCH_FILE" | awk '{print $1}')"
+          if [ "$actual_patch_sha256" != "$DOWNSTREAM_PATCH_SHA256" ]; then
+            echo "::error::Downstream patch checksum mismatch: got ${actual_patch_sha256}, expected ${DOWNSTREAM_PATCH_SHA256}" >&2
+            exit 1
+          fi
           upstream_sha="$(git -C upstream rev-parse HEAD)"
           case "$upstream_sha" in
             *[!0-9a-f]*|"")
@@ -191,17 +223,24 @@ jobs:
             echo "::error::Upstream SHA '$upstream_sha' is not a full 40-character commit SHA" >&2
             exit 1
           fi
-          if [ -z "${INPUT_UPSTREAM_TAG:-}" ] && [ "$upstream_sha" != "$PINNED_UPSTREAM_SHA" ]; then
-            echo "::error::Pinned upstream tag ${PINNED_UPSTREAM_TAG} resolved to ${upstream_sha}, expected ${PINNED_UPSTREAM_SHA}" >&2
+          if [ "$upstream_sha" != "$PINNED_UPSTREAM_SHA" ]; then
+            echo "::error::Pinned upstream tag ${PINNED_UPSTREAM_TAG} resolved to ${upstream_sha}, expected ${PINNED_UPSTREAM_SHA}; the downstream patch is verified only against this pinned revision" >&2
             exit 1
           fi
           source_date_epoch="$(git -C upstream show -s --format=%ct HEAD)"
           build_date="$(date -u -d "@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Upstream Go version: ${upstream_go_version} (overridden by verified downstream patch)"
           echo "Go version: ${go_version}"
           echo "Upstream revision: ${upstream_sha}"
+          echo "Downstream patch: ${DOWNSTREAM_PATCH_FILE} (${DOWNSTREAM_PATCH_SHA256})"
           echo "Build date: ${build_date} (source_date_epoch=${source_date_epoch})"
           {
             echo "go_version=${go_version}"
+            echo "upstream_go_version=${upstream_go_version}"
+            echo "downstream_patch_file=${DOWNSTREAM_PATCH_FILE}"
+            echo "downstream_patch_sha256=${DOWNSTREAM_PATCH_SHA256}"
+            echo "pion_dtls_version=${DOWNSTREAM_PION_DTLS_VERSION}"
+            echo "xnet_version=${DOWNSTREAM_XNET_VERSION}"
             echo "upstream_sha=${upstream_sha}"
             echo "upstream_rev=${upstream_sha}"
             echo "source_date_epoch=${source_date_epoch}"
@@ -216,6 +255,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout project
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: project
+          fetch-depth: 1
+
       - name: Checkout pinned psiphon-tunnel-core
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -230,9 +275,23 @@ jobs:
           go-version: ${{ needs.resolve.outputs.go_version }}
           cache: false
 
-      - name: Run govulncheck on upstream ConsoleClient
+      - name: Verify and apply downstream security patch
+        env:
+          DOWNSTREAM_PATCH_FILE: ${{ needs.resolve.outputs.downstream_patch_file }}
+          DOWNSTREAM_PATCH_SHA256: ${{ needs.resolve.outputs.downstream_patch_sha256 }}
         run: |
           set -eu
+          actual="$(sha256sum "project/$DOWNSTREAM_PATCH_FILE" | awk '{print $1}')"
+          if [ "$actual" != "$DOWNSTREAM_PATCH_SHA256" ]; then
+            echo "::error::Downstream patch checksum mismatch: got ${actual}, expected ${DOWNSTREAM_PATCH_SHA256}" >&2
+            exit 1
+          fi
+          sh project/scripts/apply-upstream-patch.sh upstream project
+
+      - name: Run govulncheck on patched ConsoleClient
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
           go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           cd upstream/ConsoleClient
           report="${RUNNER_TEMP}/govulncheck.txt"
@@ -241,19 +300,13 @@ jobs:
           rc=$?
           set -e
           cat "$report"
-          if [ "$rc" -eq 0 ]; then
+          if [ "$rc" -eq 0 ] && grep -Fq "No vulnerabilities found" "$report"; then
             echo "govulncheck: no known vulnerabilities in reachable symbols"
             exit 0
           fi
           if [ "$rc" -eq 3 ]; then
-            echo "::warning::govulncheck reported advisories in pinned upstream Go dependencies; recorded in V0.1.3_REPORT.md"
-            {
-              echo "### govulncheck advisory audit"
-              echo ""
-              echo "Pinned upstream psiphon-tunnel-core v2.0.44 reports Go module advisories (exit code 3)."
-              echo "See the job log and V0.1.3_REPORT.md; update upstream when fixed releases are available."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error::govulncheck reported reachable vulnerabilities after the downstream patch" >&2
+            exit 3
           fi
           echo "::error::govulncheck failed to run correctly (rc=$rc)" >&2
           exit "$rc"
@@ -287,6 +340,12 @@ jobs:
             gomips: softfloat
 
     steps:
+      - name: Checkout project
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: project
+          fetch-depth: 1
+
       - name: Checkout psiphon-tunnel-core
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -294,6 +353,19 @@ jobs:
           ref: ${{ needs.resolve.outputs.upstream_sha }}
           path: upstream
           fetch-depth: 1
+
+      - name: Verify and apply downstream security patch
+        env:
+          DOWNSTREAM_PATCH_FILE: ${{ needs.resolve.outputs.downstream_patch_file }}
+          DOWNSTREAM_PATCH_SHA256: ${{ needs.resolve.outputs.downstream_patch_sha256 }}
+        run: |
+          set -eu
+          actual="$(sha256sum "project/$DOWNSTREAM_PATCH_FILE" | awk '{print $1}')"
+          if [ "$actual" != "$DOWNSTREAM_PATCH_SHA256" ]; then
+            echo "::error::Downstream patch checksum mismatch: got ${actual}, expected ${DOWNSTREAM_PATCH_SHA256}" >&2
+            exit 1
+          fi
+          sh project/scripts/apply-upstream-patch.sh upstream project
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -309,6 +381,9 @@ jobs:
           TARGET_GOARM: ${{ matrix.goarm }}
           TARGET_GOMIPS: ${{ matrix.gomips }}
           UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          EXPECTED_GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+          PION_DTLS_VERSION: ${{ needs.resolve.outputs.pion_dtls_version }}
+          XNET_VERSION: ${{ needs.resolve.outputs.xnet_version }}
           BUILD_DATE: ${{ needs.resolve.outputs.build_date }}
           SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         run: |
@@ -331,6 +406,11 @@ jobs:
 
           build_date="$BUILD_DATE"
           go_version="$(go env GOVERSION)"
+          expected_go_version="go${EXPECTED_GO_VERSION}"
+          if [ "$go_version" != "$expected_go_version" ]; then
+            echo "::error::Expected Go toolchain ${expected_go_version}, got ${go_version}" >&2
+            exit 1
+          fi
           upstream_rev="$UPSTREAM_SHA"
           ldflags="-s -w -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildDate=${build_date} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRepo=https://github.com/Psiphon-Labs/psiphon-tunnel-core.git -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRev=${upstream_rev} -X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.goVersion=${go_version}"
 
@@ -338,13 +418,30 @@ jobs:
           out="$GITHUB_WORKSPACE/dist/psiphon-tunnel-core-linux-${ARCH}"
           cd upstream/ConsoleClient
 
-          set -- -trimpath -tags netgo -buildvcs=false -ldflags "$ldflags" -o "$out"
+          set -- -trimpath -tags netgo -buildvcs=false -ldflags "$ldflags"
+          repro="${out}.repro"
           if [ -d ../vendor ]; then
-            go build -mod=vendor "$@"
+            go build -mod=vendor "$@" -o "$out" .
+            go build -mod=vendor "$@" -o "$repro" .
           else
             echo "Upstream tag has no vendor directory; using module cache" >&2
             go mod download
-            go build "$@"
+            go build "$@" -o "$out" .
+            go build "$@" -o "$repro" .
+          fi
+          if ! cmp -s "$out" "$repro"; then
+            echo "::error::Non-reproducible binary build for ${ARCH}" >&2
+            exit 1
+          fi
+          rm -f "$repro"
+
+          module_info="$(go version -m "$out")"
+          printf '%s\n' "$module_info" | head -n 20
+          if ! printf '%s\n' "$module_info" | grep -F "$expected_go_version" >/dev/null || \
+             ! printf '%s\n' "$module_info" | grep -F "github.com/pion/dtls/v3" | grep -F "$PION_DTLS_VERSION" >/dev/null || \
+             ! printf '%s\n' "$module_info" | grep -F "golang.org/x/net" | grep -F "$XNET_VERSION" >/dev/null; then
+            echo "::error::Built binary does not embed expected patched toolchain/dependencies" >&2
+            exit 1
           fi
 
           chmod 755 "$out"
@@ -425,6 +522,10 @@ jobs:
           UPSTREAM_REV: ${{ needs.resolve.outputs.upstream_rev }}
           UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
           GO_VERSION: ${{ needs.resolve.outputs.go_version }}
+          DOWNSTREAM_PATCH_FILE: ${{ needs.resolve.outputs.downstream_patch_file }}
+          DOWNSTREAM_PATCH_SHA256: ${{ needs.resolve.outputs.downstream_patch_sha256 }}
+          PION_DTLS_VERSION: ${{ needs.resolve.outputs.pion_dtls_version }}
+          XNET_VERSION: ${{ needs.resolve.outputs.xnet_version }}
           BUILD_DATE: ${{ needs.resolve.outputs.build_date }}
           SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         run: |
@@ -451,12 +552,23 @@ jobs:
             fi
           done
 
-          for val in "$PACKAGE_VERSION" "$UPSTREAM_TAG" "$UPSTREAM_REV" "$UPSTREAM_SHA" "$GO_VERSION" "$BUILD_DATE" "$SOURCE_DATE_EPOCH"; do
+          for val in "$PACKAGE_VERSION" "$UPSTREAM_TAG" "$UPSTREAM_REV" "$UPSTREAM_SHA" "$GO_VERSION" \
+            "$DOWNSTREAM_PATCH_FILE" "$DOWNSTREAM_PATCH_SHA256" "$PION_DTLS_VERSION" "$XNET_VERSION" \
+            "$BUILD_DATE" "$SOURCE_DATE_EPOCH"; do
             if [ -z "$val" ]; then
               echo "::error::Missing resolved build metadata" >&2
               exit 1
             fi
           done
+          if [ ! -f "project/$DOWNSTREAM_PATCH_FILE" ]; then
+            echo "::error::Downstream patch file missing from project checkout" >&2
+            exit 1
+          fi
+          actual_patch_sha256="$(sha256sum "project/$DOWNSTREAM_PATCH_FILE" | awk '{print $1}')"
+          if [ "$actual_patch_sha256" != "$DOWNSTREAM_PATCH_SHA256" ]; then
+            echo "::error::Downstream patch checksum mismatch in package job" >&2
+            exit 1
+          fi
 
           build_date="$BUILD_DATE"
           rm -rf build dist
@@ -496,6 +608,10 @@ jobs:
           UPSTREAM_REV=${UPSTREAM_REV}
           ARCH=${arch}
           GO_VERSION=${GO_VERSION}
+          DOWNSTREAM_PATCH_FILE=${DOWNSTREAM_PATCH_FILE}
+          DOWNSTREAM_PATCH_SHA256=${DOWNSTREAM_PATCH_SHA256}
+          PION_DTLS_V3=${PION_DTLS_VERSION}
+          GOLANG_X_NET=${XNET_VERSION}
           BUILD_DATE=${build_date}
           SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
           EOF
@@ -598,7 +714,7 @@ jobs:
       - name: POSIX dash syntax check
         run: |
           set -eu
-          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
+          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* scripts/*.sh tests/*.sh; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing shell script: $f" >&2
               exit 1
@@ -609,7 +725,7 @@ jobs:
       - name: Shellcheck production and test scripts
         run: |
           set -eu
-          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* tests/*.sh; do
+          for f in install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/* scripts/*.sh tests/*.sh; do
             if [ ! -f "$f" ]; then
               echo "::error::Missing shell script: $f" >&2
               exit 1
@@ -713,6 +829,8 @@ jobs:
           PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
           UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
           UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          DOWNSTREAM_PATCH_FILE: ${{ needs.resolve.outputs.downstream_patch_file }}
+          DOWNSTREAM_PATCH_SHA256: ${{ needs.resolve.outputs.downstream_patch_sha256 }}
         run: |
           set -eu
           tag="v${PACKAGE_VERSION}"
@@ -728,6 +846,7 @@ jobs:
           notes="Psiphon for Keenetic ${PACKAGE_VERSION}
 
           Upstream psiphon-tunnel-core: ${UPSTREAM_TAG} (${UPSTREAM_SHA})
+          Downstream security patch: ${DOWNSTREAM_PATCH_FILE} (sha256 ${DOWNSTREAM_PATCH_SHA256})
           Assets: static archives for aarch64, armv7, mipsel and mips, install.sh, uninstall.sh, VERSION and SHA256SUMS.
           Build provenance attestations are available via GitHub artifact attestations."
 

@@ -61,17 +61,26 @@ model and the existing CLI/config formats are preserved.
   running, 1 stopped) are unchanged.
 - Process scanning uses exact argv paths and one-pass project matching.
 - CI pins upstream to `v2.0.44` (`97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21`),
-  pins all GitHub Actions to full commit SHAs, builds reproducible archives
-  with a deterministic manifest (`UPSTREAM_SHA`, `GO_VERSION`, `BUILD_DATE`,
-  `SOURCE_DATE_EPOCH`), adds `govulncheck` advisory audit and provenance
-  attestations, and never overwrites existing release assets.
+  pins all GitHub Actions to full commit SHAs, applies the verified
+  downstream dependency/toolchain patch (`patches/upstream-v2.0.44-security.patch`),
+  builds reproducible archives (binary rebuild comparison plus deterministic
+  manifest with `UPSTREAM_SHA`, `GO_VERSION`, downstream patch SHA,
+  `PION_DTLS_V3`, `GOLANG_X_NET`, `BUILD_DATE`, `SOURCE_DATE_EPOCH`),
+  requires a clean `govulncheck` result and provenance attestations, and
+  never overwrites existing release assets.
 
 ### Security
 
 - `PSIPHON_LOCK_HELD` is validated against the live lock token instead of a
   spoofable `1` flag.
 - No TLS verification bypass was added to installer/update paths.
-- Added `SECURITY.md` and issue templates, including a router bug-report form.
+- Applied a verified downstream security patch over pinned upstream
+  `psiphon-tunnel-core v2.0.44` (upstream SHA unchanged): Go `1.26.12`,
+  `github.com/pion/dtls/v3 v3.1.14`, `golang.org/x/net v0.64.0` and the
+  minimal MVS closure, with vendor/license checks, reproducible builds and
+  `govulncheck` reporting no vulnerabilities. No upstream `master` switch.
+- Added `SECURITY.md`, downstream patch provenance documentation and issue
+  templates, including a router bug-report form.
 
 ### Documentation
 
@@ -86,14 +95,12 @@ model and the existing CLI/config formats are preserved.
 
 ### Known issues
 
-- Upstream `psiphon-tunnel-core` v2.0.44 currently reports Go vulnerability
-  advisories via `govulncheck`: 10 entries with its pinned Go 1.26.10
-  toolchain (6 in `pion/dtls/v3`, 2 in `golang.org/x/net` also affecting
-  stdlib, plus 2 stdlib-only `net/http` entries); 8 module advisories remain
-  with Go 1.26.12. They are recorded in `V0.1.3_REPORT.md` together with
-  evaluated build evidence for a controlled minimal dependency/toolchain
-  patch. Upstream v2.0.44 remains pinned; the patch requires a separate
-  reviewed change.
+- Upstream `psiphon-tunnel-core` remains pinned at `v2.0.44`; the security
+  fixes are carried as a verified downstream patch limited to `go.mod`,
+  `go.sum` and `vendor/**` (`patches/UPSTREAM_PATCH.md`). The patch must be
+  re-verified or rebased when moving to a newer upstream release. No
+  reachable vulnerabilities are reported by `govulncheck v1.1.4` on the
+  patched tree.
 
 ## 0.1.2
 

@@ -62,8 +62,63 @@ assert_file_contains "attestation skipped on pull_request" "$WF" \
     "if: github.event_name != 'pull_request'"
 assert_file_contains "security audit job present" "$WF" "Dependency vulnerability audit"
 assert_file_contains "govulncheck pinned version" "$WF" "govulncheck@v1.1.4"
+assert_file_contains "CI fails on remaining govulncheck vulnerabilities" "$WF" \
+    "govulncheck reported reachable vulnerabilities after the downstream patch"
+assert_file_not_contains "CI no longer downgrades govulncheck findings to warning" "$WF" \
+    "::warning::govulncheck reported"
 assert_file_contains "Alpine BusyBox ash tests present" "$WF" "ash tests/run-all.sh"
 assert_file_contains "dash syntax check present" "$WF" "dash -n"
+
+printf '\n--- downstream security patch pins and reproducibility controls ---\n'
+PATCH_FILE="$REPO_DIR/patches/upstream-v2.0.44-security.patch"
+PATCH_SHA_FILE="$PATCH_FILE.sha256"
+APPLY_SCRIPT="$REPO_DIR/scripts/apply-upstream-patch.sh"
+assert_file_exists "downstream patch present" "$PATCH_FILE"
+assert_file_exists "downstream patch checksum file present" "$PATCH_SHA_FILE"
+assert_file_exists "downstream patch applier present" "$APPLY_SCRIPT"
+assert_file_exists "downstream patch documentation present" "$REPO_DIR/patches/UPSTREAM_PATCH.md"
+_patch_sha=""
+if command -v sha256sum >/dev/null 2>&1; then
+    _patch_sha=$(sha256sum "$PATCH_FILE" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    _patch_sha=$(shasum -a 256 "$PATCH_FILE" | awk '{print $1}')
+elif command -v openssl >/dev/null 2>&1; then
+    _patch_sha=$(openssl dgst -sha256 "$PATCH_FILE" | awk '{print $NF}')
+fi
+assert_eq "downstream patch checksum is computable" 64 "${#_patch_sha}"
+assert_file_contains "patch checksum file matches actual patch" "$PATCH_SHA_FILE" "$_patch_sha"
+assert_file_contains "applier pins patch checksum" "$APPLY_SCRIPT" "$_patch_sha"
+assert_file_contains "workflow pins patch checksum" "$WF" "DOWNSTREAM_PATCH_SHA256: $_patch_sha"
+assert_file_contains "workflow pins downstream Go 1.26.12" "$WF" \
+    'DOWNSTREAM_GO_VERSION: "1.26.12"'
+assert_file_contains "workflow pins DTLS v3.1.14" "$WF" \
+    "DOWNSTREAM_PION_DTLS_VERSION: v3.1.14"
+assert_file_contains "workflow pins x/net v0.64.0" "$WF" \
+    "DOWNSTREAM_XNET_VERSION: v0.64.0"
+assert_file_contains "workflow applies verified downstream patch" "$WF" \
+    "scripts/apply-upstream-patch.sh upstream project"
+assert_file_contains "workflow checks built Go version" "$WF" "Expected Go toolchain"
+assert_file_contains "workflow enforces reproducible binaries" "$WF" \
+    "Non-reproducible binary build"
+assert_file_contains "workflow verifies embedded DTLS version" "$WF" \
+    "github.com/pion/dtls/v3"
+assert_file_contains "workflow verifies embedded x/net version" "$WF" \
+    "golang.org/x/net"
+assert_file_contains "MANIFEST records downstream patch file" "$WF" \
+    'DOWNSTREAM_PATCH_FILE=${DOWNSTREAM_PATCH_FILE}'
+assert_file_contains "MANIFEST records downstream patch SHA" "$WF" \
+    'DOWNSTREAM_PATCH_SHA256=${DOWNSTREAM_PATCH_SHA256}'
+assert_file_contains "MANIFEST records Pion DTLS version" "$WF" \
+    'PION_DTLS_V3=${PION_DTLS_VERSION}'
+assert_file_contains "MANIFEST records x/net version" "$WF" \
+    'GOLANG_X_NET=${XNET_VERSION}'
+assert_file_contains "patch upgrades toolchain" "$PATCH_FILE" "+toolchain go1.26.12"
+assert_file_contains "patch upgrades Pion DTLS" "$PATCH_FILE" \
+    "github.com/pion/dtls/v3 v3.1.14"
+assert_file_contains "patch upgrades x/net" "$PATCH_FILE" "golang.org/x/net v0.64.0"
+assert_file_contains "patch documentation keeps pinned upstream SHA" \
+    "$REPO_DIR/patches/UPSTREAM_PATCH.md" \
+    "97c7eb11de4e7f5ebb3cfe7ee4c823764ca6aa21"
 
 printf '\n--- TLS verification is never disabled in installer/update paths ---\n'
 _bad_tls=""

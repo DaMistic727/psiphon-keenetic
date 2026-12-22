@@ -13,6 +13,7 @@
 - **Логи с ограничением размера даже без watchdog:** supervisor ротирует `client.log`/`supervisor.log` по `LOG_MAX_KB`/`LOG_KEEP_KB`.
 - **Понятное состояние сервиса:** процесс supervisor, процесс клиента и готовность туннеля различаются; `psiphon status --json` отдаёт стабильный JSON для автоматизации.
 - **Обход DPI из коробки:** включены тактики Psiphon (`DisableTactics: false`) и полный набор протоколов.
+- **Проверяемые security-обновления зависимостей:** upstream `psiphon-tunnel-core` закреплён на `v2.0.44`, а минимальный downstream-патч зависимостей/Go toolchain воспроизводимо применяется в CI (`patches/UPSTREAM_PATCH.md`), проверяется `govulncheck` и попадает в manifest/provenance артефактов.
 
 ## Требования и архитектуры
 

@@ -1,0 +1,14 @@
+╭─ Select region ───────────────────────────╮
+│ Requested    Auto                         │
+│ Actual exit  NL · Netherlands             │
+│ Mode         Automatic                    │
+│ Confirmed    Not reported yet.            │
+│              Availability of a country    │
+│              cannot be confirmed.         │
+╰───────────────────────────────────────────╯
+
+  1  Automatic mode
+  c  Enter country code…
+  b  Back
+
+  ❯ Select action or type a country code: 

@@ -1,0 +1,22 @@
+╭─ Watchdog ────────────────────────────────╮
+│  1  Enabled            Enabled            │
+│  2  Mode               daemon             │
+│  3  Profile            lite               │
+│  4  Check interval     300 s              │
+│  5  Retry interval     60 s               │
+│  6  Startup grace      90 s               │
+│  7  Deny regions       RU BY IR SY CU K…  │
+│  8  Fail threshold     2                  │
+│  9  Bulk test size     0 MB (off)         │
+│ 10  Min throughput     800 KB/s           │
+│ 11  Google interval    3600 s             │
+│ 12  Rotate timeout     20 s               │
+│ 13  Ready timeout      90 s               │
+│ 14  Post-rotate poll   3 s                │
+│ 15  Max rotations/hour 6                  │
+│ 16  Max log size       256 KB             │
+│ 17  Kept log tail      128 KB             │
+│  b  Back                                  │
+╰───────────────────────────────────────────╯
+
+  ❯ Select setting: 

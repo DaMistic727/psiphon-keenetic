@@ -1,0 +1,10 @@
++- Memory settings -------------------------+
+| Memory limit 64MiB                        |
+| GOGC         50 (fixed)                   |
+| RSS          48.2 MiB                     |
++-------------------------------------------+
+
+  1  Memory limit (GOMEMLIMIT)     64MiB
+  b  Back
+
+  > Select setting: 

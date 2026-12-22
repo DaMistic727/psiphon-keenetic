@@ -1,0 +1,10 @@
+ Settings › Export configuration
+
+  1  SOCKS5 URI
+  2  HTTP proxy URI
+  3  sing-box outbound
+  4  Xray outbound
+  5  Save to file…
+  6  Back
+
+  ❯ Select format: 

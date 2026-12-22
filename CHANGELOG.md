@@ -2,6 +2,58 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.2.0 — 2026-12-22
+
+Minimal TUI/UX and backend UX release built on the v0.1.3 reliability
+baseline. No new daemon or runtime dependency was added; existing v0.1.x CLI
+and config contracts are preserved.
+
+### Added
+
+- Shared terminal formatting/UI module (`lib/ui.sh`, `lib/i18n.sh`): thin
+  Unicode frames, cyan titles, semantic colors, `NO_COLOR` (frames preserved),
+  plain/ASCII fallbacks for `TERM=dumb`/`PSIPHON_PLAIN`, locale-independent
+  UTF-8 width/truncation/wrapping and sanitization; embedded copies in
+  standalone `install.sh`/`uninstall.sh` stay in sync via `tools/sync-ui.sh`.
+- Interactive line-oriented TUI (`lib/tui.sh`): exactly five top-level
+  sections (Connection, Settings, Diagnostics, Update, Uninstall), safe
+  terminal restoration, alternate screen with `PSIPHON_TUI_ALTSCREEN=0`,
+  Ctrl+C/EOF/SIGTERM handling, Russian localization and golden/PTY coverage.
+- Backend UX extensions: `status --kv` (`docs/status-kv.md`), `config schema`
+  and `config set KEY VALUE [--apply]`, `autostart [status|on|off]`, `regions`
+  freshness/generation reporting, `export socks5|http|sing-box|xray`,
+  `logs --follow`, `update --check --json`, `version --json`,
+  `speedtest [--size MB] [--json]` over the local SOCKS5 listener only, and a
+  locally generated masked diagnostic `report`.
+- Autostart guard in `S99psiphon`/`AUTOSTART_ENABLED`: disabling boot start
+  keeps manual start, update, rollback and stopped/running state working.
+
+### Security and reliability
+
+- Numeric validation uses canonical unsigned decimals (no leading zeros such
+  as `08`/`010`, bounded length, range checks before arithmetic) across
+  `speedtest --size`, `config set`, TUI menu/region selection and watchdog
+  settings; invalid input fails cleanly without corrupting settings.
+- Diagnostic report masks quoted JSON token/password values as well as
+  headers/IP/MAC/`ClientAddress`; temp files use `mktemp`, publication is
+  exact-path without directory-symlink following or nested moves (BusyBox/GNU
+  `-T` with BSD fallback), preserves 0600 and `--force` semantics.
+- `DENY_REGIONS` can be cleared through CLI `config set DENY_REGIONS ""` and
+  through the TUI editor sentinel `clear` (also `none`/`-`), while blank input
+  still cancels editing.
+- `logs --follow` uses a private temporary directory and cleans up its sleep
+  helper; `speedtest` terminates in-flight curl and removes its temp directory
+  on SIGINT/SIGTERM, and JSON errors are single-line escaped.
+- TUI signal handling closes races before line reads and backend actions;
+  UTF-8 width/truncate fast paths accept only printable ASCII.
+
+### Tests and packaging
+
+- New suites for shared UI, TUI golden snapshots, PTY interaction, backend
+  extensions/lifecycle, numeric/DENY/report regressions and update/rollback
+  between v0.1.3 and v0.2.0; packaging and CI include `lib/*.sh` and
+  `tools/*.sh`.
+
 ## 0.1.3 — 2026-12-22
 
 Reliability, security and lifecycle release for v0.1.x. No router runtime

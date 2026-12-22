@@ -1,0 +1,24 @@
+ psiphon-keenetic                      v0.2.0
+
+╭─ Connection ──────────────────────────────╮
+│ Status       ? Unverified                 │
+│ Region       Auto                         │
+│ Exit IP      —                            │
+│ SOCKS5       127.0.0.1:10810              │
+│ Uptime       2m 00s                       │
+│ Action       Run Connection check (3)     │
+╰───────────────────────────────────────────╯
+╭─ System ──────────────────────────────────╮
+│ Memory RSS   48.2 MiB                     │
+│ Watchdog     ✓ Active                     │
+╰───────────────────────────────────────────╯
+
+  1  Connection
+  2  Settings
+  3  Diagnostics
+  4  Update
+  5  Uninstall
+
+  0  Exit
+
+  ❯ Select action: 

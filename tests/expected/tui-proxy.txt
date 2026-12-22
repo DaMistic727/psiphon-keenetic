@@ -1,0 +1,13 @@
+╭─ Proxy settings ──────────────────────────╮
+│ SOCKS5       127.0.0.1:10810              │
+│ HTTP proxy   Disabled                     │
+│ SSH window   32                           │
+╰───────────────────────────────────────────╯
+
+  1  SOCKS5 port             10810
+  2  HTTP proxy              Disabled
+  3  HTTP port               8080 (Disabled)
+  4  SSH channel window      32
+  b  Back
+
+  ❯ Select setting: 

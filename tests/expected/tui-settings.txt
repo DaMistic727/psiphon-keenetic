@@ -1,0 +1,10 @@
+ Settings
+
+  1  Proxy settings
+  2  Watchdog
+  3  Memory settings
+  4  Autostart
+  5  Export configuration
+  6  Back
+
+  ❯ Select action: 

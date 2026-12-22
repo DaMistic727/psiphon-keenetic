@@ -1,0 +1,13 @@
+╭─ Autostart ───────────────────────────────╮
+│ State        Disabled                     │
+│ Mechanism    Entware rc.unslung           │
+│ Applies      Next boot only               │
+│ Executable S99psiphon is started by       │
+│ /opt/etc/init.d/rc.unslung at boot.       │
+│ Manual start is always available.         │
+╰───────────────────────────────────────────╯
+
+  1  Enable autostart
+  2  Back
+
+  ❯ Select action: 

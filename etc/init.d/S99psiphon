@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2317  # return exits when sourced; exit is the direct fallback
 # /opt/etc/init.d/S99psiphon
 #
 # Entware init script for the native Psiphon client.
@@ -63,6 +64,38 @@ CLIENT_PID_FILE="$RUN_DIR/client.pid"
 ROTATE_REQ="$RUN_DIR/rotate.request"
 WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
 WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
+
+# Entware rc.unslung sources executable S* scripts at boot. When autostart is
+# disabled in settings.conf, skip only that boot-time start; manual invocations
+# (psiphon start or direct S99psiphon start) continue to work.
+init_autostart_enabled() {
+    _iae_val=1
+    [ -r "$SETTINGS" ] || { printf '1'; return 0; }
+    _iae_line=""
+    while IFS= read -r _iae_line || [ -n "$_iae_line" ]; do
+        _iae_line=${_iae_line%"$CR"}
+        case "$_iae_line" in
+            ''|'#'*) continue ;;
+            AUTOSTART_ENABLED=*) ;;
+            *) continue ;;
+        esac
+        _iae_v=${_iae_line#AUTOSTART_ENABLED=}
+        case "$_iae_v" in
+            \"*\") _iae_v=${_iae_v#\"}; _iae_v=${_iae_v%\"} ;;
+            \'*\') _iae_v=${_iae_v#\'}; _iae_v=${_iae_v%\'} ;;
+        esac
+        case "$_iae_v" in
+            0|1) _iae_val=$_iae_v ;;
+        esac
+    done < "$SETTINGS"
+    printf '%s' "$_iae_val"
+}
+
+if [ "${1:-}" = "start" ] && [ "${PSIPHON_MANUAL_START:-0}" != "1" ] && [ "${0##*/}" = "rc.unslung" ]; then
+    if [ "$(init_autostart_enabled)" = "0" ]; then
+        return 0 2>/dev/null || exit 0
+    fi
+fi
 
 read_pid() {
     _rp=""

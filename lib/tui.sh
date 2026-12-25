@@ -452,6 +452,9 @@ tui_kv_assign() {
         tunnel.exit_ip) TS_EXIT_IP=$_tka_val ;;
         tunnel.country) TS_COUNTRY=$_tka_val ;;
         tunnel.server_region) TS_SERVER_REGION=$_tka_val ;;
+        tunnel.pool_size) TS_TUNNEL_POOL_SIZE=$_tka_val ;;
+        tunnel.pool_degraded) TS_TUNNEL_POOL_DEGRADED=$_tka_val ;;
+        tunnel.pool_unique_ips) TS_TUNNEL_POOL_UNIQUE_IPS=$_tka_val ;;
         tunnel.generation) TS_GENERATION=$_tka_val ;;
         tunnel.age_sec) TS_TUNNEL_AGE=$_tka_val ;;
         tunnel.last_result) TS_TUNNEL_LAST_RESULT=$_tka_val ;;
@@ -503,6 +506,9 @@ tui_reset_status() {
     TS_EXIT_IP=""
     TS_COUNTRY=""
     TS_SERVER_REGION=""
+    TS_TUNNEL_POOL_SIZE="1"
+    TS_TUNNEL_POOL_DEGRADED="0"
+    TS_TUNNEL_POOL_UNIQUE_IPS="0"
     TS_GENERATION=""
     TS_TUNNEL_AGE=""
     TS_TUNNEL_LAST_RESULT=""
@@ -969,7 +975,15 @@ tui_draw_connection() {
         ui_t server_region; ui_card_row "$UI_MSG" "$TS_SERVER_REGION"
     fi
     if [ -n "$TS_ACTIVE_TUNNELS" ]; then
-        ui_t active_tunnels; ui_card_row "$UI_MSG" "$TS_ACTIVE_TUNNELS"
+        _tdc_at="$TS_ACTIVE_TUNNELS"
+        if tui_is_uint "${TS_TUNNEL_POOL_SIZE:-1}" && [ "${TS_TUNNEL_POOL_SIZE:-1}" -gt 1 ] 2>/dev/null; then
+            _tdc_at="${_tdc_at}/${TS_TUNNEL_POOL_SIZE}"
+            [ "${TS_TUNNEL_POOL_DEGRADED:-0}" = 1 ] && _tdc_at="${_tdc_at} (degraded)"
+            if tui_is_uint "${TS_TUNNEL_POOL_UNIQUE_IPS:-0}" && [ "${TS_TUNNEL_POOL_UNIQUE_IPS:-0}" -gt 0 ] 2>/dev/null; then
+                _tdc_at="${_tdc_at} ${TS_TUNNEL_POOL_UNIQUE_IPS}ip"
+            fi
+        fi
+        ui_t active_tunnels; ui_card_row "$UI_MSG" "$_tdc_at"
     fi
     if [ -n "$TS_REGION_POOL" ]; then
         _tdc_pool=$TS_REGION_POOL
@@ -2545,8 +2559,8 @@ tui_menu_settings() {
         esac
         tui_trim_input
         case "$TUI_INPUT" in
-            1) tui_settings_list_loop "SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW" proxy ;;
-            2) tui_settings_list_loop "WATCHDOG_ENABLED WATCHDOG_MODE WATCHDOG_PROFILE CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC DENY_REGIONS FAIL_THRESHOLD BULK_TEST_MB MIN_THROUGHPUT_KBPS GOOGLE_CHECK_INTERVAL_SEC ROTATE_TIMEOUT_SEC TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC MAX_ROTATIONS_PER_HOUR LOG_MAX_KB LOG_KEEP_KB" watchdog ;;
+            1) tui_settings_list_loop "SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW TUNNEL_POOL_SIZE" proxy ;;
+            2) tui_settings_list_loop "WATCHDOG_ENABLED WATCHDOG_MODE WATCHDOG_PROFILE POOL_PROBE_SAMPLES CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC DENY_REGIONS FAIL_THRESHOLD BULK_TEST_MB MIN_THROUGHPUT_KBPS GOOGLE_CHECK_INTERVAL_SEC ROTATE_TIMEOUT_SEC TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC MAX_ROTATIONS_PER_HOUR LOG_MAX_KB LOG_KEEP_KB" watchdog ;;
             3) tui_settings_list_loop "GOMEMLIMIT" memory ;;
             4) tui_menu_autostart ;;
             5) tui_menu_export ;;

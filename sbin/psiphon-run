@@ -105,6 +105,7 @@ load_settings() {
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
             SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_ls_val" ;;
+            TUNNEL_POOL_SIZE) TUNNEL_POOL_SIZE="$_ls_val" ;;
             GOMEMLIMIT) GOMEMLIMIT="$_ls_val" ;;
             *) ;;
         esac
@@ -123,6 +124,7 @@ SOCKS_PORT="10810"
 HTTP_ENABLED="0"
 HTTP_PORT="8080"
 SSH_CHANNEL_WINDOW="32"
+TUNNEL_POOL_SIZE="1"
 GOMEMLIMIT="64MiB"
 
 load_settings || die "cannot read or parse settings: $SETTINGS"
@@ -211,6 +213,7 @@ case "$HTTP_ENABLED" in
 esac
 [ "$SOCKS_PORT" != "$HTTP_PORT" ] || [ "$HTTP_ENABLED" = "0" ] || die "SOCKS_PORT and HTTP_PORT must differ"
 valid_uint "$SSH_CHANNEL_WINDOW" 1 128 || die "SSH_CHANNEL_WINDOW must be an integer in 1..128"
+valid_uint "$TUNNEL_POOL_SIZE" 1 8 || die "TUNNEL_POOL_SIZE must be an integer in 1..8"
 valid_memlimit "$GOMEMLIMIT" || die "GOMEMLIMIT must be a byte size like 64MiB, or 'off'"
 
 [ -r "$TEMPLATE" ] || die "missing config template: $TEMPLATE"
@@ -237,6 +240,7 @@ PSIPHON_HTTP_DISABLED="$HTTP_DISABLED" \
 PSIPHON_EGRESS_REGION="$EFF_EGRESS_REGION" \
 PSIPHON_DEVICE_REGION="$DEVICE_REGION" \
 PSIPHON_CHANNEL_WINDOW="$SSH_CHANNEL_WINDOW" \
+PSIPHON_TUNNEL_POOL_SIZE="$TUNNEL_POOL_SIZE" \
 PSIPHON_DISABLE_TACTICS="$EFF_DISABLE_TACTICS" \
 PSIPHON_LIMIT_PROTOCOLS="$EFF_LIMIT_PROTOCOLS" \
 awk '
@@ -257,6 +261,9 @@ awk '
         line = rep(line, "@EGRESS_REGION@", ENVIRON["PSIPHON_EGRESS_REGION"])
         line = rep(line, "@DEVICE_REGION@", ENVIRON["PSIPHON_DEVICE_REGION"])
         line = rep(line, "@SSH_CHANNEL_WINDOW@", ENVIRON["PSIPHON_CHANNEL_WINDOW"])
+        if (index(line, "\"TunnelPoolSize\":") > 0) {
+            sub(/"TunnelPoolSize":[[:space:]]*([0-9]+|@TUNNEL_POOL_SIZE@)/, "\"TunnelPoolSize\": " ENVIRON["PSIPHON_TUNNEL_POOL_SIZE"], line)
+        }
         if (index(line, "\"DisableTactics\":") > 0) {
             if (ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] != "") {
                 print "  \"LimitTunnelProtocols\": " ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] ","

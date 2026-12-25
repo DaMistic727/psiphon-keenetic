@@ -170,6 +170,8 @@ ui_t_en() {
         cfg_HTTP_ENABLED) UI_MSG="HTTP proxy" ;;
         cfg_HTTP_PORT) UI_MSG="HTTP port" ;;
         cfg_SSH_CHANNEL_WINDOW) UI_MSG="SSH channel window" ;;
+        cfg_TUNNEL_POOL_SIZE) UI_MSG="Tunnel pool size" ;;
+        cfg_POOL_PROBE_SAMPLES) UI_MSG="Pool probe samples" ;;
         cfg_GOMEMLIMIT) UI_MSG="Memory limit (GOMEMLIMIT)" ;;
         cfg_WATCHDOG_ENABLED) UI_MSG="Enabled" ;;
         cfg_WATCHDOG_MODE) UI_MSG="Mode" ;;
@@ -546,6 +548,8 @@ ui_t_ru() {
         cfg_HTTP_ENABLED) UI_MSG="HTTP-прокси" ;;
         cfg_HTTP_PORT) UI_MSG="Порт HTTP" ;;
         cfg_SSH_CHANNEL_WINDOW) UI_MSG="Окно SSH-канала" ;;
+        cfg_TUNNEL_POOL_SIZE) UI_MSG="Размер пула туннелей" ;;
+        cfg_POOL_PROBE_SAMPLES) UI_MSG="Пробы пула (samples)" ;;
         cfg_GOMEMLIMIT) UI_MSG="Лимит памяти (GOMEMLIMIT)" ;;
         cfg_WATCHDOG_ENABLED) UI_MSG="Включён" ;;
         cfg_WATCHDOG_MODE) UI_MSG="Режим" ;;

@@ -95,6 +95,8 @@ SOCKS_PORT="10810"
 HTTP_ENABLED="0"
 HTTP_PORT="8080"
 SSH_CHANNEL_WINDOW="32"
+TUNNEL_POOL_SIZE="1"
+POOL_PROBE_SAMPLES="0"
 GOMEMLIMIT="64MiB"
 
 WATCHDOG_ENABLED="1"
@@ -185,6 +187,8 @@ CAND_CU_VERDICT=""
 NOTICES_PARSED=0
 CAND_SERVER_REGION=""
 CAND_TUNNELS_COUNT=""
+CAND_POOL_DEGRADED="0"
+CAND_POOL_UNIQUE_IPS="0"
 
 WD_NOTICES_LOADED=0
 WD_LIB_DIR=""
@@ -216,6 +220,8 @@ SAVED_ST_GOOGLE_CHECK=""
 SAVED_ST_GOOGLE_COUNTRY=""
 SAVED_ST_SERVER_REGION=""
 SAVED_ST_TUNNELS_COUNT=""
+SAVED_ST_POOL_DEGRADED=""
+SAVED_ST_POOL_UNIQUE_IPS=""
 SAVED_ST_YT_CHECK=""
 SAVED_ST_YT_VERDICT=""
 SAVED_ST_GM_CHECK=""
@@ -245,6 +251,8 @@ ST_LAST_CUSTOM_CHECK="0"
 ST_LAST_CUSTOM_VERDICT=""
 ST_LAST_SERVER_REGION=""
 ST_LAST_TUNNELS_COUNT=""
+ST_LAST_POOL_DEGRADED="0"
+ST_LAST_POOL_UNIQUE_IPS="0"
 ST_SLOW_FAIL_COUNT="0"
 ST_GENERATION="0"
 ST_ROTATION_PERFORMED="0"
@@ -667,6 +675,8 @@ load_settings() {
             HTTP_ENABLED) HTTP_ENABLED="$_set_val" ;;
             HTTP_PORT) HTTP_PORT="$_set_val" ;;
             SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_set_val" ;;
+            TUNNEL_POOL_SIZE) TUNNEL_POOL_SIZE="$_set_val" ;;
+            POOL_PROBE_SAMPLES) POOL_PROBE_SAMPLES="$_set_val" ;;
             GOMEMLIMIT) GOMEMLIMIT="$_set_val" ;;
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_set_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_set_val" ;;
@@ -713,6 +723,8 @@ load_settings() {
 
 validate_settings() {
     is_uint_range "$SOCKS_PORT" 1 65535 || SOCKS_PORT=10810
+    is_uint_range "$TUNNEL_POOL_SIZE" 1 8 || TUNNEL_POOL_SIZE=1
+    is_uint_range "$POOL_PROBE_SAMPLES" 0 8 || POOL_PROBE_SAMPLES=0
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) WATCHDOG_ENABLED=1 ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) WATCHDOG_MODE=daemon ;; esac
     case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) WATCHDOG_PROFILE=lite ;; esac
@@ -1178,6 +1190,8 @@ load_state() {
     ST_LAST_CUSTOM_VERDICT=""
     ST_LAST_SERVER_REGION=""
     ST_LAST_TUNNELS_COUNT=""
+    ST_LAST_POOL_DEGRADED="0"
+    ST_LAST_POOL_UNIQUE_IPS="0"
     ST_SLOW_FAIL_COUNT="0"
     ST_GENERATION="0"
     ST_ROTATION_PERFORMED="0"
@@ -1217,6 +1231,8 @@ load_state() {
                 last_custom_verdict) ST_LAST_CUSTOM_VERDICT=$_st_val ;;
                 last_server_region) ST_LAST_SERVER_REGION=$_st_val ;;
                 last_tunnels_count) ST_LAST_TUNNELS_COUNT=$_st_val ;;
+                last_pool_degraded) ST_LAST_POOL_DEGRADED=$_st_val ;;
+                last_pool_unique_ips) ST_LAST_POOL_UNIQUE_IPS=$_st_val ;;
                 slow_fail_count) ST_SLOW_FAIL_COUNT=$_st_val ;;
                 generation) ST_GENERATION=$_st_val ;;
                 rotation_performed) ST_ROTATION_PERFORMED=$_st_val ;;
@@ -1279,6 +1295,8 @@ load_state() {
     if ! is_uint_str "$ST_LAST_TUNNELS_COUNT"; then
         ST_LAST_TUNNELS_COUNT=""
     fi
+    case "$ST_LAST_POOL_DEGRADED" in 0|1) ;; *) ST_LAST_POOL_DEGRADED="0" ;; esac
+    is_uint_range "$ST_LAST_POOL_UNIQUE_IPS" 0 8 || ST_LAST_POOL_UNIQUE_IPS="0"
 
     case "$ST_ROTATION_PERFORMED" in 0|1) ;; *) ST_ROTATION_PERFORMED="0" ;; esac
     case "$ST_ROTATION_SUPPRESSED" in 0|1) ;; *) ST_ROTATION_SUPPRESSED="0" ;; esac
@@ -1316,6 +1334,8 @@ write_state() {
         printf 'last_custom_verdict=%s\n' "$ST_LAST_CUSTOM_VERDICT"
         printf 'last_server_region=%s\n' "$ST_LAST_SERVER_REGION"
         printf 'last_tunnels_count=%s\n' "$ST_LAST_TUNNELS_COUNT"
+        printf 'last_pool_degraded=%s\n' "$ST_LAST_POOL_DEGRADED"
+        printf 'last_pool_unique_ips=%s\n' "$ST_LAST_POOL_UNIQUE_IPS"
         printf 'slow_fail_count=%s\n' "$ST_SLOW_FAIL_COUNT"
         printf 'generation=%s\n' "$ST_GENERATION"
         printf 'rotation_performed=%s\n' "$ST_ROTATION_PERFORMED"
@@ -1383,6 +1403,7 @@ apply_trace_commit() {
     if [ "$TRACE_PARSED" = "1" ]; then
         ST_LAST_EXIT_IP=$CAND_EXIT_IP
         ST_LAST_COUNTRY=$CAND_COUNTRY
+        ST_LAST_POOL_UNIQUE_IPS=$CAND_POOL_UNIQUE_IPS
     fi
 }
 
@@ -1415,6 +1436,7 @@ apply_notices_commit() {
     if [ "$NOTICES_PARSED" = "1" ]; then
         ST_LAST_SERVER_REGION=$CAND_SERVER_REGION
         ST_LAST_TUNNELS_COUNT=$CAND_TUNNELS_COUNT
+        ST_LAST_POOL_DEGRADED=$CAND_POOL_DEGRADED
     fi
 }
 
@@ -1864,6 +1886,8 @@ reset_candidates() {
     NOTICES_PARSED=0
     CAND_SERVER_REGION=""
     CAND_TUNNELS_COUNT=""
+    CAND_POOL_DEGRADED="0"
+    CAND_POOL_UNIQUE_IPS="0"
 }
 
 restore_eval_generation_reset() {
@@ -1882,6 +1906,8 @@ restore_eval_generation_reset() {
         ST_LAST_CUSTOM_VERDICT=$SAVED_ST_CU_VERDICT
         ST_LAST_SERVER_REGION=$SAVED_ST_SERVER_REGION
         ST_LAST_TUNNELS_COUNT=$SAVED_ST_TUNNELS_COUNT
+        ST_LAST_POOL_DEGRADED=$SAVED_ST_POOL_DEGRADED
+        ST_LAST_POOL_UNIQUE_IPS=$SAVED_ST_POOL_UNIQUE_IPS
     fi
 }
 
@@ -1977,6 +2003,22 @@ evaluate_tunnel() {
     esac
 
     read_client_notices
+    if [ "$TUNNEL_POOL_SIZE" -gt 1 ] && [ "$NOTICES_PARSED" = "1" ] && is_uint_str "$CAND_TUNNELS_COUNT"; then
+        if [ "$CAND_TUNNELS_COUNT" -eq 0 ]; then
+            CAND_POOL_DEGRADED="1"
+            EVAL_OUTCOME="failure"
+            EVAL_RESULT="tunnel-dead"
+            EVAL_REASON="tunnels-zero"
+            EVAL_FAILURE="tunnel-dead"
+            ERROR_CLASS="endpoint"
+            return 0
+        elif [ "$CAND_TUNNELS_COUNT" -lt "$TUNNEL_POOL_SIZE" ]; then
+            CAND_POOL_DEGRADED="1"
+            log_msg "tunnel pool degraded: active=$CAND_TUNNELS_COUNT/$TUNNEL_POOL_SIZE"
+        else
+            CAND_POOL_DEGRADED="0"
+        fi
+    fi
 
     _et_have_trace=0
     if [ "$_et_mode" != "post" ]; then
@@ -2078,12 +2120,72 @@ evaluate_tunnel() {
     fi
 
     if is_denied_region "$CAND_COUNTRY"; then
+        CAND_POOL_UNIQUE_IPS="1"
         EVAL_OUTCOME="failure"
         EVAL_RESULT="denied-country"
         EVAL_REASON="denied-$CAND_COUNTRY"
         EVAL_FAILURE="denied-country"
         ERROR_CLASS="endpoint"
         return 0
+    fi
+
+    # Multi-sample trace probing for TunnelPoolSize > 1: sample additional
+    # SOCKS5 connections to count distinct egress IPs and catch any denied
+    # country hiding in the pool.
+    _et_samples=1
+    if [ "$TUNNEL_POOL_SIZE" -gt 1 ]; then
+        if [ "$POOL_PROBE_SAMPLES" -gt 0 ]; then
+            _et_samples=$POOL_PROBE_SAMPLES
+        else
+            _et_samples=$TUNNEL_POOL_SIZE
+            [ "$_et_samples" -le 3 ] || _et_samples=3
+        fi
+    fi
+    CAND_POOL_UNIQUE_IPS="1"
+    if [ "$_et_samples" -gt 1 ]; then
+        _et_primary_ip=$CAND_EXIT_IP
+        _et_primary_cc=$CAND_COUNTRY
+        _et_seen_ips=" $_et_primary_ip "
+        _et_uniq=1
+        _et_si=2
+        while [ "$_et_si" -le "$_et_samples" ]; do
+            fetch_trace
+            case "$TRACE_STATUS" in
+                local)
+                    EVAL_OUTCOME="local_error"
+                    EVAL_RESULT="local-error"
+                    EVAL_REASON="curl-rc-$TRACE_RC"
+                    ERROR_CLASS="$(curl_error_class "$TRACE_RC" 000 proxied)"
+                    return 0
+                    ;;
+                ok)
+                    case "$_et_seen_ips" in
+                        *" $CAND_EXIT_IP "*) ;;
+                        *)
+                            _et_seen_ips="${_et_seen_ips}${CAND_EXIT_IP} "
+                            _et_uniq=$((_et_uniq + 1))
+                            ;;
+                    esac
+                    if is_denied_region "$CAND_COUNTRY"; then
+                        CAND_POOL_UNIQUE_IPS=$_et_uniq
+                        EVAL_OUTCOME="failure"
+                        EVAL_RESULT="denied-country"
+                        EVAL_REASON="denied-$CAND_COUNTRY"
+                        EVAL_FAILURE="denied-country"
+                        ERROR_CLASS="endpoint"
+                        return 0
+                    fi
+                    ;;
+                *)
+                    log_msg "pool trace sample $_et_si/$_et_samples non-fatal failure: status=$TRACE_STATUS rc=$TRACE_RC"
+                    ;;
+            esac
+            _et_si=$((_et_si + 1))
+        done
+        CAND_EXIT_IP=$_et_primary_ip
+        CAND_COUNTRY=$_et_primary_cc
+        TRACE_PARSED=1
+        CAND_POOL_UNIQUE_IPS=$_et_uniq
     fi
 
     resolve_service_checks
@@ -2594,6 +2696,8 @@ handle_failure() {
         ST_SLOW_FAIL_COUNT="0"
         ST_LAST_SERVER_REGION=""
         ST_LAST_TUNNELS_COUNT=""
+        ST_LAST_POOL_DEGRADED="0"
+        ST_LAST_POOL_UNIQUE_IPS="0"
         ST_LAST_GOOGLE_CHECK="0"
         ST_LAST_GOOGLE_COUNTRY=""
         ST_LAST_YOUTUBE_CHECK="0"
@@ -2625,6 +2729,22 @@ handle_failure() {
                 finish_state STARTING generation-changed generation-changed 4
             fi
             read_client_notices
+    if [ "$TUNNEL_POOL_SIZE" -gt 1 ] && [ "$NOTICES_PARSED" = "1" ] && is_uint_str "$CAND_TUNNELS_COUNT"; then
+        if [ "$CAND_TUNNELS_COUNT" -eq 0 ]; then
+            CAND_POOL_DEGRADED="1"
+            EVAL_OUTCOME="failure"
+            EVAL_RESULT="tunnel-dead"
+            EVAL_REASON="tunnels-zero"
+            EVAL_FAILURE="tunnel-dead"
+            ERROR_CLASS="endpoint"
+            return 0
+        elif [ "$CAND_TUNNELS_COUNT" -lt "$TUNNEL_POOL_SIZE" ]; then
+            CAND_POOL_DEGRADED="1"
+            log_msg "tunnel pool degraded: active=$CAND_TUNNELS_COUNT/$TUNNEL_POOL_SIZE"
+        else
+            CAND_POOL_DEGRADED="0"
+        fi
+    fi
             if [ "$NOTICES_PARSED" = "1" ] && [ "$CAND_TUNNELS_COUNT" = "0" ]; then
                 _hf_tnow=$(mono_now)
                 if [ "$_hf_tnow" -ge "$_hf_rdeadline" ]; then
@@ -2888,10 +3008,14 @@ if [ "$ST_GENERATION" != "$CUR_GEN" ]; then
     SAVED_ST_CU_VERDICT=$ST_LAST_CUSTOM_VERDICT
     SAVED_ST_SERVER_REGION=$ST_LAST_SERVER_REGION
     SAVED_ST_TUNNELS_COUNT=$ST_LAST_TUNNELS_COUNT
+    SAVED_ST_POOL_DEGRADED=$ST_LAST_POOL_DEGRADED
+    SAVED_ST_POOL_UNIQUE_IPS=$ST_LAST_POOL_UNIQUE_IPS
     ST_GENERATION=$CUR_GEN
     ST_SLOW_FAIL_COUNT="0"
     ST_LAST_SERVER_REGION=""
     ST_LAST_TUNNELS_COUNT=""
+    ST_LAST_POOL_DEGRADED="0"
+    ST_LAST_POOL_UNIQUE_IPS="0"
     ST_LAST_YOUTUBE_CHECK="0"
     ST_LAST_YOUTUBE_VERDICT=""
     ST_LAST_GEMINI_CHECK="0"

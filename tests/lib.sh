@@ -431,6 +431,7 @@ export_test_env() {
     export PSIPHON_ROOT="$ROOT"
     export PSIPHON_LIB_DIR="$ROOT/lib"
     export PSIPHON_NET_TCP_FILE="$ROOT/net_tcp"
+    export PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6"
     export PATH="$ROOT/mockcurl:$BASE_PATH"
     export MOCK_CURL_DIR="$ROOT/mockcurl"
     export MOCK_SUP_DIR="$ROOT/mocksup"
@@ -481,7 +482,7 @@ reset_runtime() {
     esac
     stop_root_processes "$ROOT"
     rm -rf "$ROOT/tmp" "$ROOT/mocksup" "$ROOT/mockcore" "$ROOT/mockcurl"
-    rm -f "$ROOT/net_tcp" "$ROOT/pids.tracked" "$ROOT/out" "$ROOT/err" "$ROOT/rc"
+    rm -f "$ROOT/net_tcp" "$ROOT/net_tcp6" "$ROOT/pids.tracked" "$ROOT/out" "$ROOT/err" "$ROOT/rc"
     mkdir -p "$RUN_DIR" "$STATE_DIR" "$LOG_DIR" "$ROOT/mocksup" "$ROOT/mockcore" "$ROOT/mockcurl"
     install_production_files
     install_mock_curl
@@ -583,7 +584,7 @@ seed_net_tcp() {
     _snt_hdr='  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode'
     case "$_snt_profile" in
         unknown)
-            rm -f "$ROOT/net_tcp"
+            rm -f "$ROOT/net_tcp" "$ROOT/net_tcp6"
             return 0
             ;;
         loopback)

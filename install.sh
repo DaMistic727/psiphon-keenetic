@@ -3733,74 +3733,183 @@ if [ "$UPDATE" != 1 ] && [ -z "$OLD_VER" ] && [ "$HAS_EXISTING_SETTINGS" = 0 ]; 
     print_install_summary
 fi
 
-# --- Listener check for a fresh install without an existing pointer ---------
+# --- Listener preflight (IPv4/IPv6/wildcard, own-vs-foreign distinction) ----
 
-port_listener_any() {
-    _pal_port=$1
-    _pal_hex="$(printf '%04X' "$_pal_port" 2>/dev/null)" || return 2
-    _pal_any=0
-    _pal_busy=0
-    for _pal_file in "$NET_TCP_FILE" "$NET_TCP6_FILE"; do
-        [ -r "$_pal_file" ] || continue
-        _pal_any=1
-        _pal_hit="$(awk -v p="$_pal_hex" '
-            NR > 1 {
-                split($2, a, ":")
-                if (toupper(a[2]) == p && toupper($4) == "0A") { print "1"; exit }
-            }
-        ' "$_pal_file" 2>/dev/null || true)"
-        if [ "$_pal_hit" = "1" ]; then
-            _pal_busy=1
-            break
+own_client_owns_inode() {
+    _ocoi_pid=$1
+    _ocoi_inode=$2
+    [ -n "$_ocoi_pid" ] && [ -n "$_ocoi_inode" ] && [ "$_ocoi_inode" != "0" ] || return 1
+    [ -d "/proc/$_ocoi_pid/fd" ] && [ -r "/proc/$_ocoi_pid/fd" ] || return 2
+    for _ocoi_fd in "/proc/$_ocoi_pid/fd"/*; do
+        [ -L "$_ocoi_fd" ] || continue
+        if [ "$(readlink "$_ocoi_fd" 2>/dev/null || true)" = "socket:[$_ocoi_inode]" ]; then
+            return 0
         fi
     done
-    if [ "$_pal_any" = 0 ]; then
-        return 2
-    fi
-    if [ "$_pal_busy" = 1 ]; then
-        return 0
-    fi
     return 1
 }
 
-if [ -z "$OLD_VER" ] && [ "$UPDATE" != 1 ]; then
-    _lc_socks="$RES_SOCKS"
-    _lc_http_enabled="$RES_HTTP_ENABLED"
-    _lc_http_port="$RES_HTTP_PORT"
-    if [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
-        if [ "$HAVE_SOCKS" = 0 ] && valid_port "$EX_SOCKS_PORT"; then
-            _lc_socks="$EX_SOCKS_PORT"
-        fi
-        if [ "$HAVE_HTTP" = 0 ]; then
-            if [ "$EX_HTTP_ENABLED" = "1" ] && valid_port "$EX_HTTP_PORT"; then
-                _lc_http_enabled=1
-                _lc_http_port="$EX_HTTP_PORT"
-            else
-                _lc_http_enabled=0
-            fi
+# Checks whether binding IPv4 127.0.0.1:<port> collides with a foreign LISTEN
+# socket in /proc/net/tcp or /proc/net/tcp6.
+# Args: $1=port $2=own_running(0|1) $3=own_client_pid $4=port_matches_existing(0|1)
+# Returns: 0 = foreign conflict (sets PORT_CONFLICT_DESC), 1 = free/own, 2 = unknown.
+port_conflict_check() {
+    PORT_CONFLICT_DESC=""
+    _pcc_port=$1
+    _pcc_own_run=${2:-0}
+    _pcc_own_pid=${3:-}
+    _pcc_same_port=${4:-0}
+    _pcc_hex="$(printf '%04X' "$_pcc_port" 2>/dev/null)" || return 2
+    _pcc_v4ok=0
+    _pcc_v6err=0
+    _pcc_rows=""
+    if [ -r "$NET_TCP_FILE" ]; then
+        if _pcc_r4="$(awk -v p="$_pcc_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000") print "wildcard IPv4_0.0.0.0 " ino
+                    else if (addr == "0100007F" || addr == "7F000001") print "loopback IPv4_127.0.0.1 " ino
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _pcc_v4ok=1
+            [ -n "$_pcc_r4" ] && _pcc_rows="$_pcc_r4"
         fi
     fi
-    _lc_warned=0
-    _lc_check_port="$_lc_socks"
-    _lc_more=1
-    while [ "$_lc_more" = 1 ]; do
-        _lc_more=0
-        _lc_rc=0
-        port_listener_any "$_lc_check_port" || _lc_rc=$?
-        if [ "$_lc_rc" = 0 ]; then
-            die "port $_lc_check_port is already in use by a listening process; choose another port"
-        elif [ "$_lc_rc" = 2 ]; then
-            if [ "$_lc_warned" = 0 ]; then
-                printf 'install.sh: warning: cannot check listening ports (neither %s nor %s is readable)\n' \
-                    "$NET_TCP_FILE" "$NET_TCP6_FILE" >&2
-                _lc_warned=1
+    if [ -r "$NET_TCP6_FILE" ]; then
+        if _pcc_r6="$(awk -v p="$_pcc_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000000000000000000000000000") print "wildcard IPv6_:: " ino
+                    else if (addr == "0000000000000000FFFF000000000000" || addr == "00000000000000000000FFFF00000000") print "wildcard IPv6_::ffff:0.0.0.0 " ino
+                    else if (addr == "0000000000000000FFFF00000100007F" || addr == "00000000000000000000FFFF7F000001") print "loopback IPv6_::ffff:127.0.0.1 " ino
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            if [ -n "$_pcc_r6" ]; then
+                if [ -n "$_pcc_rows" ]; then
+                    _pcc_rows="${_pcc_rows}
+${_pcc_r6}"
+                else
+                    _pcc_rows="$_pcc_r6"
+                fi
+            fi
+        else
+            _pcc_v6err=1
+        fi
+    fi
+    if [ -z "$_pcc_rows" ]; then
+        if [ "$_pcc_v4ok" = 1 ] && [ "$_pcc_v6err" = 0 ]; then
+            return 1
+        fi
+        return 2
+    fi
+
+    _pcc_nl=$(printf '\n_')
+    _pcc_nl=${_pcc_nl%_}
+    _pcc_old_ifs=$IFS
+    IFS=$_pcc_nl
+    for _pcc_row in $_pcc_rows; do
+        IFS=$_pcc_old_ifs
+        # shellcheck disable=SC2086  # fixed 3-field awk output
+        set -- $_pcc_row
+        _pcc_kind=$1
+        _pcc_label=$2
+        _pcc_ino=$3
+        if [ "$_pcc_kind" = "wildcard" ]; then
+            PORT_CONFLICT_DESC="wildcard listener ($_pcc_label)"
+            return 0
+        fi
+        # Loopback listener: check whether it belongs to our own running client.
+        if [ "$_pcc_own_run" = 1 ]; then
+            _pcc_own_rc=2
+            if [ -n "$_pcc_own_pid" ] && [ "$_pcc_ino" != "0" ]; then
+                _pcc_own_rc=0
+                own_client_owns_inode "$_pcc_own_pid" "$_pcc_ino" || _pcc_own_rc=$?
+            fi
+            if [ "$_pcc_own_rc" = 0 ]; then
+                continue
+            elif [ "$_pcc_own_rc" = 1 ]; then
+                PORT_CONFLICT_DESC="foreign loopback listener ($_pcc_label, inode $_pcc_ino)"
+                return 0
+            elif [ "$_pcc_same_port" = 1 ]; then
+                # /proc/<pid>/fd unavailable (or mock inode 0) while keeping
+                # the same port of our running service; S99psiphon start will
+                # re-check after stopping the old instance.
+                continue
             fi
         fi
-        if [ "$_lc_http_enabled" = 1 ] && [ "$_lc_check_port" = "$_lc_socks" ]; then
-            _lc_check_port="$_lc_http_port"
-            _lc_more=1
-        fi
+        PORT_CONFLICT_DESC="loopback listener ($_pcc_label)"
+        return 0
     done
+    IFS=$_pcc_old_ifs
+    if [ "$_pcc_v4ok" = 1 ] && [ "$_pcc_v6err" = 0 ]; then
+        return 1
+    fi
+    return 2
+}
+
+_lc_own_running=0
+_lc_own_client_pid=""
+if pid_record_read "$SUP_PID_FILE" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+    _lc_own_running=1
+    if pid_record_read "$CLIENT_PID_FILE" && \
+       { cmd_matches_name "$REC_PID" "psiphon-tunnel-core" || cmd_matches_name "$REC_PID" "psiphon-run"; }; then
+        _lc_own_client_pid=$REC_PID
+    fi
+fi
+
+_lc_socks="$RES_SOCKS"
+_lc_http_enabled="$RES_HTTP_ENABLED"
+_lc_http_port="$RES_HTTP_PORT"
+if [ "$UPDATE" = 1 ] || [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
+    if [ "$HAVE_SOCKS" = 0 ] && valid_port "$EX_SOCKS_PORT"; then
+        _lc_socks="$EX_SOCKS_PORT"
+    fi
+    if [ "$HAVE_HTTP" = 0 ]; then
+        if [ "$EX_HTTP_ENABLED" = "1" ] && valid_port "$EX_HTTP_PORT"; then
+            _lc_http_enabled=1
+            _lc_http_port="$EX_HTTP_PORT"
+        else
+            _lc_http_enabled=0
+        fi
+    fi
+fi
+
+_lc_socks_same=0
+if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$EX_SOCKS_PORT" = "$_lc_socks" ]; then
+    _lc_socks_same=1
+fi
+_lc_http_same=0
+if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$EX_HTTP_ENABLED" = "1" ] && [ "$EX_HTTP_PORT" = "$_lc_http_port" ]; then
+    _lc_http_same=1
+fi
+
+_lc_warned=0
+_lc_rc=0
+port_conflict_check "$_lc_socks" "$_lc_own_running" "$_lc_own_client_pid" "$_lc_socks_same" || _lc_rc=$?
+if [ "$_lc_rc" = 0 ]; then
+    die "SOCKS5 port $_lc_socks is already in use by another process ($PORT_CONFLICT_DESC); choose another port or stop the conflicting service"
+elif [ "$_lc_rc" = 2 ]; then
+    printf 'install.sh: warning: cannot check listening ports (neither %s nor %s is readable)\n' \
+        "$NET_TCP_FILE" "$NET_TCP6_FILE" >&2
+    _lc_warned=1
+fi
+if [ "$_lc_http_enabled" = 1 ]; then
+    _lc_rc=0
+    port_conflict_check "$_lc_http_port" "$_lc_own_running" "$_lc_own_client_pid" "$_lc_http_same" || _lc_rc=$?
+    if [ "$_lc_rc" = 0 ]; then
+        die "HTTP port $_lc_http_port is already in use by another process ($PORT_CONFLICT_DESC); choose another port or stop the conflicting service"
+    elif [ "$_lc_rc" = 2 ] && [ "$_lc_warned" = 0 ]; then
+        printf 'install.sh: warning: cannot check listening ports (neither %s nor %s is readable)\n' \
+            "$NET_TCP_FILE" "$NET_TCP6_FILE" >&2
+    fi
 fi
 
 # --- Download and checksum verification -------------------------------------

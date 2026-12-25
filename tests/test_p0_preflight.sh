@@ -263,4 +263,67 @@ _st_out="$(PSIPHON_ROOT="$ROOT" PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET
     "$P3_CLI" status --kv 2>/dev/null || true)"
 assert_contains "unreadable IPv4 + IPv6 wildcard still reports listener.state=wildcard" "$_st_out" "listener.state=wildcard"
 
+# ---------------------------------------------------------------------------
+# 7. Partial /proc/net/tcp unavailability & awk failure consistency
+# ---------------------------------------------------------------------------
+printf '\n--- partial /proc/net/tcp missing + empty /proc/net/tcp6 -> unknown everywhere ---\n'
+p3_net_files_init
+rm -f "$ROOT/net_tcp"
+_doc_out="$(PSIPHON_ROOT="$ROOT" PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6" \
+    "$P3_CLI" doctor 2>&1 || true)"
+assert_contains "doctor reports unknown (not no) when /proc/net/tcp unreadable and tcp6 empty" \
+    "$_doc_out" "listener state unknown"
+
+# install.sh must warn (unknown) rather than silently treating port as free
+p3_root_new
+p3_make_release 0.2.1 working
+p3_set_latest 0.2.1
+p3_net_files_init
+rm -f "$ROOT/net_tcp"
+p3_run_install --version 0.2.1 --socks-port 10810 --no-watchdog
+assert_rc "install continues with warning when /proc/net/tcp unreadable" 0 "$WD_RC"
+assert_contains "install warns cannot check listening ports when IPv4 table missing" \
+    "$(combined_output)" "cannot check listening ports"
+run_init stop
+assert_service_stopped "stopped after partial-proc install"
+
+printf '\n--- awk read error must return unknown (never silent free/no) ---\n'
+p3_net_files_init
+_bad_awk_dir="$ROOT/badawk"
+mkdir -p "$_bad_awk_dir"
+cat > "$_bad_awk_dir/awk" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$_bad_awk_dir/awk"
+_st_awk_out="$(PATH="$_bad_awk_dir:$PATH" PSIPHON_ROOT="$ROOT" \
+    PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6" \
+    "$P3_CLI" status --kv 2>/dev/null || true)"
+assert_contains "awk failure yields listener.state=unknown (not no)" \
+    "$_st_awk_out" "listener.state=unknown"
+_doc_awk_out="$(PATH="$_bad_awk_dir:$PATH" PSIPHON_ROOT="$ROOT" \
+    PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6" \
+    "$P3_CLI" doctor 2>&1 || true)"
+assert_contains "doctor reports unknown when awk fails" \
+    "$_doc_awk_out" "listener state unknown"
+
+# ---------------------------------------------------------------------------
+# 8. Slow-start (MIPS-like) delayed bind race (core fails after 1s)
+# ---------------------------------------------------------------------------
+printf '\n--- delayed bind race (slow MIPS startup: core emits SocksProxyPortInUse after 1s) ---\n'
+_slow_core="$P3_LIB_DIR/0.2.1/sbin/psiphon-tunnel-core"
+cp "$_slow_core" "${_slow_core}.orig2"
+cat > "$_slow_core" <<'EOF'
+#!/bin/sh
+sleep 1
+printf '{"data":{"port":10810},"noticeType":"SocksProxyPortInUse","timestamp":"2026-12-25T10:05:00.000Z"}\n' >&2
+exit 1
+EOF
+chmod 755 "$_slow_core"
+p3_net_files_init
+run_init start
+assert_rc "start detects delayed (1s) bind race and exits 1" 1 "$WD_RC"
+assert_service_stopped "service stopped after delayed bind race"
+mv "${_slow_core}.orig2" "$_slow_core"
+
 finish_tests

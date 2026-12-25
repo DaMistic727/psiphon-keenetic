@@ -697,10 +697,10 @@ init_port_conflict_check() {
     esac
     [ "$_ipc_port" -ge 1 ] 2>/dev/null && [ "$_ipc_port" -le 65535 ] 2>/dev/null || return 2
     _ipc_hex="$(printf '%04X' "$_ipc_port" 2>/dev/null)" || return 2
-    _ipc_any=0
+    _ipc_v4ok=0
+    _ipc_v6err=0
     if [ -r "$NET_TCP_FILE" ]; then
-        _ipc_any=1
-        _ipc_hit="$(awk -v p="$_ipc_hex" '
+        if _ipc_hit="$(awk -v p="$_ipc_hex" '
             NR > 1 {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
@@ -709,15 +709,16 @@ init_port_conflict_check() {
                     if (addr == "0100007F" || addr == "7F000001") { print "IPv4 loopback 127.0.0.1"; exit }
                 }
             }
-        ' "$NET_TCP_FILE" 2>/dev/null || true)"
-        if [ -n "$_ipc_hit" ]; then
-            INIT_PORT_CONFLICT=$_ipc_hit
-            return 0
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _ipc_v4ok=1
+            if [ -n "$_ipc_hit" ]; then
+                INIT_PORT_CONFLICT=$_ipc_hit
+                return 0
+            fi
         fi
     fi
     if [ -r "$NET_TCP6_FILE" ]; then
-        _ipc_any=1
-        _ipc_hit="$(awk -v p="$_ipc_hex" '
+        if _ipc_hit="$(awk -v p="$_ipc_hex" '
             NR > 1 {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
@@ -727,16 +728,39 @@ init_port_conflict_check() {
                     if (addr == "0000000000000000FFFF00000100007F" || addr == "00000000000000000000FFFF7F000001") { print "IPv4-mapped IPv6 loopback ::ffff:127.0.0.1"; exit }
                 }
             }
-        ' "$NET_TCP6_FILE" 2>/dev/null || true)"
-        if [ -n "$_ipc_hit" ]; then
-            INIT_PORT_CONFLICT=$_ipc_hit
-            return 0
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            if [ -n "$_ipc_hit" ]; then
+                INIT_PORT_CONFLICT=$_ipc_hit
+                return 0
+            fi
+        else
+            _ipc_v6err=1
         fi
     fi
-    if [ "$_ipc_any" = 0 ]; then
-        return 2
+    if [ "$_ipc_v4ok" = 1 ] && [ "$_ipc_v6err" = 0 ]; then
+        return 1
     fi
-    return 1
+    return 2
+}
+
+# Returns 0 if newly appended client.log lines (after $1) already contain a
+# ListeningSocksProxyPort notice from the active launch segment.
+init_client_log_bound_ok() {
+    [ -r "$LOG_DIR/client.log" ] || return 1
+    _iclb_start=${1:-0}
+    case "$_iclb_start" in ''|*[!0-9]*) _iclb_start=0 ;; esac
+    _iclb_cur=$(wc -l < "$LOG_DIR/client.log" 2>/dev/null | tr -d ' \t\r\n')
+    case "$_iclb_cur" in ''|*[!0-9]*) _iclb_cur=0 ;; esac
+    if [ "$_iclb_cur" -lt "$_iclb_start" ]; then
+        _iclb_start=0
+    fi
+    awk -v start_line="$_iclb_start" '
+        BEGIN { ok = 0 }
+        NR <= start_line { next }
+        index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
+        index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 { ok = 1; next }
+        END { exit(ok ? 0 : 1) }
+    ' "$LOG_DIR/client.log" 2>/dev/null
 }
 
 # Inspects client.log for SocksProxyPortInUse / HttpProxyPortInUse emitted
@@ -1143,12 +1167,31 @@ do_start() {
 
         # Guard against a preflight-to-bind race where another process bound
         # the port between our check above and psiphon-tunnel-core's bind().
+        # Poll briefly (up to 2s, or 3s if client already exited into backoff)
+        # while breaking immediately once ListeningSocksProxyPort or an open
+        # local SOCKS listener confirms bind succeeded.
         _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
-        if [ -z "$_race_hit" ]; then
-            if [ "$_i" -eq 0 ] || ! pid_record_read "$CLIENT_PID_FILE"; then
-                sleep 1
-                _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
+        _race_w=0
+        while [ -z "$_race_hit" ] && [ "$_race_w" -lt 2 ]; do
+            if init_client_log_bound_ok "$_pref_log_lines"; then
+                break
             fi
+            if [ "$_race_w" -ge 1 ] && pid_record_read "$CLIENT_PID_FILE" && \
+               { cmd_matches_name "$REC_PID" "psiphon-tunnel-core" || cmd_matches_name "$REC_PID" "psiphon-run"; }; then
+                _rb_rc=0
+                init_port_conflict_check "$INIT_SOCKS_PORT" || _rb_rc=$?
+                if [ "$_rb_rc" = 0 ]; then
+                    break
+                fi
+            fi
+            sleep 1
+            _race_w=$((_race_w + 1))
+            _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
+        done
+        if [ -z "$_race_hit" ] && ! init_client_log_bound_ok "$_pref_log_lines" && \
+           ! pid_record_read "$CLIENT_PID_FILE"; then
+            sleep 1
+            _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
         fi
         if [ -n "$_race_hit" ]; then
             echo "psiphon: $_race_hit port bind failed after startup (port in use by another process); stopping supervisor" >&2

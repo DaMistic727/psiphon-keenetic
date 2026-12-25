@@ -1120,23 +1120,30 @@ port_listener_state() {
     [ "$_pl_port" -ge 1 ] 2>/dev/null && [ "$_pl_port" -le 65535 ] 2>/dev/null || return 0
 
     _pl_hex="$(printf '%04X' "$_pl_port" 2>/dev/null)" || return 0
-    _pl_v4read=0
+    _pl_v4ok=0
+    _pl_v6err=0
     _pl_loop=0
     _pl_wild=0
     _pl_other=0
     for _pl_file in "$NET_TCP_FILE" "$NET_TCP6_FILE"; do
         [ -r "$_pl_file" ] || continue
-        if [ "$_pl_file" = "$NET_TCP_FILE" ]; then
-            _pl_v4read=1
-        fi
-        _pl_addrs="$(awk -v p="$_pl_hex" '
+        if _pl_addrs="$(awk -v p="$_pl_hex" '
             NR > 1 {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
                     print toupper(a[1])
                 }
             }
-        ' "$_pl_file" 2>/dev/null || true)"
+        ' "$_pl_file" 2>/dev/null)"; then
+            if [ "$_pl_file" = "$NET_TCP_FILE" ]; then
+                _pl_v4ok=1
+            fi
+        else
+            if [ "$_pl_file" = "$NET_TCP6_FILE" ]; then
+                _pl_v6err=1
+            fi
+            continue
+        fi
         for _pl_addr in $_pl_addrs; do
             case "$_pl_addr" in
                 0100007F|7F000001|0000000000000000FFFF00000100007F|00000000000000000000FFFF7F000001)
@@ -1160,7 +1167,7 @@ port_listener_state() {
         LISTEN_STATE="other"
     elif [ "$_pl_loop" = 1 ]; then
         LISTEN_STATE="loopback"
-    elif [ "$_pl_v4read" = 1 ]; then
+    elif [ "$_pl_v4ok" = 1 ] && [ "$_pl_v6err" = 0 ]; then
         LISTEN_STATE="no"
     else
         LISTEN_STATE="unknown"

@@ -3760,11 +3760,11 @@ port_conflict_check() {
     _pcc_own_pid=${3:-}
     _pcc_same_port=${4:-0}
     _pcc_hex="$(printf '%04X' "$_pcc_port" 2>/dev/null)" || return 2
-    _pcc_any=0
+    _pcc_v4ok=0
+    _pcc_v6err=0
     _pcc_rows=""
     if [ -r "$NET_TCP_FILE" ]; then
-        _pcc_any=1
-        _pcc_r4="$(awk -v p="$_pcc_hex" '
+        if _pcc_r4="$(awk -v p="$_pcc_hex" '
             NR > 1 {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
@@ -3774,12 +3774,13 @@ port_conflict_check() {
                     else if (addr == "0100007F" || addr == "7F000001") print "loopback IPv4_127.0.0.1 " ino
                 }
             }
-        ' "$NET_TCP_FILE" 2>/dev/null || true)"
-        [ -n "$_pcc_r4" ] && _pcc_rows="$_pcc_r4"
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _pcc_v4ok=1
+            [ -n "$_pcc_r4" ] && _pcc_rows="$_pcc_r4"
+        fi
     fi
     if [ -r "$NET_TCP6_FILE" ]; then
-        _pcc_any=1
-        _pcc_r6="$(awk -v p="$_pcc_hex" '
+        if _pcc_r6="$(awk -v p="$_pcc_hex" '
             NR > 1 {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
@@ -3790,20 +3791,25 @@ port_conflict_check() {
                     else if (addr == "0000000000000000FFFF00000100007F" || addr == "00000000000000000000FFFF7F000001") print "loopback IPv6_::ffff:127.0.0.1 " ino
                 }
             }
-        ' "$NET_TCP6_FILE" 2>/dev/null || true)"
-        if [ -n "$_pcc_r6" ]; then
-            if [ -n "$_pcc_rows" ]; then
-                _pcc_rows="${_pcc_rows}
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            if [ -n "$_pcc_r6" ]; then
+                if [ -n "$_pcc_rows" ]; then
+                    _pcc_rows="${_pcc_rows}
 ${_pcc_r6}"
-            else
-                _pcc_rows="$_pcc_r6"
+                else
+                    _pcc_rows="$_pcc_r6"
+                fi
             fi
+        else
+            _pcc_v6err=1
         fi
     fi
-    if [ "$_pcc_any" = 0 ]; then
+    if [ -z "$_pcc_rows" ]; then
+        if [ "$_pcc_v4ok" = 1 ] && [ "$_pcc_v6err" = 0 ]; then
+            return 1
+        fi
         return 2
     fi
-    [ -n "$_pcc_rows" ] || return 1
 
     _pcc_nl=$(printf '\n_')
     _pcc_nl=${_pcc_nl%_}
@@ -3843,7 +3849,10 @@ ${_pcc_r6}"
         return 0
     done
     IFS=$_pcc_old_ifs
-    return 1
+    if [ "$_pcc_v4ok" = 1 ] && [ "$_pcc_v6err" = 0 ]; then
+        return 1
+    fi
+    return 2
 }
 
 _lc_own_running=0

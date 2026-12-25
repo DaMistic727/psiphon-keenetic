@@ -729,6 +729,8 @@ load_settings() {
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
     WATCHDOG_PROFILE="lite"
+    PROBE_ENGINE="curl"
+    PROBE_TLS_PROFILE="chrome"
     CHECK_YOUTUBE="0"
     YOUTUBE_CHECK_INTERVAL_SEC="1800"
     YOUTUBE_CAPTCHA_CHECK="0"
@@ -803,6 +805,8 @@ load_settings() {
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_ls_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_ls_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_ls_val" ;;
+            PROBE_ENGINE) PROBE_ENGINE="$_ls_val" ;;
+            PROBE_TLS_PROFILE) PROBE_TLS_PROFILE="$_ls_val" ;;
             CHECK_YOUTUBE) CHECK_YOUTUBE="$_ls_val" ;;
             YOUTUBE_CHECK_INTERVAL_SEC) YOUTUBE_CHECK_INTERVAL_SEC="$_ls_val" ;;
             YOUTUBE_CAPTCHA_CHECK) YOUTUBE_CAPTCHA_CHECK="$_ls_val" ;;
@@ -1421,6 +1425,8 @@ settings_validation_check() {
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid WATCHDOG_PROFILE" ;; esac
+    case "${PROBE_ENGINE:-curl}" in curl|utls) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="PROBE_ENGINE must be curl or utls" ;; esac
+    case "${PROBE_TLS_PROFILE:-chrome}" in chrome|firefox|random) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="PROBE_TLS_PROFILE must be chrome, firefox or random" ;; esac
     case "$AUTOSTART_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
     for _svc_bf in \
         "CHECK_YOUTUBE:$CHECK_YOUTUBE" "YOUTUBE_CAPTCHA_CHECK:$YOUTUBE_CAPTCHA_CHECK" \
@@ -2140,18 +2146,99 @@ cli_check_bin() {
     return 1
 }
 
+cli_probe_bin() {
+    if [ -n "${PSIPHON_PROBE_BIN:-}" ] && [ -x "$PSIPHON_PROBE_BIN" ]; then
+        printf '%s\n' "$PSIPHON_PROBE_BIN"
+        return 0
+    fi
+    cli_check_bin psiphon-probe
+}
+
+do_probe() {
+    _dp_sub=${1:-status}
+    [ "$#" -gt 0 ] && shift
+    load_settings 2>/dev/null || true
+    _dp_bin="$(cli_probe_bin 2>/dev/null || true)"
+    _dp_socks="127.0.0.1:${SOCKS_PORT:-10810}"
+    case "$_dp_sub" in
+        status)
+            _dp_state="absent"
+            _dp_ver=""
+            if [ -n "$_dp_bin" ]; then
+                _dp_state="installed"
+                _dp_ver="$("$_dp_bin" --version 2>/dev/null | head -n 1 || true)"
+            fi
+            printf 'engine=%s\ntls_profile=%s\nbinary=%s\npath=%s\nversion=%s\n' \
+                "${PROBE_ENGINE:-curl}" "${PROBE_TLS_PROFILE:-chrome}" "$_dp_state" \
+                "${_dp_bin:-none}" "${_dp_ver:-none}"
+            return 0 ;;
+        diag)
+            [ -n "$_dp_bin" ] || { echo "psiphon: optional psiphon-probe binary is not installed" >&2; return 1; }
+            _dp_url=""
+            _dp_prof="${PROBE_TLS_PROFILE:-chrome}"
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --url) [ "$#" -ge 2 ] || return 2; _dp_url=$2; shift 2 ;;
+                    --profile) [ "$#" -ge 2 ] || return 2; _dp_prof=$2; shift 2 ;;
+                    *) echo "usage: psiphon probe diag [--url https://...] [--profile chrome|firefox|random]" >&2; return 2 ;;
+                esac
+            done
+            if [ -n "$_dp_url" ]; then
+                "$_dp_bin" --mode diag --socks "$_dp_socks" --profile "$_dp_prof" --url "$_dp_url" --json
+            else
+                "$_dp_bin" --mode diag --socks "$_dp_socks" --profile "$_dp_prof" --json
+            fi
+            return $? ;;
+        test)
+            _dp_mode=${1:-}
+            [ -n "$_dp_mode" ] || { echo "usage: psiphon probe test {youtube|gemini|aistudio|custom}" >&2; return 2; }
+            [ -n "$_dp_bin" ] || { echo "psiphon: optional psiphon-probe binary is not installed" >&2; return 1; }
+            case "$_dp_mode" in
+                youtube|gemini|aistudio|custom) ;;
+                *) echo "psiphon: unknown probe mode '$_dp_mode'" >&2; return 2 ;;
+            esac
+            if [ "$_dp_mode" = "custom" ]; then
+                [ -n "$CUSTOM_CHECK_URL" ] || { echo "psiphon: CUSTOM_CHECK_URL is not configured" >&2; return 2; }
+                "$_dp_bin" --mode custom --socks "$_dp_socks" --profile "${PROBE_TLS_PROFILE:-chrome}" \
+                    --url "$CUSTOM_CHECK_URL" --expect-code "$CUSTOM_CHECK_EXPECT_CODE" \
+                    --expect-substr "$CUSTOM_CHECK_EXPECT_SUBSTR" --timeout "$CUSTOM_CHECK_TIMEOUT_SEC" --json
+            else
+                "$_dp_bin" --mode "$_dp_mode" --socks "$_dp_socks" --profile "${PROBE_TLS_PROFILE:-chrome}" \
+                    --deny "$DENY_REGIONS" --json
+            fi
+            return $? ;;
+        *)
+            echo "usage: psiphon probe {status|diag [--url URL] [--profile P]|test <youtube|gemini|aistudio|custom>}" >&2
+            return 2 ;;
+    esac
+}
+
 do_check_service() {
     _dcs_svc=$1
     load_settings 2>/dev/null || true
     compute_status
     compute_status_extras
     _dcs_socks="127.0.0.1:${SOCKS_PORT:-10810}"
+    _dcs_probe=""
+    if [ "${PROBE_ENGINE:-curl}" = "utls" ]; then
+        _dcs_probe="$(cli_probe_bin 2>/dev/null || true)"
+    fi
     case "$_dcs_svc" in
         generic)
             "$WATCHDOG_CORE" --no-rotate
             return $?
             ;;
         youtube)
+            if [ -n "$_dcs_probe" ]; then
+                _dcs_seek=""
+                [ "$SEEK_GL_RU" = "1" ] && _dcs_seek="--seek-gl-ru"
+                # shellcheck disable=SC2086  # optional flag
+                "$_dcs_probe" --kv --mode youtube --socks "$_dcs_socks" \
+                    --profile "${PROBE_TLS_PROFILE:-chrome}" \
+                    --server-region "$STATUS_SERVER_REGION" \
+                    --deny "$DENY_REGIONS" $_dcs_seek
+                return $?
+            fi
             _dcs_bin="$(cli_check_bin psiphon-check-youtube 2>/dev/null || true)"
             [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-youtube" >&2; return 1; }
             "$_dcs_bin" --socks "$_dcs_socks" \
@@ -2164,12 +2251,22 @@ do_check_service() {
             return $?
             ;;
         gemini)
+            if [ -n "$_dcs_probe" ]; then
+                "$_dcs_probe" --kv --mode gemini --socks "$_dcs_socks" \
+                    --profile "${PROBE_TLS_PROFILE:-chrome}" --deny "$DENY_REGIONS"
+                return $?
+            fi
             _dcs_bin="$(cli_check_bin psiphon-check-gemini 2>/dev/null || true)"
             [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-gemini" >&2; return 1; }
             "$_dcs_bin" --socks "$_dcs_socks" --deny "$DENY_REGIONS" --gemini 1 --aistudio 0
             return $?
             ;;
         aistudio)
+            if [ -n "$_dcs_probe" ]; then
+                "$_dcs_probe" --kv --mode aistudio --socks "$_dcs_socks" \
+                    --profile "${PROBE_TLS_PROFILE:-chrome}" --deny "$DENY_REGIONS"
+                return $?
+            fi
             _dcs_bin="$(cli_check_bin psiphon-check-gemini 2>/dev/null || true)"
             [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-gemini" >&2; return 1; }
             "$_dcs_bin" --socks "$_dcs_socks" --deny "$DENY_REGIONS" --gemini 0 --aistudio 1
@@ -2179,6 +2276,18 @@ do_check_service() {
             if [ -z "$CUSTOM_CHECK_URL" ]; then
                 echo "psiphon: CUSTOM_CHECK_URL is not configured" >&2
                 return 2
+            fi
+            if [ -n "$_dcs_probe" ]; then
+                _dcs_rot=""
+                [ "$CUSTOM_CHECK_ROTATE" = "1" ] && _dcs_rot="--rotate"
+                # shellcheck disable=SC2086  # optional flag
+                "$_dcs_probe" --kv --mode custom --socks "$_dcs_socks" \
+                    --profile "${PROBE_TLS_PROFILE:-chrome}" \
+                    --url "$CUSTOM_CHECK_URL" \
+                    --expect-code "$CUSTOM_CHECK_EXPECT_CODE" \
+                    --expect-substr "$CUSTOM_CHECK_EXPECT_SUBSTR" \
+                    --timeout "$CUSTOM_CHECK_TIMEOUT_SEC" $_dcs_rot
+                return $?
             fi
             _dcs_bin="$(cli_check_bin psiphon-check-custom 2>/dev/null || true)"
             [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-custom" >&2; return 1; }
@@ -2760,6 +2869,7 @@ do_uninstall() {
         "$PREFIX/sbin/psiphon-check-youtube" \
         "$PREFIX/sbin/psiphon-check-gemini" \
         "$PREFIX/sbin/psiphon-check-custom" \
+        "$PREFIX/sbin/psiphon-probe" \
         "$PREFIX/sbin/psiphon-tunnel-core" \
         "$INIT_SCRIPT" \
         "$TEMPLATE_LINK" \
@@ -3265,6 +3375,8 @@ doctor_validate_settings() {
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
     WATCHDOG_PROFILE="lite"
+    PROBE_ENGINE="curl"
+    PROBE_TLS_PROFILE="chrome"
     CHECK_YOUTUBE="0"
     YOUTUBE_CHECK_INTERVAL_SEC="1800"
     YOUTUBE_CAPTCHA_CHECK="0"
@@ -3330,6 +3442,8 @@ doctor_validate_settings() {
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_dvs_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_dvs_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_dvs_val" ;;
+            PROBE_ENGINE) PROBE_ENGINE="$_dvs_val" ;;
+            PROBE_TLS_PROFILE) PROBE_TLS_PROFILE="$_dvs_val" ;;
             CHECK_YOUTUBE) CHECK_YOUTUBE="$_dvs_val" ;;
             YOUTUBE_CHECK_INTERVAL_SEC) YOUTUBE_CHECK_INTERVAL_SEC="$_dvs_val" ;;
             YOUTUBE_CAPTCHA_CHECK) YOUTUBE_CAPTCHA_CHECK="$_dvs_val" ;;
@@ -3406,6 +3520,8 @@ doctor_validate_settings() {
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) [ -n "$_dvs_err" ] || _dvs_err="invalid WATCHDOG_PROFILE '$WATCHDOG_PROFILE'" ;; esac
+    case "$PROBE_ENGINE" in curl|utls) ;; *) [ -n "$_dvs_err" ] || _dvs_err="PROBE_ENGINE must be curl or utls" ;; esac
+    case "$PROBE_TLS_PROFILE" in chrome|firefox|random) ;; *) [ -n "$_dvs_err" ] || _dvs_err="PROBE_TLS_PROFILE must be chrome, firefox or random" ;; esac
     case "$AUTOSTART_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
     if [ -n "$CUSTOM_CHECK_URL" ] && ! valid_custom_url_value "$CUSTOM_CHECK_URL"; then
         [ -n "$_dvs_err" ] || _dvs_err="invalid CUSTOM_CHECK_URL"
@@ -3491,6 +3607,9 @@ doctor_validate_settings() {
     fi
     if [ "$TURBO_MODE" = "1" ] && [ "$BULK_TEST_MB" = "0" ]; then
         doc_warn "config: TURBO_MODE=1 has no effect while BULK_TEST_MB=0 (set BULK_TEST_MB >= 1)"
+    fi
+    if [ "$PROBE_ENGINE" = "utls" ] && [ -z "$(cli_probe_bin 2>/dev/null || true)" ]; then
+        doc_warn "config: PROBE_ENGINE=utls configured but optional psiphon-probe binary is not installed (watchdog will fall back to curl)"
     fi
     if [ ! -r "$TEMPLATE_LINK" ]; then
         doc_fail "config: template missing or unreadable ($TEMPLATE_LINK)"
@@ -4629,7 +4748,7 @@ config_effect_for() {
     case "$1" in
         SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|TUNNEL_POOL_SIZE|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
-        WATCHDOG_PROFILE|POOL_PROBE_SAMPLES|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        WATCHDOG_PROFILE|PROBE_ENGINE|PROBE_TLS_PROFILE|POOL_PROBE_SAMPLES|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
         AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
         EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
@@ -4662,6 +4781,10 @@ config_schema_print() {
     _csp_row WATCHDOG_MODE "$WATCHDOG_MODE" daemon "daemon|cron" "$CONFIG_EFFECT" 1
     config_effect_for WATCHDOG_PROFILE
     _csp_row WATCHDOG_PROFILE "$WATCHDOG_PROFILE" lite "lite|generic|google|youtube|gemini|aistudio|ai|custom" "$CONFIG_EFFECT" 1
+    config_effect_for PROBE_ENGINE
+    _csp_row PROBE_ENGINE "${PROBE_ENGINE:-curl}" curl "curl|utls" "$CONFIG_EFFECT" 1
+    config_effect_for PROBE_TLS_PROFILE
+    _csp_row PROBE_TLS_PROFILE "${PROBE_TLS_PROFILE:-chrome}" chrome "chrome|firefox|random" "$CONFIG_EFFECT" 1
     config_effect_for CHECK_YOUTUBE
     _csp_row CHECK_YOUTUBE "$CHECK_YOUTUBE" 0 "0|1" "$CONFIG_EFFECT" 1
     config_effect_for YOUTUBE_CHECK_INTERVAL_SEC
@@ -4834,6 +4957,10 @@ config_validate_setting() {
             case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
         WATCHDOG_PROFILE)
             case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac ;;
+        PROBE_ENGINE)
+            case "$_cvs_val" in curl|utls) ;; *) CONFIG_VALIDATION_ERROR="PROBE_ENGINE must be curl or utls"; return 2 ;; esac ;;
+        PROBE_TLS_PROFILE)
+            case "$_cvs_val" in chrome|firefox|random) ;; *) CONFIG_VALIDATION_ERROR="PROBE_TLS_PROFILE must be chrome, firefox or random"; return 2 ;; esac ;;
         DENY_REGIONS)
             if [ -n "$_cvs_val" ]; then
                 printf '%s\n' "$_cvs_val" | grep -Eq '^[A-Z][A-Z]( [A-Z][A-Z])*$' || { CONFIG_VALIDATION_ERROR="DENY_REGIONS must be space-separated two-letter codes"; return 2; }
@@ -5825,6 +5952,11 @@ case "${1:-status}" in
     doctor)
         shift
         do_doctor "$@"
+        exit $?
+        ;;
+    probe)
+        shift
+        do_probe "$@"
         exit $?
         ;;
     -h|--help|help)

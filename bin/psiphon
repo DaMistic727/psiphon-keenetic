@@ -4244,7 +4244,7 @@ do_autostart() {
 
 do_export() {
     if [ "$#" -ne 1 ]; then
-        echo "usage: psiphon export {socks5|http|sing-box|xray}" >&2
+        echo "usage: psiphon export {socks5|http|sing-box|xray|xray-legacy}" >&2
         return 2
     fi
     _ex_fmt=$1
@@ -4274,6 +4274,12 @@ do_export() {
                 printf '{\n  "outbounds": [\n    {"type": "socks", "tag": "psiphon-socks", "server": "127.0.0.1", "server_port": %s, "version": "5"}\n  ]\n}\n' "$SOCKS_PORT"
             fi ;;
         xray)
+            if [ "$HTTP_ENABLED" = 1 ]; then
+                printf '{\n  "outbounds": [\n    {"tag": "psiphon-socks", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": %s}},\n    {"tag": "psiphon-http", "protocol": "http", "settings": {"address": "127.0.0.1", "port": %s}}\n  ]\n}\n' "$SOCKS_PORT" "$HTTP_PORT"
+            else
+                printf '{\n  "outbounds": [\n    {"tag": "psiphon-socks", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": %s}}\n  ]\n}\n' "$SOCKS_PORT"
+            fi ;;
+        xray-legacy)
             if [ "$HTTP_ENABLED" = 1 ]; then
                 printf '{\n  "outbounds": [\n    {"tag": "psiphon-socks", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %s}]}},\n    {"tag": "psiphon-http", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %s}]}}\n  ]\n}\n' "$SOCKS_PORT" "$HTTP_PORT"
             else

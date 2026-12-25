@@ -311,6 +311,28 @@ jobs:
           echo "::error::govulncheck failed to run correctly (rc=$rc)" >&2
           exit "$rc"
 
+      - name: Run govulncheck on optional psiphon-probe
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          cd project/cmd/psiphon-probe
+          report="${RUNNER_TEMP}/govulncheck-probe.txt"
+          set +e
+          "$(go env GOPATH)/bin/govulncheck" -mode=source ./... > "$report" 2>&1
+          rc=$?
+          set -e
+          cat "$report"
+          if [ "$rc" -eq 0 ] && grep -Fq "No vulnerabilities found" "$report"; then
+            echo "govulncheck (psiphon-probe): no known vulnerabilities in reachable symbols"
+            exit 0
+          fi
+          if [ "$rc" -eq 3 ]; then
+            echo "::error::govulncheck reported reachable vulnerabilities in psiphon-probe" >&2
+            exit 3
+          fi
+          echo "::error::govulncheck failed on psiphon-probe (rc=$rc)" >&2
+          exit "$rc"
+
   build:
     name: Build linux/${{ matrix.arch }}
     needs: resolve
@@ -447,6 +469,44 @@ jobs:
           chmod 755 "$out"
           (cd "$GITHUB_WORKSPACE/dist" && sha256sum "psiphon-tunnel-core-linux-${ARCH}" > "psiphon-tunnel-core-linux-${ARCH}.sha256")
 
+      - name: Build static optional psiphon-probe binary
+        timeout-minutes: 15
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+          TARGET_GOARM: ${{ matrix.goarm }}
+          TARGET_GOMIPS: ${{ matrix.gomips }}
+          PACKAGE_VERSION: ${{ needs.resolve.outputs.package_version }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
+        run: |
+          set -eu
+          export CGO_ENABLED=0
+          export GOOS=linux
+          # shellcheck disable=SC2153  # TARGET_GOARCH is provided via step env
+          export GOARCH="$TARGET_GOARCH"
+          export GOTOOLCHAIN=local
+          if [ -n "$TARGET_GOARM" ]; then
+            export GOARM="$TARGET_GOARM"
+          fi
+          if [ -n "$TARGET_GOMIPS" ]; then
+            export GOMIPS="$TARGET_GOMIPS"
+          fi
+          out="$GITHUB_WORKSPACE/dist/psiphon-probe-linux-${ARCH}"
+          repro="${out}.repro"
+          cd project/cmd/psiphon-probe
+          go mod download
+          set -- -trimpath -buildvcs=false -ldflags "-s -w -X main.version=${PACKAGE_VERSION}"
+          go build "$@" -o "$out" .
+          go build "$@" -o "$repro" .
+          if ! cmp -s "$out" "$repro"; then
+            echo "::error::Non-reproducible psiphon-probe binary build for ${ARCH}" >&2
+            exit 1
+          fi
+          rm -f "$repro"
+          chmod 755 "$out"
+          ls -lh "$out"
+          (cd "$GITHUB_WORKSPACE/dist" && sha256sum "psiphon-probe-linux-${ARCH}" > "psiphon-probe-linux-${ARCH}.sha256")
+
       - name: Install QEMU user emulation
         run: |
           set -eu
@@ -481,6 +541,21 @@ jobs:
             *) echo "Unexpected -version output for ${ARCH}" >&2; exit 1 ;;
           esac
           echo "QEMU smoke test passed for ${ARCH}"
+          probe_out="$GITHUB_WORKSPACE/dist/psiphon-probe-linux-${ARCH}"
+          test -x "$probe_out"
+          probe_info="$(file "$probe_out")"
+          printf '%s\n' "$probe_info"
+          case "$probe_info" in
+            *"statically linked"*) ;;
+            *) echo "psiphon-probe is not statically linked: $probe_info" >&2; exit 1 ;;
+          esac
+          probe_ver="$("$qemu_bin" "$probe_out" --version)"
+          printf '%s\n' "$probe_ver"
+          case "$probe_ver" in
+            *"psiphon-probe "*) ;;
+            *) echo "Unexpected psiphon-probe --version output for ${ARCH}" >&2; exit 1 ;;
+          esac
+          echo "QEMU smoke test passed for psiphon-probe (${ARCH})"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -489,6 +564,8 @@ jobs:
           path: |
             dist/psiphon-tunnel-core-linux-${{ matrix.arch }}
             dist/psiphon-tunnel-core-linux-${{ matrix.arch }}.sha256
+            dist/psiphon-probe-linux-${{ matrix.arch }}
+            dist/psiphon-probe-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -659,6 +736,25 @@ jobs:
                 exit 1
               fi
             done
+
+            probe_bin="binaries/psiphon-probe-linux-${arch}"
+            if [ ! -f "$probe_bin" ]; then
+              echo "::error::Missing built psiphon-probe binary for ${arch}: $probe_bin" >&2
+              exit 1
+            fi
+            if [ -f "binaries/psiphon-probe-linux-${arch}.sha256" ]; then
+              (cd binaries && sha256sum -c "psiphon-probe-linux-${arch}.sha256")
+            fi
+            probe_name="psiphon-probe-${PACKAGE_VERSION}-${arch}"
+            probe_root="build/${probe_name}"
+            mkdir -p "$probe_root"
+            cp "$probe_bin" "$probe_root/psiphon-probe"
+            cp project/LICENSE "$probe_root/LICENSE"
+            printf '%s\n' "$PACKAGE_VERSION" > "$probe_root/VERSION"
+            chmod 755 "$probe_root/psiphon-probe"
+            chmod 644 "$probe_root/LICENSE" "$probe_root/VERSION"
+            tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
+              --numeric-owner -C build -cf - "$probe_name" | gzip -n -9 > "dist/${probe_name}.tar.gz"
           done
 
           cp project/install.sh dist/install.sh
@@ -674,6 +770,10 @@ jobs:
               "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
               "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
               "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-aarch64.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz" \
               install.sh uninstall.sh > SHA256SUMS
           )
           chmod 644 dist/SHA256SUMS
@@ -689,6 +789,10 @@ jobs:
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-aarch64.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
             dist/install.sh
             dist/uninstall.sh
             dist/VERSION
@@ -703,6 +807,10 @@ jobs:
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
             dist/psiphon-keenetic-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-aarch64.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-armv7.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-mipsel.tar.gz
+            dist/psiphon-probe-${{ needs.resolve.outputs.package_version }}-mips.tar.gz
             dist/install.sh
             dist/uninstall.sh
             dist/VERSION
@@ -713,7 +821,7 @@ jobs:
   tests:
     name: Shell lint and Alpine tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout project
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -771,6 +879,20 @@ jobs:
           tar -xzf "${out_dir}/${asset}" -C "$out_dir" actionlint
           "${out_dir}/actionlint" --version
           "${out_dir}/actionlint" -color
+
+      - name: Set up Go for psiphon-probe tests
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.DOWNSTREAM_GO_VERSION }}
+          cache: false
+
+      - name: Run Go unit and race tests for psiphon-probe
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          cd cmd/psiphon-probe
+          go vet ./...
+          go test -v -race ./...
 
       - name: Run test suite under BusyBox ash in Alpine
         run: |
@@ -868,6 +990,10 @@ jobs:
             "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-aarch64.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz" \
             install.sh \
             uninstall.sh \
             VERSION \
@@ -913,6 +1039,10 @@ jobs:
           armv7="release/psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz"
           mipsel="release/psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz"
           mips="release/psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz"
+          probe_aarch64="release/psiphon-probe-${PACKAGE_VERSION}-aarch64.tar.gz"
+          probe_armv7="release/psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz"
+          probe_mipsel="release/psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz"
+          probe_mips="release/psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz"
           install="release/install.sh"
           uninstall="release/uninstall.sh"
           version_file="release/VERSION"
@@ -946,6 +1076,7 @@ jobs:
           echo "Creating release ${tag} at ${GITHUB_SHA} (title: ${release_title})"
           if ! gh release create "$tag" \
             "$aarch64" "$armv7" "$mipsel" "$mips" \
+            "$probe_aarch64" "$probe_armv7" "$probe_mipsel" "$probe_mips" \
             "$install" "$uninstall" "$version_file" "$sums" \
             --target "$GITHUB_SHA" \
             --title "$release_title" \

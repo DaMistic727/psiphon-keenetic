@@ -102,6 +102,8 @@ GOMEMLIMIT="64MiB"
 WATCHDOG_ENABLED="1"
 WATCHDOG_MODE="daemon"
 WATCHDOG_PROFILE="lite"
+PROBE_ENGINE="curl"
+PROBE_TLS_PROFILE="chrome"
 CHECK_YOUTUBE="0"
 YOUTUBE_CHECK_INTERVAL_SEC="1800"
 YOUTUBE_CAPTCHA_CHECK="0"
@@ -192,6 +194,7 @@ CAND_POOL_UNIQUE_IPS="0"
 
 WD_NOTICES_LOADED=0
 WD_LIB_DIR=""
+WD_PROBE_WARNED=0
 CHK_VERDICT=""
 CHK_DETAIL=""
 CHK_GL=""
@@ -681,6 +684,8 @@ load_settings() {
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_set_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_set_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_set_val" ;;
+            PROBE_ENGINE) PROBE_ENGINE="$_set_val" ;;
+            PROBE_TLS_PROFILE) PROBE_TLS_PROFILE="$_set_val" ;;
             CHECK_YOUTUBE) CHECK_YOUTUBE="$_set_val" ;;
             YOUTUBE_CHECK_INTERVAL_SEC) YOUTUBE_CHECK_INTERVAL_SEC="$_set_val" ;;
             YOUTUBE_CAPTCHA_CHECK) YOUTUBE_CAPTCHA_CHECK="$_set_val" ;;
@@ -728,6 +733,8 @@ validate_settings() {
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) WATCHDOG_ENABLED=1 ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) WATCHDOG_MODE=daemon ;; esac
     case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) WATCHDOG_PROFILE=lite ;; esac
+    case "$PROBE_ENGINE" in curl|utls) ;; *) PROBE_ENGINE=curl ;; esac
+    case "$PROBE_TLS_PROFILE" in chrome|firefox|random) ;; *) PROBE_TLS_PROFILE=chrome ;; esac
     case "$CHECK_YOUTUBE" in 0|1) ;; *) CHECK_YOUTUBE=0 ;; esac
     case "$YOUTUBE_CAPTCHA_CHECK" in 0|1) ;; *) YOUTUBE_CAPTCHA_CHECK=0 ;; esac
     case "$YOUTUBE_COMMENTS_CHECK" in 0|1) ;; *) YOUTUBE_COMMENTS_CHECK=0 ;; esac
@@ -835,6 +842,22 @@ wd_check_bin() {
     if [ -x "$_wcb_dir/$_wcb_name" ]; then
         printf '%s\n' "$_wcb_dir/$_wcb_name"
         return 0
+    fi
+    return 1
+}
+
+wd_probe_bin() {
+    [ "$PROBE_ENGINE" = "utls" ] || return 1
+    if [ -n "${PSIPHON_PROBE_BIN:-}" ] && [ -x "$PSIPHON_PROBE_BIN" ]; then
+        printf '%s\n' "$PSIPHON_PROBE_BIN"
+        return 0
+    fi
+    if wd_check_bin psiphon-probe; then
+        return 0
+    fi
+    if [ "$WD_PROBE_WARNED" = 0 ]; then
+        log_msg "PROBE_ENGINE=utls requested but psiphon-probe binary not found; falling back to curl"
+        WD_PROBE_WARNED=1
     fi
     return 1
 }
@@ -2197,18 +2220,36 @@ evaluate_tunnel() {
             _et_yt_last=$ST_LAST_GOOGLE_CHECK
         fi
         if service_due "$_et_yt_last" "$EFF_YOUTUBE_INTERVAL" "$_et_mode"; then
-            _et_yt_bin="$(wd_check_bin psiphon-check-youtube 2>/dev/null || true)"
-            if [ -n "$_et_yt_bin" ]; then
-                _et_yt_out="$("$_et_yt_bin" \
+            _et_yt_probe="$(wd_probe_bin 2>/dev/null || true)"
+            _et_yt_bin=""
+            if [ -n "$_et_yt_probe" ]; then
+                _et_yt_seek_flag=""
+                [ "$SEEK_GL_RU" = "1" ] && _et_yt_seek_flag="--seek-gl-ru"
+                # shellcheck disable=SC2086  # optional flag
+                _et_yt_out="$("$_et_yt_probe" --kv --mode youtube \
                     --socks "127.0.0.1:$SOCKS_PORT" \
+                    --profile "$PROBE_TLS_PROFILE" \
                     --server-region "$CAND_SERVER_REGION" \
                     --deny "$DENY_REGIONS" \
-                    --seek-gl-ru "$SEEK_GL_RU" \
-                    --captcha "$YOUTUBE_CAPTCHA_CHECK" \
-                    --comments "$YOUTUBE_COMMENTS_CHECK" \
-                    --comments-rotate "$YOUTUBE_COMMENTS_ROTATE" \
-                    --stalled-check "$EFF_YOUTUBE_STALLED" 2>/dev/null)"
+                    $_et_yt_seek_flag 2>/dev/null)"
                 _et_yt_rc=$?
+                _et_yt_bin="probe"
+            else
+                _et_yt_bin="$(wd_check_bin psiphon-check-youtube 2>/dev/null || true)"
+                if [ -n "$_et_yt_bin" ]; then
+                    _et_yt_out="$("$_et_yt_bin" \
+                        --socks "127.0.0.1:$SOCKS_PORT" \
+                        --server-region "$CAND_SERVER_REGION" \
+                        --deny "$DENY_REGIONS" \
+                        --seek-gl-ru "$SEEK_GL_RU" \
+                        --captcha "$YOUTUBE_CAPTCHA_CHECK" \
+                        --comments "$YOUTUBE_COMMENTS_CHECK" \
+                        --comments-rotate "$YOUTUBE_COMMENTS_ROTATE" \
+                        --stalled-check "$EFF_YOUTUBE_STALLED" 2>/dev/null)"
+                    _et_yt_rc=$?
+                fi
+            fi
+            if [ -n "$_et_yt_bin" ]; then
                 parse_check_output "$_et_yt_out"
                 if [ "$_et_yt_rc" -eq 5 ] && [ "$CHK_VERDICT" = "local-error" ]; then
                     EVAL_OUTCOME="local_error"
@@ -2271,13 +2312,26 @@ evaluate_tunnel() {
     # Level 4b: Gemini check
     if [ "$EFF_CHECK_GEMINI" = "1" ]; then
         if service_due "$ST_LAST_GEMINI_CHECK" "$GEMINI_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_gm_bin="$(wd_check_bin psiphon-check-gemini 2>/dev/null || true)"
-            if [ -n "$_et_gm_bin" ]; then
-                _et_gm_out="$("$_et_gm_bin" \
+            _et_gm_probe="$(wd_probe_bin 2>/dev/null || true)"
+            _et_gm_bin=""
+            if [ -n "$_et_gm_probe" ]; then
+                _et_gm_out="$("$_et_gm_probe" --kv --mode gemini \
                     --socks "127.0.0.1:$SOCKS_PORT" \
-                    --deny "$DENY_REGIONS" \
-                    --gemini 1 --aistudio 0 2>/dev/null)"
+                    --profile "$PROBE_TLS_PROFILE" \
+                    --deny "$DENY_REGIONS" 2>/dev/null)"
                 _et_gm_rc=$?
+                _et_gm_bin="probe"
+            else
+                _et_gm_bin="$(wd_check_bin psiphon-check-gemini 2>/dev/null || true)"
+                if [ -n "$_et_gm_bin" ]; then
+                    _et_gm_out="$("$_et_gm_bin" \
+                        --socks "127.0.0.1:$SOCKS_PORT" \
+                        --deny "$DENY_REGIONS" \
+                        --gemini 1 --aistudio 0 2>/dev/null)"
+                    _et_gm_rc=$?
+                fi
+            fi
+            if [ -n "$_et_gm_bin" ]; then
                 parse_check_output "$_et_gm_out"
                 if [ "$_et_gm_rc" -eq 5 ]; then
                     EVAL_OUTCOME="local_error"
@@ -2321,13 +2375,26 @@ evaluate_tunnel() {
     # Level 4c: Google AI Studio check
     if [ "$EFF_CHECK_AISTUDIO" = "1" ]; then
         if service_due "$ST_LAST_AISTUDIO_CHECK" "$AISTUDIO_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_ai_bin="$(wd_check_bin psiphon-check-gemini 2>/dev/null || true)"
-            if [ -n "$_et_ai_bin" ]; then
-                _et_ai_out="$("$_et_ai_bin" \
+            _et_ai_probe="$(wd_probe_bin 2>/dev/null || true)"
+            _et_ai_bin=""
+            if [ -n "$_et_ai_probe" ]; then
+                _et_ai_out="$("$_et_ai_probe" --kv --mode aistudio \
                     --socks "127.0.0.1:$SOCKS_PORT" \
-                    --deny "$DENY_REGIONS" \
-                    --gemini 0 --aistudio 1 2>/dev/null)"
+                    --profile "$PROBE_TLS_PROFILE" \
+                    --deny "$DENY_REGIONS" 2>/dev/null)"
                 _et_ai_rc=$?
+                _et_ai_bin="probe"
+            else
+                _et_ai_bin="$(wd_check_bin psiphon-check-gemini 2>/dev/null || true)"
+                if [ -n "$_et_ai_bin" ]; then
+                    _et_ai_out="$("$_et_ai_bin" \
+                        --socks "127.0.0.1:$SOCKS_PORT" \
+                        --deny "$DENY_REGIONS" \
+                        --gemini 0 --aistudio 1 2>/dev/null)"
+                    _et_ai_rc=$?
+                fi
+            fi
+            if [ -n "$_et_ai_bin" ]; then
                 parse_check_output "$_et_ai_out"
                 if [ "$_et_ai_rc" -eq 5 ]; then
                     EVAL_OUTCOME="local_error"
@@ -2371,16 +2438,36 @@ evaluate_tunnel() {
     # Level 4d: Custom HTTPS service check
     if [ "$EFF_CHECK_CUSTOM" = "1" ] && [ -n "$CUSTOM_CHECK_URL" ]; then
         if service_due "$ST_LAST_CUSTOM_CHECK" "$CUSTOM_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_cu_bin="$(wd_check_bin psiphon-check-custom 2>/dev/null || true)"
-            if [ -n "$_et_cu_bin" ]; then
-                _et_cu_out="$("$_et_cu_bin" \
+            _et_cu_probe="$(wd_probe_bin 2>/dev/null || true)"
+            _et_cu_bin=""
+            if [ -n "$_et_cu_probe" ]; then
+                _et_cu_rot_flag=""
+                [ "$CUSTOM_CHECK_ROTATE" = "1" ] && _et_cu_rot_flag="--rotate"
+                # shellcheck disable=SC2086  # optional flag
+                _et_cu_out="$("$_et_cu_probe" --kv --mode custom \
                     --socks "127.0.0.1:$SOCKS_PORT" \
+                    --profile "$PROBE_TLS_PROFILE" \
                     --url "$CUSTOM_CHECK_URL" \
                     --expect-code "$CUSTOM_CHECK_EXPECT_CODE" \
                     --expect-substr "$CUSTOM_CHECK_EXPECT_SUBSTR" \
                     --timeout "$CUSTOM_CHECK_TIMEOUT_SEC" \
-                    --rotate "$CUSTOM_CHECK_ROTATE" 2>/dev/null)"
+                    $_et_cu_rot_flag 2>/dev/null)"
                 _et_cu_rc=$?
+                _et_cu_bin="probe"
+            else
+                _et_cu_bin="$(wd_check_bin psiphon-check-custom 2>/dev/null || true)"
+                if [ -n "$_et_cu_bin" ]; then
+                    _et_cu_out="$("$_et_cu_bin" \
+                        --socks "127.0.0.1:$SOCKS_PORT" \
+                        --url "$CUSTOM_CHECK_URL" \
+                        --expect-code "$CUSTOM_CHECK_EXPECT_CODE" \
+                        --expect-substr "$CUSTOM_CHECK_EXPECT_SUBSTR" \
+                        --timeout "$CUSTOM_CHECK_TIMEOUT_SEC" \
+                        --rotate "$CUSTOM_CHECK_ROTATE" 2>/dev/null)"
+                    _et_cu_rc=$?
+                fi
+            fi
+            if [ -n "$_et_cu_bin" ]; then
                 parse_check_output "$_et_cu_out"
                 if [ "$_et_cu_rc" -eq 5 ]; then
                     EVAL_OUTCOME="local_error"

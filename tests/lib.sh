@@ -406,7 +406,7 @@ install_production_files() {
     install_script "$REPO_DIR/sbin/psiphon-supervisor" "$PREFIX/sbin/psiphon-supervisor"
     install_script "$REPO_DIR/sbin/psiphon-watchdog" "$PREFIX/sbin/psiphon-watchdog"
     install_script "$REPO_DIR/sbin/psiphon-watchdogd" "$PREFIX/sbin/psiphon-watchdogd"
-    for _ipf_chk in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+    for _ipf_chk in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
         if [ -f "$REPO_DIR/sbin/$_ipf_chk" ]; then
             install_script "$REPO_DIR/sbin/$_ipf_chk" "$PREFIX/sbin/$_ipf_chk"
         fi

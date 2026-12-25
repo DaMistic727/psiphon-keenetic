@@ -2,6 +2,37 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.4.0 — Unreleased
+
+Advanced Networking milestone (Stage P2: Multi-instance, Tunnel Pool, optional
+Go `uTLS` `psiphon-probe`, and experimental Keenetic NDM Proxy integration).
+Preserves 100% backward compatibility with single-instance `default` setups,
+`TUNNEL_POOL_SIZE=1` and `PROBE_ENGINE=curl` lightweight defaults, transactional
+updates/rollback, `schema_version=1` JSON/KV API, and zero mandatory heavy
+dependencies.
+
+### Added
+
+- **Multi-instance support (P2-1):**
+  - Isolated named instances (`^[a-z0-9][a-z0-9_-]{0,23}$`) with per-instance `settings.conf`, `psiphon.config`, datastore (`/opt/var/lib/psiphon/instances/<name>/data`), runtime/PID/locks/generation/state/logs (`/tmp/psiphon/instances/<name>/{run,state,log}`), while keeping all `default` paths and commands 100% unchanged.
+  - Global `-i|--instance <name>` CLI flag and `PSIPHON_INSTANCE` environment variable; `psiphon instance list [--json] | status | create <name> --socks-port <N> [...] | delete <name> --yes [--keep-config]`.
+  - Cross-instance static + live `/proc/net/tcp{,6}` port conflict checks and `/proc/meminfo` RAM budget advisory warnings.
+  - Sibling-safe `stop_orphans()`, global `S99psiphon start|stop|restart` across `default` and named instances (respecting `AUTOSTART_ENABLED`), and multi-instance transactional `install.sh --update` and `psiphon rollback`.
+  - Additive `schema_version=1` JSON/KV field `instance` and TUI header `[<instance>]` indicator.
+- **Tunnel Pool (`TUNNEL_POOL_SIZE`, P2-2):**
+  - Added `TUNNEL_POOL_SIZE` (`1..8`, default `1`) rendered into `psiphon.config` and `POOL_PROBE_SAMPLES` (`0..8`, default `0` = auto `min(pool, 3)` when `> 1`) per instance.
+  - Adapted Watchdog 2.0 for multi-tunnel evaluation: partial degradation (`1 <= active < TUNNEL_POOL_SIZE`) marks `pool_degraded=1` without false rotation when probes pass; `active=0` triggers `tunnel-dead`; multi-sample SOCKS5 trace probing counts distinct egress IPs (`pool_unique_ips`) and detects any `DENY_REGIONS` node hiding in the pool.
+  - Added non-blocking technical RAM / `GOMEMLIMIT` advisory warnings (`48 + TUNNEL_POOL_SIZE * 16` MiB formula and `<= 128 MB` RAM warning) in `psiphon doctor` and `psiphon config set`.
+  - Extended `status --json` / `status --kv` additively with `tunnel.pool_size`, `tunnel.pool_degraded`, and `tunnel.pool_unique_ips`; compatible with `REGION_POOL`, service-aware checks, and multi-instance.
+- **Optional static Go `psiphon-probe` with `uTLS` + HTTP/2 (P2-3):**
+  - Added standalone Go module `cmd/psiphon-probe` using `refraction-networking/utls` (`chrome`, `firefox`, `random`), HTTP/2 ALPN (`h2` + HTTP/1.1 fallback), strict **SOCKS5-only** dialer (no `ProxyFromEnvironment`, no direct WAN fallback), strict `context.WithTimeout` / `SIGINT`/`SIGTERM` cancellation, structured JSON (`--json`, including explicit `"browser_emulation":"tls-h2-only"` note) and watchdog-compatible `--kv` output for `youtube`, `gemini`, `aistudio`, `custom`, and `diag` modes.
+  - Added `PROBE_ENGINE=curl|utls` (default `curl` lightweight mode) and `PROBE_TLS_PROFILE=chrome|firefox|random`, `psiphon probe status|diag|test`, and automatic fallback to POSIX `curl` modules whenever the optional `psiphon-probe` binary is absent.
+  - Packaged `psiphon-probe-<ver>-<arch>.tar.gz` as separate optional release assets across `aarch64`, `armv7`, `mipsel`, and `mips` (reproducible static builds, QEMU user-mode smoke tests, `go test -race`, and `govulncheck` audit in CI — zero size bloat added to main router tarballs).
+- **Keenetic NDM Proxy integration (`experimental`, P2-4):**
+  - Added `sbin/psiphon-ndm`, `psiphon [-i <name>] ndm status|setup|remove`, and conditional TUI menu entry (`Settings -> Keenetic NDM Proxy (experimental)` when `ndmc` is present).
+  - Implements KeeneticOS/NetcrazeOS `>= 3.9` + `proxy` component capability detection, safe loopback binding (`proxy upstream 127.0.0.1 <SOCKS_PORT>`, `proxy protocol socks5`, no `socks5-udp`), idempotent setup/remove, foreign `Proxy<N>` ownership protection, read-only coexistence detection (`awg-manager`, `FIRC`, `XKeen`, `Hydra`), and strict non-interference with user routing policies (`ip policy` / `ip global` are never modified).
+  - Marked as `experimental` pending physical Keenetic/Netcraze hardware verification; added `docs/ndm-proxy-field-test.md`.
+
 ## 0.3.0 — 2026-12-25
 
 Intelligent Watchdog milestone (Stage P1: PR #7, #8, #9, #10). Adds region

@@ -30,11 +30,12 @@ for the shell TUI and small scripts. It is derived from the exact same
 
 | Key | Meaning |
 | --- | --- |
+| `instance` | Active instance name (`default` or named instance). |
 | `state` | `STOPPED`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `BACKOFF`, `UPSTREAM_DOWN`, `LOCAL_ERROR`, `UNKNOWN`. |
 | `strict_ok` | `1` only for `CONNECTED`, else `0`. |
 | `service.running`, `service.pid`, `service.state`, `service.uptime_sec`, `service.restarts`, `service.last_exit`, `service.backoff_sec` | Supervisor state. |
 | `client.running`, `client.pid`, `client.generation`, `client.uptime_sec`, `client.active_tunnels` | Tunnel client state and fresh active tunnel count from `NoticeTunnels`. |
-| `tunnel.verified`, `tunnel.fresh`, `tunnel.stale`, `tunnel.exit_ip`, `tunnel.country`, `tunnel.server_region`, `tunnel.generation`, `tunnel.last_check`, `tunnel.last_success`, `tunnel.age_sec`, `tunnel.last_result`, `tunnel.last_reason`, `tunnel.error_class` | Verified/fresh tunnel data only; stale exit IP/country/server_region are empty. |
+| `tunnel.verified`, `tunnel.fresh`, `tunnel.stale`, `tunnel.exit_ip`, `tunnel.country`, `tunnel.server_region`, `tunnel.generation`, `tunnel.last_check`, `tunnel.last_success`, `tunnel.age_sec`, `tunnel.last_result`, `tunnel.last_reason`, `tunnel.error_class`, `tunnel.pool_size`, `tunnel.pool_degraded`, `tunnel.pool_unique_ips` | Verified/fresh tunnel data only; stale exit IP/country/server_region are empty. `pool_*` fields report configured `TUNNEL_POOL_SIZE`, partial pool degradation (`0\|1`), and distinct egress IPs observed across pool trace samples. |
 | `listener.port`, `listener.state` | Local listener port (`null`/empty if invalid) and `loopback|wildcard|other|no|unknown`. |
 | `watchdog.enabled`, `watchdog.mode`, `watchdog.profile`, `watchdog.daemon_running`, `watchdog.daemon_pid`, `watchdog.core_state`, `watchdog.check_interval_sec`, `watchdog.retry_interval_sec`, `watchdog.turbo_mode`, `watchdog.checks_enabled` | Watchdog configuration, daemon/check state, Turbo Mode flag, and CSV of active service checks. |
 | `region.requested`, `region.device`, `region.pool`, `region.active`, `region.last_good` | Requested `EGRESS_REGION`, `DEVICE_REGION`, configured `REGION_POOL`, and tmpfs runtime active/last-good pool region. |
@@ -47,6 +48,7 @@ for the shell TUI and small scripts. It is derived from the exact same
 | `autostart.enabled` | `AUTOSTART_ENABLED` (`1` when absent in old settings). |
 | `http.enabled` | `HTTP_ENABLED` setting. |
 | `config.valid` | `1` when `settings.conf` parses and passes validation, else `0`. |
+| `ndm.capable` | `1` when `ndmc` is present (Keenetic/Netcraze router environment), else `0`. |
 
 ## Related machine-readable commands
 
@@ -59,4 +61,7 @@ for the shell TUI and small scripts. It is derived from the exact same
 - `psiphon speedtest [--size 1..32] [--parallel 1..4] --json` — structured speed test result (graceful fallback to 1 stream if `curl` lacks `--parallel`); progress/errors go to stderr.
 - `psiphon check --service <generic|youtube|gemini|aistudio|custom|all>` — direct service-aware check returning structured `verdict=... detail=...`.
 - `psiphon pool [show|<CC...>|clear]` — manage `REGION_POOL` and inspect tmpfs runtime `active_region` / `last_good_region`.
+- `psiphon instance <list [--json]|status|create <name> --socks-port <N>|delete <name> --yes>` — manage isolated named instances (use `psiphon -i <name> <command>` to target one).
+- `psiphon probe <status|diag|test <mode>>` — inspect and run optional static Go `uTLS` `psiphon-probe` (`PROBE_ENGINE=curl|utls`, strictly SOCKS5-only).
+- `psiphon ndm <status|setup|remove>` — optional (`experimental`) Keenetic/Netcraze NDM `Proxy<N>` loopback integration (never modifies user routing policies).
 - `psiphon report --output FILE` — local-only masked diagnostic report (never uploaded).

@@ -486,6 +486,7 @@ tui_kv_assign() {
         autostart.enabled) TS_AUTOSTART_ENABLED=$_tka_val ;;
         http.enabled) TS_HTTP_ENABLED=$_tka_val ;;
         config.valid) TS_CONFIG_VALID=$_tka_val ;;
+        ndm.capable) TS_NDM_CAPABLE=$_tka_val ;;
         *) ;;
     esac
 }
@@ -540,6 +541,7 @@ tui_reset_status() {
     TS_AUTOSTART_ENABLED=1
     TS_HTTP_ENABLED=0
     TS_CONFIG_VALID=1
+    TS_NDM_CAPABLE=0
 }
 
 tui_load_status() {
@@ -1092,6 +1094,9 @@ tui_draw_settings() {
     ui_t settings_memory; ui_menu_item 3 "$UI_MSG"
     ui_t settings_autostart; ui_menu_item 4 "$UI_MSG"
     ui_t settings_export; ui_menu_item 5 "$UI_MSG"
+    if [ "${TS_NDM_CAPABLE:-0}" = 1 ]; then
+        ui_t settings_ndm; ui_menu_item 6 "$UI_MSG"
+    fi
     ui_t settings_back; ui_menu_item b "$UI_MSG"
     printf '\n'
     tui_prompt_only prompt_select_action
@@ -2548,6 +2553,73 @@ tui_menu_export() {
     done
 }
 
+tui_menu_ndm() {
+    while :; do
+        TUI_SIGNAL=0
+        ui_screen_enter
+        ui_screen_clear
+        ui_t title_ndm; ui_card_begin "$UI_MSG"
+        tui_backend_capture "$TUI_TMP/ndm.out" "$TUI_TMP/ndm.err" ndm status
+        _tmn_if="none"
+        _tmn_cap="0"
+        _tmn_os="unknown"
+        if [ -r "$TUI_TMP/ndm.out" ]; then
+            while IFS= read -r _tmn_l || [ -n "$_tmn_l" ]; do
+                case "$_tmn_l" in
+                    interface=*) _tmn_if=${_tmn_l#interface=} ;;
+                    capable=*) _tmn_cap=${_tmn_l#capable=} ;;
+                    os_version=*) _tmn_os=${_tmn_l#os_version=} ;;
+                esac
+            done < "$TUI_TMP/ndm.out"
+        fi
+        ui_card_row "KeeneticOS" "$(ui_sanitize "$_tmn_os")"
+        ui_card_row "Proxy" "$(ui_sanitize "$_tmn_if")"
+        ui_card_row "Capable" "$([ "$_tmn_cap" = 1 ] && printf yes || printf no)"
+        ui_card_end
+        printf '\n'
+        ui_t ndm_setup; ui_menu_item 1 "$UI_MSG"
+        ui_t ndm_remove; ui_menu_item 2 "$UI_MSG"
+        ui_t settings_back; ui_menu_item b "$UI_MSG"
+        printf '\n'
+        tui_prompt_only prompt_select_action
+        tui_read_line
+        case "$TUI_READ_STATUS" in
+            signal) tui_exit_now "$TUI_SIGNAL" ;;
+            eof) tui_exit_now 0 ;;
+        esac
+        tui_trim_input
+        case "$TUI_INPUT" in
+            1)
+                tui_backend_capture "$TUI_TMP/ndm.act" "$TUI_TMP/ndm.aerr" ndm setup --yes
+                _tmn_rc=$?
+                ui_restore_terminal
+                printf '\n'
+                if [ "$_tmn_rc" = 0 ]; then
+                    ui_t msg_saved; ui_message_ok "$UI_MSG"
+                else
+                    tui_first_line "$TUI_TMP/ndm.aerr"
+                    ui_message_error "${TUI_FIRST_LINE:-ndm setup failed}"
+                fi
+                tui_pause_enter ;;
+            2)
+                tui_backend_capture "$TUI_TMP/ndm.act" "$TUI_TMP/ndm.aerr" ndm remove --yes
+                _tmn_rc=$?
+                ui_restore_terminal
+                printf '\n'
+                if [ "$_tmn_rc" = 0 ]; then
+                    ui_t msg_saved; ui_message_ok "$UI_MSG"
+                else
+                    tui_first_line "$TUI_TMP/ndm.aerr"
+                    ui_message_error "${TUI_FIRST_LINE:-ndm remove failed}"
+                fi
+                tui_pause_enter ;;
+            b|B) return 0 ;;
+            r|R|'') ;;
+            *) tui_invalid_choice "$TUI_INPUT" ;;
+        esac
+    done
+}
+
 tui_menu_settings() {
     while :; do
         TUI_SIGNAL=0
@@ -2564,6 +2636,12 @@ tui_menu_settings() {
             3) tui_settings_list_loop "GOMEMLIMIT" memory ;;
             4) tui_menu_autostart ;;
             5) tui_menu_export ;;
+            6)
+                if [ "${TS_NDM_CAPABLE:-0}" = 1 ]; then
+                    tui_menu_ndm
+                else
+                    tui_invalid_choice "$TUI_INPUT"
+                fi ;;
             b|B) return 0 ;;
             r|R) ;;
             '') ;;

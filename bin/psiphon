@@ -170,7 +170,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon [-i|--instance NAME] {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate] [--service generic|youtube|gemini|aistudio|custom|all]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|pool [show|<CC...>|clear]|instance <list|status|create|delete>|doctor|config|autostart|export|regions|report|speedtest [--size 1..32] [--parallel 1..4] [--json]|menu}"
+    echo "usage: psiphon [-i|--instance NAME] {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate] [--service generic|youtube|gemini|aistudio|custom|all]|probe <status|diag|test>|ndm <status|setup|remove>|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|pool [show|<CC...>|clear]|instance <list|status|create|delete>|doctor|config|autostart|export|regions|report|speedtest [--size 1..32] [--parallel 1..4] [--json]|menu}"
 }
 
 read_pid() {
@@ -1718,6 +1718,13 @@ print_status_kv() {
     kv_emit autostart.enabled "${STATUS_AUTOSTART_ENABLED:-1}"
     kv_emit http.enabled "${STATUS_HTTP_ENABLED:-0}"
     kv_emit config.valid "$(_pskv_bool "$STATUS_CONFIG_VALID")"
+    _pskv_ndm_cap=0
+    if [ -n "${PSIPHON_NDMC_BIN:-}" ]; then
+        [ -x "$PSIPHON_NDMC_BIN" ] && _pskv_ndm_cap=1
+    elif command -v ndmc >/dev/null 2>&1 || [ -x /usr/bin/ndmc ]; then
+        _pskv_ndm_cap=1
+    fi
+    kv_emit ndm.capable "$_pskv_ndm_cap"
 }
 
 print_status_json() {
@@ -2152,6 +2159,13 @@ cli_probe_bin() {
         return 0
     fi
     cli_check_bin psiphon-probe
+}
+
+do_ndm() {
+    _dndm_bin="$(cli_check_bin psiphon-ndm 2>/dev/null || true)"
+    [ -n "$_dndm_bin" ] || { echo "psiphon: helper missing: psiphon-ndm" >&2; return 1; }
+    PSIPHON_INSTANCE="$INSTANCE" PSIPHON_ROOT="$ROOT" "$_dndm_bin" "$@"
+    return $?
 }
 
 do_probe() {
@@ -2869,6 +2883,7 @@ do_uninstall() {
         "$PREFIX/sbin/psiphon-check-youtube" \
         "$PREFIX/sbin/psiphon-check-gemini" \
         "$PREFIX/sbin/psiphon-check-custom" \
+        "$PREFIX/sbin/psiphon-ndm" \
         "$PREFIX/sbin/psiphon-probe" \
         "$PREFIX/sbin/psiphon-tunnel-core" \
         "$INIT_SCRIPT" \
@@ -3800,7 +3815,7 @@ do_doctor() {
         doctor_link_check "$PREFIX/sbin/psiphon-supervisor" "$_dd_base/sbin/psiphon-supervisor" exec || _dd_links_bad=1
         doctor_link_check "$PREFIX/sbin/psiphon-watchdog" "$_dd_base/sbin/psiphon-watchdog" exec || _dd_links_bad=1
         doctor_link_check "$PREFIX/sbin/psiphon-watchdogd" "$_dd_base/sbin/psiphon-watchdogd" exec || _dd_links_bad=1
-        for _dd_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+        for _dd_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
             if [ -f "$_dd_base/sbin/$_dd_opt" ]; then
                 doctor_link_check "$PREFIX/sbin/$_dd_opt" "$_dd_base/sbin/$_dd_opt" exec || _dd_links_bad=1
             fi
@@ -4016,7 +4031,7 @@ cli_link_links_for() {
     cli_link_one "$PREFIX/sbin/psiphon-supervisor" "$_cll_base/sbin/psiphon-supervisor" || return 1
     cli_link_one "$PREFIX/sbin/psiphon-watchdog" "$_cll_base/sbin/psiphon-watchdog" || return 1
     cli_link_one "$PREFIX/sbin/psiphon-watchdogd" "$_cll_base/sbin/psiphon-watchdogd" || return 1
-    for _cll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+    for _cll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
         if [ -f "$_cll_base/sbin/$_cll_opt" ]; then
             cli_link_one "$PREFIX/sbin/$_cll_opt" "$_cll_base/sbin/$_cll_opt" || return 1
         else
@@ -5957,6 +5972,14 @@ case "${1:-status}" in
     probe)
         shift
         do_probe "$@"
+        exit $?
+        ;;
+    ndm)
+        shift
+        case "${1:-status}" in
+            setup|remove) require_root || exit 1 ;;
+        esac
+        do_ndm "$@"
         exit $?
         ;;
     -h|--help|help)

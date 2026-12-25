@@ -1,0 +1,455 @@
+#!/bin/sh
+# Optional (experimental) Keenetic/Netcraze NDM Proxy<N> integration helper.
+#
+# Usage: psiphon-ndm {status|setup [--interface ProxyN] [--yes]|remove [--interface ProxyN] [--yes]}
+#
+# Guarantees:
+# - Strictly binds NDM Proxy<N> upstream to loopback 127.0.0.1:<SOCKS_PORT>
+#   with protocol socks5 (TCP-only; never enables socks5-udp).
+# - NEVER modifies user routing policies (ip policy / ip global).
+# - NEVER overwrites or deletes a foreign Proxy<N> interface owned by another
+#   tool (awg-manager, FIRC, XKeen, Hydra, or manual user configuration).
+# - Idempotent setup and remove.
+# - Experimental: not yet field-verified on physical Keenetic/Netcraze hardware.
+
+set -u
+set -f
+umask 077
+
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+CR="$(printf '\r')"
+
+INSTANCE="${PSIPHON_INSTANCE:-default}"
+[ -n "$INSTANCE" ] || INSTANCE="default"
+case "$INSTANCE" in
+    default) ;;
+    all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*)
+        printf 'psiphon-ndm: invalid PSIPHON_INSTANCE: %s\n' "$INSTANCE" >&2
+        exit 2 ;;
+    *)
+        [ "${#INSTANCE}" -le 24 ] || {
+            printf 'psiphon-ndm: invalid PSIPHON_INSTANCE (too long): %s\n' "$INSTANCE" >&2
+            exit 2
+        } ;;
+esac
+
+if [ "$INSTANCE" = "default" ]; then
+    SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+else
+    SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+fi
+
+OWN_DESC="psiphon-keenetic ($INSTANCE)"
+SOCKS_PORT="10810"
+
+usage() {
+    printf 'usage: psiphon-ndm {status|setup [--interface ProxyN] [--yes]|remove [--interface ProxyN] [--yes]}\n'
+}
+
+load_socks_port() {
+    [ -r "$SETTINGS" ] || return 0
+    while IFS= read -r _lsp_line || [ -n "$_lsp_line" ]; do
+        _lsp_line=${_lsp_line%"$CR"}
+        case "$_lsp_line" in
+            SOCKS_PORT=*)
+                _lsp_val=${_lsp_line#SOCKS_PORT=}
+                case "$_lsp_val" in
+                    \"*\") _lsp_val=${_lsp_val#\"}; _lsp_val=${_lsp_val%\"} ;;
+                    \'*\') _lsp_val=${_lsp_val#\'}; _lsp_val=${_lsp_val%\'} ;;
+                esac
+                SOCKS_PORT=$_lsp_val
+                ;;
+        esac
+    done < "$SETTINGS"
+}
+
+valid_port() {
+    case "${1:-}" in
+        ''|*[!0-9]*|0*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] 2>/dev/null && [ "$1" -le 65535 ] 2>/dev/null
+}
+
+valid_proxy_if() {
+    case "${1:-}" in
+        Proxy[0-9]|Proxy1[0-5]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+find_ndmc() {
+    NDMC_BIN=""
+    if [ -n "${PSIPHON_NDMC_BIN:-}" ]; then
+        if [ -x "$PSIPHON_NDMC_BIN" ]; then
+            NDMC_BIN=$PSIPHON_NDMC_BIN
+            return 0
+        fi
+        return 1
+    fi
+    if command -v ndmc >/dev/null 2>&1; then
+        NDMC_BIN=$(command -v ndmc)
+        return 0
+    fi
+    for _fn_p in /usr/bin/ndmc /bin/ndmc /opt/bin/ndmc; do
+        if [ -x "$_fn_p" ]; then
+            NDMC_BIN=$_fn_p
+            return 0
+        fi
+    done
+    return 1
+}
+
+ndmc_run() {
+    "$NDMC_BIN" -c "$1" 2>/dev/null
+}
+
+# Parse KeeneticOS / NetcrazeOS version (e.g. "release: 4.2.1" or "3.9.8")
+# and check >= 3.9. Sets NDM_OS_VERSION and NDM_OS_OK (0|1).
+check_os_version() {
+    NDM_OS_VERSION="unknown"
+    NDM_OS_OK=0
+    _cov_raw="$(ndmc_run "show version" || true)"
+    _cov_ver="$(printf '%s\n' "$_cov_raw" | awk '
+        /[0-9]+\.[0-9]+/ {
+            for (i = 1; i <= NF; i++) {
+                t = $i
+                gsub(/[^0-9.]/, "", t)
+                if (t ~ /^[0-9]+\.[0-9]+/) {
+                    print t
+                    exit
+                }
+            }
+        }
+    ')"
+    [ -n "$_cov_ver" ] || return 0
+    NDM_OS_VERSION=$_cov_ver
+    _cov_maj=${_cov_ver%%.*}
+    _cov_rest=${_cov_ver#*.}
+    _cov_min=${_cov_rest%%.*}
+    case "$_cov_maj" in ''|*[!0-9]*) return 0 ;; esac
+    case "$_cov_min" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$_cov_maj" -gt 3 ] 2>/dev/null || { [ "$_cov_maj" -eq 3 ] 2>/dev/null && [ "$_cov_min" -ge 9 ] 2>/dev/null; }; then
+        NDM_OS_OK=1
+    fi
+}
+
+check_proxy_component() {
+    NDM_PROXY_COMP=0
+    _cpc_raw="$(ndmc_run "show components" || true)"
+    if printf '%s\n' "$_cpc_raw" | awk '
+        {
+            s = tolower($0)
+            if (s ~ /(^|[[:space:]:])proxy([[:space:],]|$)/) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    '; then
+        NDM_PROXY_COMP=1
+    fi
+}
+
+# Inspect running-config for Proxy0..Proxy15 interfaces.
+# Sets NDM_OWNED_IF (matching OWN_DESC), NDM_ALL_PROXIES (space-separated),
+# and NDM_FOREIGN_PROXIES (space-separated).
+scan_proxy_interfaces() {
+    NDM_OWNED_IF=""
+    NDM_ALL_PROXIES=""
+    NDM_FOREIGN_PROXIES=""
+    _spi_cfg="$(ndmc_run "show running-config" || true)"
+    [ -n "$_spi_cfg" ] || return 0
+    _spi_list="$(printf '%s\n' "$_spi_cfg" | awk -v own="$OWN_DESC" '
+        /^interface Proxy([0-9]|1[0-5])([[:space:]]|$)/ {
+            if (cur != "") {
+                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
+            }
+            cur = $2
+            desc = ""
+            next
+        }
+        /^!/ {
+            if (cur != "") {
+                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
+            }
+            cur = ""
+            desc = ""
+            next
+        }
+        cur != "" && /^[[:space:]]+description[[:space:]]+/ {
+            line = $0
+            sub(/^[[:space:]]+description[[:space:]]+/, "", line)
+            gsub(/^"|"$|\r$/, "", line)
+            desc = line
+        }
+        END {
+            if (cur != "") {
+                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
+            }
+        }
+    ')"
+    for _spi_item in $_spi_list; do
+        case "$_spi_item" in
+            OWN:*)
+                _spi_if=${_spi_item#OWN:}
+                [ -n "$NDM_OWNED_IF" ] || NDM_OWNED_IF=$_spi_if
+                NDM_ALL_PROXIES="${NDM_ALL_PROXIES:+$NDM_ALL_PROXIES }$_spi_if"
+                ;;
+            FOREIGN:*)
+                _spi_if=${_spi_item#FOREIGN:}
+                NDM_FOREIGN_PROXIES="${NDM_FOREIGN_PROXIES:+$NDM_FOREIGN_PROXIES }$_spi_if"
+                NDM_ALL_PROXIES="${NDM_ALL_PROXIES:+$NDM_ALL_PROXIES }$_spi_if"
+                ;;
+        esac
+    done
+}
+
+word_in_list() {
+    case " $2 " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+detect_coexisting_tools() {
+    NDM_COEXISTING=""
+    # XKeen (temporarily allow glob expansion for init.d/S*xkeen*)
+    set +f
+    for _dct_p in "$PREFIX"/etc/init.d/S*xkeen* "$PREFIX/sbin/xkeen" "$PREFIX/bin/xkeen"; do
+        if [ -e "$_dct_p" ]; then
+            NDM_COEXISTING="${NDM_COEXISTING:+$NDM_COEXISTING,}xkeen"
+            break
+        fi
+    done
+    set -f
+    # awg-manager
+    for _dct_p in "$PREFIX/bin/awg-manager" "$PREFIX/sbin/awg-manager" "$PREFIX/etc/awg-manager"; do
+        if [ -e "$_dct_p" ]; then
+            NDM_COEXISTING="${NDM_COEXISTING:+$NDM_COEXISTING,}awg-manager"
+            break
+        fi
+    done
+    # FIRC
+    for _dct_p in "$PREFIX/bin/firc" "$PREFIX/sbin/firc" "$PREFIX/etc/firc"; do
+        if [ -e "$_dct_p" ]; then
+            NDM_COEXISTING="${NDM_COEXISTING:+$NDM_COEXISTING,}firc"
+            break
+        fi
+    done
+    # Hydra
+    for _dct_p in "$PREFIX/bin/hydra" "$PREFIX/sbin/hydra" "$PREFIX/etc/hydra"; do
+        if [ -e "$_dct_p" ]; then
+            NDM_COEXISTING="${NDM_COEXISTING:+$NDM_COEXISTING,}hydra"
+            break
+        fi
+    done
+    [ -n "$NDM_COEXISTING" ] || NDM_COEXISTING="none"
+}
+
+probe_capabilities() {
+    NDM_HAVE_NDMC=0
+    NDM_OS_VERSION="unknown"
+    NDM_OS_OK=0
+    NDM_PROXY_COMP=0
+    NDM_CAPABLE=0
+    NDM_OWNED_IF=""
+    NDM_ALL_PROXIES=""
+    NDM_FOREIGN_PROXIES=""
+    if find_ndmc; then
+        NDM_HAVE_NDMC=1
+        check_os_version
+        check_proxy_component
+        scan_proxy_interfaces
+        if [ "$NDM_OS_OK" = 1 ] && [ "$NDM_PROXY_COMP" = 1 ]; then
+            NDM_CAPABLE=1
+        fi
+    fi
+    detect_coexisting_tools
+}
+
+do_status() {
+    load_socks_port
+    probe_capabilities
+    printf 'experimental=1\n'
+    printf 'ndmc=%s\n' "$([ "$NDM_HAVE_NDMC" = 1 ] && printf available || printf missing)"
+    printf 'os_version=%s\n' "$NDM_OS_VERSION"
+    printf 'proxy_component=%s\n' "$NDM_PROXY_COMP"
+    printf 'capable=%s\n' "$NDM_CAPABLE"
+    printf 'instance=%s\n' "$INSTANCE"
+    printf 'socks_port=%s\n' "$SOCKS_PORT"
+    printf 'interface=%s\n' "${NDM_OWNED_IF:-none}"
+    printf 'foreign_interfaces=%s\n' "${NDM_FOREIGN_PROXIES:-none}"
+    printf 'coexisting=%s\n' "$NDM_COEXISTING"
+    return 0
+}
+
+do_setup() {
+    _ds_if=""
+    _ds_yes=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --interface)
+                [ "$#" -ge 2 ] || { usage >&2; return 2; }
+                _ds_if=$2
+                shift 2 ;;
+            --yes)
+                _ds_yes=1
+                shift ;;
+            *)
+                usage >&2
+                return 2 ;;
+        esac
+    done
+    : "$_ds_yes"
+
+    load_socks_port
+    valid_port "$SOCKS_PORT" || {
+        printf 'psiphon-ndm: invalid SOCKS_PORT (%s) in %s\n' "$SOCKS_PORT" "$SETTINGS" >&2
+        return 1
+    }
+
+    probe_capabilities
+    if [ "$NDM_HAVE_NDMC" != 1 ]; then
+        printf 'psiphon-ndm: ndmc not found (KeeneticOS/NetcrazeOS router environment required)\n' >&2
+        return 1
+    fi
+    if [ "$NDM_OS_OK" != 1 ]; then
+        printf 'psiphon-ndm: KeeneticOS/NetcrazeOS >= 3.9 required (detected: %s)\n' "$NDM_OS_VERSION" >&2
+        return 1
+    fi
+    if [ "$NDM_PROXY_COMP" != 1 ]; then
+        printf 'psiphon-ndm: NDM Proxy Client component ("proxy") is not installed in KeeneticOS\n' >&2
+        return 1
+    fi
+
+    if [ -n "$_ds_if" ]; then
+        valid_proxy_if "$_ds_if" || {
+            printf 'psiphon-ndm: invalid interface name %s (expected Proxy0..Proxy15)\n' "$_ds_if" >&2
+            return 2
+        }
+        if word_in_list "$_ds_if" "$NDM_FOREIGN_PROXIES"; then
+            printf 'psiphon-ndm: refusing to overwrite foreign interface %s (not owned by %s)\n' "$_ds_if" "$OWN_DESC" >&2
+            return 1
+        fi
+        _ds_target=$_ds_if
+    elif [ -n "$NDM_OWNED_IF" ]; then
+        _ds_target=$NDM_OWNED_IF
+    else
+        _ds_target=""
+        _ds_n=0
+        while [ "$_ds_n" -le 15 ]; do
+            _ds_cand="Proxy$_ds_n"
+            if ! word_in_list "$_ds_cand" "$NDM_ALL_PROXIES"; then
+                _ds_target=$_ds_cand
+                break
+            fi
+            _ds_n=$((_ds_n + 1))
+        done
+        if [ -z "$_ds_target" ]; then
+            printf 'psiphon-ndm: all Proxy0..Proxy15 slots are occupied\n' >&2
+            return 1
+        fi
+    fi
+
+    # Configure NDM Proxy interface strictly pointing to loopback SOCKS5 (TCP-only).
+    # NEVER invoke ip policy or ip global; existing routing policies stay untouched.
+    ndmc_run "interface $_ds_target" >/dev/null || {
+        printf 'psiphon-ndm: failed to select interface %s\n' "$_ds_target" >&2
+        return 1
+    }
+    ndmc_run "interface $_ds_target description \"$OWN_DESC\"" >/dev/null || {
+        printf 'psiphon-ndm: failed to set description on %s\n' "$_ds_target" >&2
+        return 1
+    }
+    ndmc_run "interface $_ds_target proxy protocol socks5" >/dev/null || {
+        printf 'psiphon-ndm: failed to set socks5 protocol on %s\n' "$_ds_target" >&2
+        return 1
+    }
+    ndmc_run "interface $_ds_target proxy upstream 127.0.0.1 $SOCKS_PORT" >/dev/null || {
+        printf 'psiphon-ndm: failed to set upstream 127.0.0.1:%s on %s\n' "$SOCKS_PORT" "$_ds_target" >&2
+        return 1
+    }
+    ndmc_run "interface $_ds_target up" >/dev/null || {
+        printf 'psiphon-ndm: failed to bring up %s\n' "$_ds_target" >&2
+        return 1
+    }
+    ndmc_run "system configuration save" >/dev/null || {
+        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
+    }
+
+    printf 'experimental=1\n'
+    printf 'configured=1\n'
+    printf 'instance=%s\n' "$INSTANCE"
+    printf 'interface=%s\n' "$_ds_target"
+    printf 'upstream=127.0.0.1:%s\n' "$SOCKS_PORT"
+    printf 'protocol=socks5\n'
+    printf 'policies_modified=0\n'
+    printf 'note=Existing user routing policies were NOT modified. Attach %s manually in Keenetic Web UI -> Connection Priorities.\n' "$_ds_target"
+    return 0
+}
+
+do_remove() {
+    _dr_if=""
+    _dr_yes=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --interface)
+                [ "$#" -ge 2 ] || { usage >&2; return 2; }
+                _dr_if=$2
+                shift 2 ;;
+            --yes)
+                _dr_yes=1
+                shift ;;
+            *)
+                usage >&2
+                return 2 ;;
+        esac
+    done
+    : "$_dr_yes"
+
+    load_socks_port
+    probe_capabilities
+    if [ "$NDM_HAVE_NDMC" != 1 ]; then
+        printf 'psiphon-ndm: ndmc not found\n' >&2
+        return 1
+    fi
+
+    if [ -n "$_dr_if" ]; then
+        valid_proxy_if "$_dr_if" || {
+            printf 'psiphon-ndm: invalid interface name %s\n' "$_dr_if" >&2
+            return 2
+        }
+        if word_in_list "$_dr_if" "$NDM_FOREIGN_PROXIES"; then
+            printf 'psiphon-ndm: refusing to delete foreign interface %s (not owned by %s)\n' "$_dr_if" "$OWN_DESC" >&2
+            return 1
+        fi
+        if ! word_in_list "$_dr_if" "$NDM_ALL_PROXIES"; then
+            printf 'removed=0\ninterface=%s\nreason=not-found\n' "$_dr_if"
+            return 0
+        fi
+        _dr_target=$_dr_if
+    else
+        if [ -z "$NDM_OWNED_IF" ]; then
+            printf 'removed=0\ninstance=%s\nreason=not-configured\n' "$INSTANCE"
+            return 0
+        fi
+        _dr_target=$NDM_OWNED_IF
+    fi
+
+    ndmc_run "no interface $_dr_target" >/dev/null || {
+        printf 'psiphon-ndm: failed to remove interface %s\n' "$_dr_target" >&2
+        return 1
+    }
+    ndmc_run "system configuration save" >/dev/null || {
+        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
+    }
+    printf 'removed=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
+    return 0
+}
+
+case "${1:-status}" in
+    status) shift; do_status "$@" ;;
+    setup) shift; do_setup "$@" ;;
+    remove) shift; do_remove "$@" ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac

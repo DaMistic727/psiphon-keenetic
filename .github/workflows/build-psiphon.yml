@@ -618,6 +618,7 @@ jobs:
             project/sbin/psiphon-check-youtube \
             project/sbin/psiphon-check-gemini \
             project/sbin/psiphon-check-custom \
+            project/sbin/psiphon-ndm \
             project/etc/init.d/S99psiphon \
             project/etc/psiphon/settings.conf \
             project/etc/psiphon/psiphon.config.in \
@@ -678,6 +679,7 @@ jobs:
             cp project/sbin/psiphon-check-youtube "$root/sbin/psiphon-check-youtube"
             cp project/sbin/psiphon-check-gemini "$root/sbin/psiphon-check-gemini"
             cp project/sbin/psiphon-check-custom "$root/sbin/psiphon-check-custom"
+            cp project/sbin/psiphon-ndm "$root/sbin/psiphon-ndm"
             cp "$bin" "$root/sbin/psiphon-tunnel-core"
             cp project/etc/init.d/S99psiphon "$root/etc/init.d/S99psiphon"
             cp project/etc/psiphon/settings.conf "$root/etc/psiphon/settings.conf"
@@ -702,7 +704,7 @@ jobs:
           EOF
 
             chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest" "$root"/lib/*.sh
-            chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-check-youtube" "$root/sbin/psiphon-check-gemini" "$root/sbin/psiphon-check-custom" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
+            chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-check-youtube" "$root/sbin/psiphon-check-gemini" "$root/sbin/psiphon-check-custom" "$root/sbin/psiphon-ndm" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
 
             tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
               --numeric-owner -C build -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
@@ -723,6 +725,7 @@ jobs:
               sbin/psiphon-check-youtube \
               sbin/psiphon-check-gemini \
               sbin/psiphon-check-custom \
+              sbin/psiphon-ndm \
               sbin/psiphon-tunnel-core \
               etc/init.d/S99psiphon \
               etc/psiphon/settings.conf \

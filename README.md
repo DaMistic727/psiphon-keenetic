@@ -206,6 +206,54 @@ socks5://127.0.0.1:10810#Psiphon
 - **Только TCP:** локальный SOCKS5 Psiphon не поддерживает UDP. Если на сайтах вроде YouTube/Google подвисает загрузка, добавьте правило `reject` для `udp` на порт `443` (QUIC) для трафика, идущего в этот outbound.
 - **Без петель:** трафик самого роутера (`psiphon-tunnel-core`) должен уходить напрямую в WAN, а не перехватываться в `sing-box`.
 
+## Продвинутые сетевые возможности (v0.4.0)
+
+### Multi-instance (несколько независимых экземпляров)
+
+```sh
+psiphon instance create ai --socks-port 10820 --region "DE,NL" --profile ai --gomemlimit 48MiB
+psiphon -i ai start
+psiphon instance list
+psiphon -i ai status --json
+psiphon instance delete ai --yes
+```
+
+Обычные команды без `-i` продолжают работать с экземпляром `default` с полной обратной совместимостью путей. Обновления (`update`) и откат (`rollback`) транзакционно останавливают и восстанавливают все активные экземпляры.
+
+### Tunnel Pool (`TUNNEL_POOL_SIZE`)
+
+```sh
+psiphon config set TUNNEL_POOL_SIZE 3 --apply
+psiphon config set GOMEMLIMIT 96MiB --apply
+```
+
+По умолчанию используется `TUNNEL_POOL_SIZE=1`. Значения `2..8` открывают несколько параллельных upstream-туннелей на один SOCKS5-порт, увеличивая пропускную способность и расход RAM (`~16 MiB` на дополнительный туннель). Watchdog 2.0 отслеживает частичную деградацию (`pool_degraded`) и выполняет многократные trace-пробы (`POOL_PROBE_SAMPLES`) для выявления нежелательных стран в пуле.
+
+### Опциональный `psiphon-probe` (`uTLS` + HTTP/2)
+
+Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно установить отдельный статический архив `psiphon-probe-<version>-<arch>.tar.gz` в `/opt/sbin/psiphon-probe` и переключить движок проверок:
+
+```sh
+psiphon config set PROBE_ENGINE utls
+psiphon config set PROBE_TLS_PROFILE chrome   # chrome | firefox | random
+psiphon probe status
+psiphon probe diag
+```
+
+`psiphon-probe` работает **строго через SOCKS5** (без fallback на WAN) и имитирует TLS ClientHello + HTTP/2 (`tls-h2-only`), что **не** является полной имитацией браузера (JS/DOM не выполняются). Если бинарник отсутствует, watchdog автоматически откатывается к модулям `curl`.
+
+### Keenetic NDM Proxy (`experimental`)
+
+> **Экспериментальная функция** (не проверена на физическом роутере Keenetic/Netcraze; см. протокол полевой проверки [docs/ndm-proxy-field-test.md](docs/ndm-proxy-field-test.md)).
+
+```sh
+psiphon ndm status
+psiphon ndm setup --yes      # создаёт Proxy<N> -> socks5 127.0.0.1:<SOCKS_PORT>
+psiphon ndm remove --yes     # безопасно удаляет только интерфейс psiphon-keenetic
+```
+
+Интеграция требует KeeneticOS/NetcrazeOS `>= 3.9` с установленным компонентом `proxy`, никогда не перезаписывает чужие `Proxy<N>` (`awg-manager`, `XKeen`, `Hydra`, ручные прокси) и **никогда не изменяет пользовательские политики маршрутизации**.
+
 ## Диагностика и безопасность
 
 - `psiphon doctor` проверяет curl/CA, часы, свободное место в `/opt` и `/tmp`, свободную RAM, целостность установленной и предыдущей версии, валидность `settings.conf` и шаблона, отсутствие незавершённой транзакции, осиротевшие процессы, занятость/привязку локальных портов и признаки прозрачного прокси. Важные ошибки возвращают ненулевой код.

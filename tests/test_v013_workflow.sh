@@ -151,7 +151,7 @@ done
 assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
 
 printf '\n--- version, docs, security and issue templates ---\n'
-assert_eq "VERSION is 0.2.1" "0.2.1" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+assert_eq "VERSION is 0.2.2" "0.2.2" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
 for _rel in \
     CHANGELOG.md \
     SECURITY.md \
@@ -174,8 +174,15 @@ assert_file_contains "README documents rotate datastore caveat" "$REPO_DIR/READM
 assert_file_contains "report records P1.3 NO-GO" "$REPO_DIR/V0.1.3_REPORT.md" "NO-GO"
 assert_file_contains "CHANGELOG records 0.1.3" "$REPO_DIR/CHANGELOG.md" "0.1.3"
 assert_file_contains "CHANGELOG records 0.2.1" "$REPO_DIR/CHANGELOG.md" "## 0.2.1"
+assert_file_contains "CHANGELOG records 0.2.2" "$REPO_DIR/CHANGELOG.md" "## 0.2.2"
 RELEASE_NOTES_V021="$REPO_DIR/.github/release-notes/v0.2.1.md"
 assert_file_exists "v0.2.1 release notes present" "$RELEASE_NOTES_V021"
+RELEASE_NOTES_V022="$REPO_DIR/.github/release-notes/v0.2.2.md"
+assert_file_exists "v0.2.2 release notes present" "$RELEASE_NOTES_V022"
+assert_file_contains "v0.2.2 release notes title" "$RELEASE_NOTES_V022" \
+    "# v0.2.2 — Watchdog Reliability, Listener Preflight & Modern Xray Export"
+assert_file_contains "v0.2.2 release notes describe xray-legacy" \
+    "$RELEASE_NOTES_V022" "xray-legacy"
 assert_file_contains "v0.2.1 release notes title" "$RELEASE_NOTES_V021" \
     "# v0.2.1 — BusyBox Compatibility Hotfix"
 assert_file_contains "v0.2.1 release notes explain gzip tar fix" \

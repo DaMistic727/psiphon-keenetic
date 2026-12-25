@@ -2,6 +2,91 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.2.2 — 2026-12-25
+
+Reliability and compatibility release (Stage P0) establishing a verified
+foundation for Watchdog 2.0 (`v0.3.0`). Existing CLI exit codes, transactional
+update/rollback semantics, single-tunnel defaults, `schema_version=1` JSON API,
+and pinned upstream Psiphon `v2.0.44` security build are preserved.
+
+### Added
+
+- **Fresh core notice parsing (`ConnectedServerRegion` and `Tunnels`):**
+  - `sbin/psiphon-watchdog` and `bin/psiphon` now parse
+    `NoticeConnectedServerRegion` and `NoticeTunnels` from `client.log.1` and
+    `client.log`, bound to the active `generation` and `client_started` epoch
+    (resetting on every `psiphon-run: starting ` marker, enforcing
+    `[client_started - 2, now + 300]`, and clearing `serverRegion` inline when
+    `NoticeTunnels count=0` arrives).
+  - `watchdog.state` persists `last_server_region` and `last_tunnels_count`
+    with generation-reset and freeze-on-failed-eval guarantees; `tunnel-dead`
+    failures also commit fresh `Tunnels=0` and clear stale `server_region`.
+  - `psiphon status --json` (`schema_version=1`, strictly additive) and
+    `psiphon status --kv` expose `client.active_tunnels` and
+    `tunnel.server_region` (falling back to `watchdog.state` only when the
+    state is fresh and `OK`).
+- **Listener preflight across IPv4, IPv6, wildcard, LE and BE architectures:**
+  - `etc/init.d/S99psiphon` checks SOCKS5 and enabled HTTP port availability
+    via `/proc/net/tcp` and `/proc/net/tcp6` before spawning the supervisor,
+    detecting IPv4 `0.0.0.0`/`127.0.0.1` (LE+BE) and IPv6 `::` /
+    `::ffff:0.0.0.0` / `::ffff:127.0.0.1` (LE+BE) collisions while ignoring
+    non-colliding specific IPv4 addresses (e.g. `192.168.1.1`) and pure IPv6
+    `::1`. Foreign processes are never killed and ports are never silently
+    changed.
+  - Added a post-preflight bind-race guard in `S99psiphon` inspecting newly
+    appended `client.log` lines for `SocksProxyPortInUse` /
+    `HttpProxyPortInUse` (polling briefly for slow-starting MIPS routers and
+    breaking early on `ListeningSocksProxyPort` or an active listener), cleanly
+    stopping the supervisor on bind race while ignoring stale notices from
+    prior launches.
+  - `install.sh` applies the same exact collision rules with own-vs-foreign
+    socket inode matching (`/proc/<client_pid>/fd/*`) across fresh install,
+    reinstall, and `--update`.
+- **Legacy Xray export compatibility option (`xray-legacy`):**
+  - Added `psiphon export xray-legacy` (and whitelisted it in TUI export save)
+    preserving the legacy `settings.servers` array format for older V2Ray /
+    Xray builds.
+
+### Changed
+
+- **Updated `psiphon export xray` to current `Xray-core` flat schema:**
+  - Verified against upstream `XTLS/Xray-core v26.12.22` (`infra/conf/socks.go`
+    and `infra/conf/http.go`, which hard-error on removed `settings.servers`)
+    and validated with `xray run -test`. `psiphon export xray` now emits flat
+    `{"address": "127.0.0.1", "port": <N>}` for both `socks` and `http`
+    outbounds.
+- **Bounded bulk speed test timeout:**
+  - `sbin/psiphon-watchdog` bounds bulk download `--max-time` to `30..60s`
+    (`clamp(BULK_TEST_MB * 10, 30, 60)`) instead of a fixed `120s`.
+
+### Fixed
+
+- **Watchdog false rotations on `speed.cloudflare.com` outages:**
+  - `sbin/psiphon-watchdog` now separates measurement endpoint unavailability
+    (HTTP `!= 200`, empty `200`, or `curl` error while an immediate post-speed
+    `liveness_once` returns HTTP `204`), tunnel failure (`curl` error + failed
+    post-speed liveness -> `tunnel-dead` / `speed-curl-rc-<rc>`), and confirmed
+    low throughput (HTTP `200` with `size > 0`, or timeout `rc=28` with HTTP
+    `200` and `size >= 50000` over a live tunnel). Endpoint unavailability
+    preserves `slow_fail_count` and never triggers rotation.
+- **Consistent `free` / `conflict` / `unknown` listener semantics and `awk` error handling:**
+  - Unified `init_port_conflict_check()`, `port_conflict_check()`,
+    `port_listener_state()`, and `doctor_port_state()` so unreadable
+    `/proc/net/tcp` or failed `awk` reads never collapse into false `free` or
+    `no` results; all four consistently return `unknown` unless a positive
+    conflict/listener was observed in a successfully parsed table.
+
+### Tests and CI
+
+- Added three dedicated P0 regression suites: `tests/test_p0_watchdog.sh` (66
+  checks), `tests/test_p0_preflight.sh` (84 checks), and
+  `tests/test_p0_xray_export.sh` (12 checks), plus `PSIPHON_NET_TCP6_FILE`
+  isolation in `tests/lib.sh`.
+- Verified full regression suite on combined `main` under `dash` (38 files,
+  4411/4411 passed), Alpine BusyBox `ash` CI, minimal BusyBox `tar` CI,
+  `shellcheck -s sh`, `actionlint`, `govulncheck`, reproducible builds + QEMU
+  smoke for all 4 architectures, and live `Xray 26.12.22` (`xray run -test`).
+
 ## 0.2.1 — 2026-12-22
 
 BusyBox compatibility hotfix for the v0.2.0 installer. CLI contracts,

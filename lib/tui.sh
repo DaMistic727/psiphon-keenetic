@@ -444,11 +444,13 @@ tui_kv_assign() {
         client.running) TS_CLIENT_RUNNING=$_tka_val ;;
         client.uptime_sec) TS_CLIENT_UPTIME=$_tka_val ;;
         client.generation) : ;;
+        client.active_tunnels) : ;;
         tunnel.verified) TS_TUNNEL_VERIFIED=$_tka_val ;;
         tunnel.fresh) TS_TUNNEL_FRESH=$_tka_val ;;
         tunnel.stale) TS_TUNNEL_STALE=$_tka_val ;;
         tunnel.exit_ip) TS_EXIT_IP=$_tka_val ;;
         tunnel.country) TS_COUNTRY=$_tka_val ;;
+        tunnel.server_region) : ;;
         tunnel.generation) TS_GENERATION=$_tka_val ;;
         tunnel.age_sec) TS_TUNNEL_AGE=$_tka_val ;;
         tunnel.last_result) TS_TUNNEL_LAST_RESULT=$_tka_val ;;

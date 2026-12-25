@@ -19,6 +19,8 @@ live_code=204
 live_fail_times=0
 live_fail_rc=7
 live_fail_code=000
+live_after_speed_rc=""
+live_after_speed_code=""
 trace_rc=0
 trace_ip=198.51.100.10
 trace_loc=US
@@ -31,6 +33,7 @@ speed_http=200
 speed_size=1048576
 speed_start=0.1
 speed_total=1.1
+speed_emit_on_err=0
 delay_url_match=""
 delay_proxied=0
 delay_sec=1
@@ -58,6 +61,8 @@ if [ -r "$CONF" ]; then
             live_fail_times) live_fail_times=$_val ;;
             live_fail_rc) live_fail_rc=$_val ;;
             live_fail_code) live_fail_code=$_val ;;
+            live_after_speed_rc) live_after_speed_rc=$_val ;;
+            live_after_speed_code) live_after_speed_code=$_val ;;
             trace_rc) trace_rc=$_val ;;
             trace_ip) trace_ip=$_val ;;
             trace_loc) trace_loc=$_val ;;
@@ -70,6 +75,7 @@ if [ -r "$CONF" ]; then
             speed_size) speed_size=$_val ;;
             speed_start) speed_start=$_val ;;
             speed_total) speed_total=$_val ;;
+            speed_emit_on_err) speed_emit_on_err=$_val ;;
             delay_url_match) delay_url_match=$_val ;;
             delay_proxied) delay_proxied=$_val ;;
             delay_sec) delay_sec=$_val ;;
@@ -204,7 +210,10 @@ case "$cat" in
         esac
         cnt=$((cnt + 1))
         printf '%s\n' "$cnt" > "$DIR/live.count"
-        if [ "$cnt" -le "$live_fail_times" ]; then
+        if [ -f "$DIR/speed.seen" ] && [ -n "$live_after_speed_rc" ]; then
+            rc=$live_after_speed_rc
+            code=${live_after_speed_code:-000}
+        elif [ "$cnt" -le "$live_fail_times" ]; then
             rc=$live_fail_rc
             code=$live_fail_code
         else
@@ -237,8 +246,9 @@ case "$cat" in
         fi
         ;;
     speed)
+        : > "$DIR/speed.seen"
         rc=$speed_rc
-        if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -ne 0 ] && [ "$speed_emit_on_err" != "1" ]; then
             code="000"
         else
             code=$speed_http
@@ -267,7 +277,7 @@ fi
 if [ -n "$write_out" ]; then
     case "$write_out" in
         *size_download*)
-            if [ "$rc" -eq 0 ]; then
+            if [ "$rc" -eq 0 ] || [ "$speed_emit_on_err" = "1" ]; then
                 printf '%s %s %s %s' \
                     "$code" "$speed_size" "$speed_start" "$speed_total"
             else

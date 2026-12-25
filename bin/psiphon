@@ -1381,6 +1381,22 @@ compute_status_extras() {
     fi
     STATUS_ERROR_CLASS="$(file_value "$CORE_STATE_FILE" last_error_class)"
     [ -n "$STATUS_ERROR_CLASS" ] || STATUS_ERROR_CLASS="none"
+    STATUS_SERVER_REGION=""
+    STATUS_ACTIVE_TUNNELS=""
+    if [ "$STATUS_CLIENT_RUNNING" = 1 ] && [ -n "$STATUS_GENERATION" ] && \
+       [ "$STATUS_CLIENT_STARTED" -gt 0 ] 2>/dev/null; then
+        if notices_parse_connection "$STATUS_CLIENT_STARTED" "$_cse_now"; then
+            STATUS_SERVER_REGION=$NOTICE_SERVER_REGION
+            STATUS_ACTIVE_TUNNELS=$NOTICE_ACTIVE_TUNNELS
+        elif [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
+            _cse_wsr="$(file_value "$CORE_STATE_FILE" last_server_region)"
+            case "$_cse_wsr" in [A-Z][A-Z]) STATUS_SERVER_REGION=$_cse_wsr ;; esac
+            _cse_wtn="$(file_value "$CORE_STATE_FILE" last_tunnels_count)"
+            if is_canonical_uint "$_cse_wtn"; then
+                STATUS_ACTIVE_TUNNELS=$_cse_wtn
+            fi
+        fi
+    fi
     _cse_ls_rc=0
     load_settings 2>/dev/null || _cse_ls_rc=$?
     STATUS_AUTOSTART_ENABLED=1
@@ -1416,6 +1432,7 @@ print_status_kv() {
     kv_emit client.pid "$STATUS_CLIENT_PID"
     kv_emit client.generation "$STATUS_GENERATION"
     kv_emit client.uptime_sec "$STATUS_CLI_UPTIME"
+    kv_emit client.active_tunnels "$STATUS_ACTIVE_TUNNELS"
     kv_emit tunnel.verified "$(_pskv_bool "$STATUS_TUNNEL_VERIFIED")"
     kv_emit tunnel.fresh "$(_pskv_bool "$STATUS_TUNNEL_FRESH")"
     _pskv_stale=1
@@ -1423,6 +1440,7 @@ print_status_kv() {
     kv_emit tunnel.stale "$_pskv_stale"
     kv_emit tunnel.exit_ip "$STATUS_EXIT_IP"
     kv_emit tunnel.country "$STATUS_COUNTRY"
+    kv_emit tunnel.server_region "$STATUS_SERVER_REGION"
     kv_emit tunnel.generation "$STATUS_GENERATION"
     kv_emit tunnel.last_check "$STATUS_LAST_CHECK"
     kv_emit tunnel.last_success "$STATUS_LAST_SUCCESS"
@@ -1490,21 +1508,23 @@ print_status_json() {
         "$(json_uint_or_null "$STATUS_RESTARTS")" \
         "$(json_uint_or_null "$STATUS_LAST_EXIT")" \
         "$(json_uint_or_null "$STATUS_BACKOFF")"
-    printf '  "client": {"running": %s, "pid": %s, "generation": %s, "uptime_sec": %s},\n' \
+    printf '  "client": {"running": %s, "pid": %s, "generation": %s, "uptime_sec": %s, "active_tunnels": %s},\n' \
         "$([ "$STATUS_CLIENT_RUNNING" = 1 ] && printf true || printf false)" \
         "$(json_uint_or_null "$STATUS_CLIENT_PID")" \
         "$(json_uint_or_null "$STATUS_GENERATION")" \
-        "$(json_uint_or_null "$_psj_cli_uptime")"
+        "$(json_uint_or_null "$_psj_cli_uptime")" \
+        "$(json_uint_or_null "$STATUS_ACTIVE_TUNNELS")"
     _psj_listener_port="null"
     if valid_port_value "$SOCKS_PORT"; then
         _psj_listener_port="$SOCKS_PORT"
     fi
-    printf '  "tunnel": {"verified": %s, "fresh": %s, "stale": %s, "exit_ip": %s, "country": %s, "generation": %s, "last_check": %s, "last_success": %s, "age_sec": %s, "last_result": %s, "last_reason": %s},\n' \
+    printf '  "tunnel": {"verified": %s, "fresh": %s, "stale": %s, "exit_ip": %s, "country": %s, "server_region": %s, "generation": %s, "last_check": %s, "last_success": %s, "age_sec": %s, "last_result": %s, "last_reason": %s},\n' \
         "$([ "$STATUS_TUNNEL_VERIFIED" = 1 ] && printf true || printf false)" \
         "$([ "$STATUS_TUNNEL_FRESH" = 1 ] && printf true || printf false)" \
         "$([ "$STATUS_TUNNEL_FRESH" = 1 ] && printf false || printf true)" \
         "$([ -n "$STATUS_EXIT_IP" ] && json_string "$STATUS_EXIT_IP" || printf null)" \
         "$([ -n "$STATUS_COUNTRY" ] && json_string "$STATUS_COUNTRY" || printf null)" \
+        "$([ -n "$STATUS_SERVER_REGION" ] && json_string "$STATUS_SERVER_REGION" || printf null)" \
         "$(json_uint_or_null "$STATUS_GENERATION")" \
         "$(json_uint_or_null "$STATUS_LAST_CHECK")" \
         "$(json_uint_or_null "$STATUS_LAST_SUCCESS")" \
@@ -4367,6 +4387,108 @@ do_regions() {
     fi
     printf 'confirmed=1\ngeneration=%s\nstale=%s\nregions=%s\nobserved=%s\n' \
         "$_reg_gen_out" "$_reg_stale" "$REGIONS_LIST" "$REGIONS_EPOCH"
+    return 0
+}
+
+# Parses fresh NoticeConnectedServerRegion and NoticeTunnels from client logs,
+# bound to client_started ($1) and current wall time ($2). Notices preceding
+# the latest psiphon-run start marker or outside [client_started-2, now+300]
+# are ignored. A subsequent Tunnels count=0 clears server_region.
+notices_parse_connection() {
+    NOTICE_SERVER_REGION=""
+    NOTICE_ACTIVE_TUNNELS=""
+    _npc_started=$1
+    _npc_now=$2
+    is_canonical_uint "$_npc_started" && [ "$_npc_started" -gt 0 ] 2>/dev/null || return 1
+    is_canonical_uint "$_npc_now" || return 1
+    _npc_files=""
+    if [ -r "$CLIENT_LOG.1" ]; then _npc_files="$CLIENT_LOG.1"; fi
+    if [ -r "$CLIENT_LOG" ]; then
+        if [ -n "$_npc_files" ]; then _npc_files="$_npc_files $CLIENT_LOG"; else _npc_files="$CLIENT_LOG"; fi
+    fi
+    [ -n "$_npc_files" ] || return 1
+    # shellcheck disable=SC2086  # fixed list of local log paths
+    _npc_out=$(LC_ALL=C awk -v min_ep="$((_npc_started - 2))" -v max_ep="$((_npc_now + 300))" '
+        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+            if (m <= 2) y = y - 1
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            if (m > 2) m = m - 3
+            else m = m + 9
+            doy = int((153 * m + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function iso_epoch(ts,    y, mo, d, h, mi, se) {
+            if (length(ts) < 19) return -1
+            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
+            y = substr(ts, 1, 4) + 0
+            mo = substr(ts, 6, 2) + 0
+            d = substr(ts, 9, 2) + 0
+            h = substr(ts, 12, 2) + 0
+            mi = substr(ts, 15, 2) + 0
+            se = substr(ts, 18, 2) + 0
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
+            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+        }
+        BEGIN {
+            sr = ""; sr_ep = -1; sr_seq = 0
+            tn = ""; tn_ep = -1; tn_seq = 0
+            seq = 0
+        }
+        {
+            seq++
+            if (index($0, "psiphon-run: starting ") > 0) {
+                sr = ""; sr_ep = -1; sr_seq = 0
+                tn = ""; tn_ep = -1; tn_seq = 0
+                next
+            }
+            is_sr = (index($0, "\"noticeType\":\"ConnectedServerRegion\"") > 0)
+            is_tn = (index($0, "\"noticeType\":\"Tunnels\"") > 0)
+            if (!is_sr && !is_tn) next
+            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
+            ts = substr($0, RSTART + 13, RLENGTH - 13)
+            ep = iso_epoch(ts)
+            if (ep < min_ep || ep > max_ep) next
+            if (is_sr) {
+                if (match($0, /"serverRegion":"[A-Z][A-Z]"/)) {
+                    val = substr($0, RSTART + 16, 2)
+                    if (ep >= sr_ep) {
+                        sr = val
+                        sr_ep = ep
+                        sr_seq = seq
+                    }
+                }
+            } else if (is_tn) {
+                if (match($0, /"count":[0-9]+/)) {
+                    val = substr($0, RSTART + 8, RLENGTH - 8)
+                    if (ep >= tn_ep) {
+                        tn = val
+                        tn_ep = ep
+                        tn_seq = seq
+                    }
+                }
+            }
+        }
+        END {
+            if (tn == "0" && (tn_ep > sr_ep || (tn_ep == sr_ep && tn_seq > sr_seq))) {
+                sr = ""
+            }
+            if (sr == "" && tn == "") exit 1
+            printf "%s\n%s\n", sr, tn
+        }
+    ' $_npc_files 2>/dev/null) || return 1
+    _npc_sr=$(printf '%s\n' "$_npc_out" | sed -n '1p')
+    _npc_tn=$(printf '%s\n' "$_npc_out" | sed -n '2p')
+    case "$_npc_sr" in
+        [A-Z][A-Z]) NOTICE_SERVER_REGION=$_npc_sr ;;
+        *) NOTICE_SERVER_REGION="" ;;
+    esac
+    if is_canonical_uint "$_npc_tn"; then
+        NOTICE_ACTIVE_TUNNELS=$_npc_tn
+    else
+        NOTICE_ACTIVE_TUNNELS=""
+    fi
     return 0
 }
 

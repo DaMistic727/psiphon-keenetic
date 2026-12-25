@@ -33,8 +33,8 @@ for the shell TUI and small scripts. It is derived from the exact same
 | `state` | `STOPPED`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `BACKOFF`, `UPSTREAM_DOWN`, `LOCAL_ERROR`, `UNKNOWN`. |
 | `strict_ok` | `1` only for `CONNECTED`, else `0`. |
 | `service.running`, `service.pid`, `service.state`, `service.uptime_sec`, `service.restarts`, `service.last_exit`, `service.backoff_sec` | Supervisor state. |
-| `client.running`, `client.pid`, `client.generation`, `client.uptime_sec` | Tunnel client state. |
-| `tunnel.verified`, `tunnel.fresh`, `tunnel.stale`, `tunnel.exit_ip`, `tunnel.country`, `tunnel.generation`, `tunnel.last_check`, `tunnel.last_success`, `tunnel.age_sec`, `tunnel.last_result`, `tunnel.last_reason`, `tunnel.error_class` | Verified/fresh tunnel data only; stale exit IP/country are empty. |
+| `client.running`, `client.pid`, `client.generation`, `client.uptime_sec`, `client.active_tunnels` | Tunnel client state and fresh active tunnel count from `NoticeTunnels`. |
+| `tunnel.verified`, `tunnel.fresh`, `tunnel.stale`, `tunnel.exit_ip`, `tunnel.country`, `tunnel.server_region`, `tunnel.generation`, `tunnel.last_check`, `tunnel.last_success`, `tunnel.age_sec`, `tunnel.last_result`, `tunnel.last_reason`, `tunnel.error_class` | Verified/fresh tunnel data only; stale exit IP/country/server_region are empty. |
 | `listener.port`, `listener.state` | Local listener port (`null`/empty if invalid) and `loopback|wildcard|other|no|unknown`. |
 | `watchdog.enabled`, `watchdog.mode`, `watchdog.profile`, `watchdog.daemon_running`, `watchdog.daemon_pid`, `watchdog.core_state`, `watchdog.check_interval_sec`, `watchdog.retry_interval_sec` | Watchdog configuration and daemon/check state. |
 | `region.requested`, `region.device` | `EGRESS_REGION` and `DEVICE_REGION` settings. |

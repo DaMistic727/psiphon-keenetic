@@ -537,7 +537,8 @@ delay_proxied=0
 delay_sec=1
 EOF
     rm -f "$MOCK_CURL_DIR/calls.log" "$MOCK_CURL_DIR/live.count" \
-        "$MOCK_CURL_DIR/delay.marker" "$MOCK_CURL_DIR/seq"
+        "$MOCK_CURL_DIR/delay.marker" "$MOCK_CURL_DIR/seq" \
+        "$MOCK_CURL_DIR/speed.seen"
 }
 
 curl_conf_set() {

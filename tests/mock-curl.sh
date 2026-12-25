@@ -26,8 +26,38 @@ trace_ip=198.51.100.10
 trace_loc=US
 trace_body_file=""
 google_rc=0
+google_http=200
 google_gl=US
 google_body_file=""
+yt_rss_rc=0
+yt_rss_http=200
+yt_rss_loc=""
+yt_rss_body=""
+yt_watch_rc=0
+yt_watch_http=200
+yt_watch_loc=""
+yt_watch_body=""
+yt_comments_rc=0
+yt_comments_http=200
+yt_comments_body=""
+gem_app_rc=0
+gem_app_http=200
+gem_app_loc=""
+gem_app_body='<html>"cfb2h":"boq_assistant-bard-web-server_2026","FdrFJe":"123456789"</html>'
+gem_stream_rc=0
+gem_stream_http=200
+gem_stream_loc=""
+gem_stream_body='["wrb.fr",null,"SWML_DESCRIPTION Berlin"]'
+gsearch_rc=0
+gsearch_http=200
+gsearch_body='<html lang="en-US"></html>'
+aistudio_rc=0
+aistudio_http=200
+aistudio_loc=""
+aistudio_body='<html>Google AI Studio</html>'
+custom_rc=0
+custom_http=200
+custom_body='OK-HEALTHY'
 speed_rc=0
 speed_http=200
 speed_size=1048576
@@ -68,8 +98,38 @@ if [ -r "$CONF" ]; then
             trace_loc) trace_loc=$_val ;;
             trace_body_file) trace_body_file=$_val ;;
             google_rc) google_rc=$_val ;;
+            google_http) google_http=$_val ;;
             google_gl) google_gl=$_val ;;
             google_body_file) google_body_file=$_val ;;
+            yt_rss_rc) yt_rss_rc=$_val ;;
+            yt_rss_http) yt_rss_http=$_val ;;
+            yt_rss_loc) yt_rss_loc=$_val ;;
+            yt_rss_body) yt_rss_body=$_val ;;
+            yt_watch_rc) yt_watch_rc=$_val ;;
+            yt_watch_http) yt_watch_http=$_val ;;
+            yt_watch_loc) yt_watch_loc=$_val ;;
+            yt_watch_body) yt_watch_body=$_val ;;
+            yt_comments_rc) yt_comments_rc=$_val ;;
+            yt_comments_http) yt_comments_http=$_val ;;
+            yt_comments_body) yt_comments_body=$_val ;;
+            gem_app_rc) gem_app_rc=$_val ;;
+            gem_app_http) gem_app_http=$_val ;;
+            gem_app_loc) gem_app_loc=$_val ;;
+            gem_app_body) gem_app_body=$_val ;;
+            gem_stream_rc) gem_stream_rc=$_val ;;
+            gem_stream_http) gem_stream_http=$_val ;;
+            gem_stream_loc) gem_stream_loc=$_val ;;
+            gem_stream_body) gem_stream_body=$_val ;;
+            gsearch_rc) gsearch_rc=$_val ;;
+            gsearch_http) gsearch_http=$_val ;;
+            gsearch_body) gsearch_body=$_val ;;
+            aistudio_rc) aistudio_rc=$_val ;;
+            aistudio_http) aistudio_http=$_val ;;
+            aistudio_loc) aistudio_loc=$_val ;;
+            aistudio_body) aistudio_body=$_val ;;
+            custom_rc) custom_rc=$_val ;;
+            custom_http) custom_http=$_val ;;
+            custom_body) custom_body=$_val ;;
             speed_rc) speed_rc=$_val ;;
             speed_http) speed_http=$_val ;;
             speed_size) speed_size=$_val ;;
@@ -85,6 +145,7 @@ if [ -r "$CONF" ]; then
 fi
 
 out_file=""
+hdr_file=""
 write_out=""
 socks=0
 noproxy=0
@@ -92,6 +153,14 @@ url=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --version)
+            printf 'curl 8.10.0 (mock)\nFeatures: HTTP2 HTTPS-proxy\n'
+            exit 0
+            ;;
+        --)
+            shift
+            if [ "$#" -gt 0 ]; then url=$1; shift; fi
+            ;;
         --socks5-hostname)
             socks=1
             shift
@@ -110,9 +179,13 @@ while [ "$#" -gt 0 ]; do
             noproxy=1
             shift
             ;;
-        --connect-timeout|--max-time)
+        --connect-timeout|--max-time|--max-filesize|--proto|-H|-b|-c|-d|--data|--data-raw|--data-urlencode|-X)
             shift
             if [ "$#" -gt 0 ]; then shift; fi
+            ;;
+        -D)
+            shift
+            if [ "$#" -gt 0 ]; then hdr_file=$1; shift; fi
             ;;
         -o)
             shift
@@ -156,7 +229,15 @@ printf '%s\n' "$seq" > "$DIR/seq"
 cat="other"
 case "$url" in
     *generate_204*) cat="live" ;;
+    *youtube.com/feeds/videos.xml*) cat="yt_rss" ;;
+    *youtube.com/watch*) cat="yt_watch" ;;
+    *youtube.com/youtubei/v1/next*) cat="yt_comments" ;;
     *youtube.com*) cat="google" ;;
+    *gemini.google.com/app*) cat="gem_app" ;;
+    *gemini.google.com/*StreamGenerate*) cat="gem_stream" ;;
+    *www.google.com/*hl=en*) cat="gsearch" ;;
+    *aistudio.google.com*) cat="aistudio" ;;
+    *custom.example.test*) cat="custom" ;;
     *speed.cloudflare.com*) cat="speed" ;;
     *cdn-cgi/trace*)
         if [ "$socks" = "1" ]; then
@@ -188,6 +269,7 @@ fi
 
 rc=0
 code=000
+hdr_loc=""
 body_file=""
 body_text=""
 
@@ -237,6 +319,7 @@ case "$cat" in
         ;;
     google)
         rc=$google_rc
+        code=$google_http
         if [ -n "$google_body_file" ] && [ -r "$google_body_file" ]; then
             body_file=$google_body_file
         elif [ -n "$google_gl" ]; then
@@ -244,6 +327,51 @@ case "$cat" in
         else
             body_text='<html>nope</html>'
         fi
+        ;;
+    yt_rss)
+        rc=$yt_rss_rc
+        code=$yt_rss_http
+        hdr_loc=$yt_rss_loc
+        body_text=$yt_rss_body
+        ;;
+    yt_watch)
+        rc=$yt_watch_rc
+        code=$yt_watch_http
+        hdr_loc=$yt_watch_loc
+        body_text=$yt_watch_body
+        ;;
+    yt_comments)
+        rc=$yt_comments_rc
+        code=$yt_comments_http
+        body_text=$yt_comments_body
+        ;;
+    gem_app)
+        rc=$gem_app_rc
+        code=$gem_app_http
+        hdr_loc=$gem_app_loc
+        body_text=$gem_app_body
+        ;;
+    gem_stream)
+        rc=$gem_stream_rc
+        code=$gem_stream_http
+        hdr_loc=$gem_stream_loc
+        body_text=$gem_stream_body
+        ;;
+    gsearch)
+        rc=$gsearch_rc
+        code=$gsearch_http
+        body_text=$gsearch_body
+        ;;
+    aistudio)
+        rc=$aistudio_rc
+        code=$aistudio_http
+        hdr_loc=$aistudio_loc
+        body_text=$aistudio_body
+        ;;
+    custom)
+        rc=$custom_rc
+        code=$custom_http
+        body_text=$custom_body
         ;;
     speed)
         : > "$DIR/speed.seen"
@@ -259,6 +387,16 @@ case "$cat" in
         code=200
         ;;
 esac
+
+if [ -n "$hdr_file" ]; then
+    {
+        printf 'HTTP/2 %s\r\n' "$code"
+        if [ -n "$hdr_loc" ]; then
+            printf 'Location: %s\r\n' "$hdr_loc"
+        fi
+        printf '\r\n'
+    } > "$hdr_file" 2>/dev/null || true
+fi
 
 if [ -n "$out_file" ] && [ "$out_file" != "/dev/null" ]; then
     if [ "$rc" -eq 0 ]; then

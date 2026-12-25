@@ -1,0 +1,268 @@
+#!/bin/sh
+# shellcheck disable=SC2329  # cleanup is invoked via trap
+# Service-aware YouTube health check over a local SOCKS5 proxy.
+# Pure POSIX sh / BusyBox ash + Entware curl (no curl-impersonate required).
+#
+# Exit codes:
+#   0 = ok (or ok-comments-warn when comments rotate is disabled)
+#   1 = refused / country-mismatch / not-gl-ru (decisive)
+#   2 = inconclusive (5xx, unparsed, transient external issue — never rotate)
+#   3 = captcha / sorry confirmed (decisive)
+#   4 = denied country (GL in DENY_REGIONS, decisive)
+#   5 = stalled-tunnel or local curl error
+
+set -u
+
+SOCKS="127.0.0.1:10810"
+SERVER_REGION=""
+DENY_REGIONS="RU BY IR SY CU KP CN VE"
+SEEK_GL_RU="0"
+CHECK_CAPTCHA="0"
+CHECK_COMMENTS="0"
+COMMENTS_ROTATE="0"
+TIMEOUT="20"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --socks)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-socks\n'; exit 5; }
+            SOCKS=$2; shift 2 ;;
+        --server-region)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-server-region\n'; exit 5; }
+            SERVER_REGION=$2; shift 2 ;;
+        --deny)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-deny\n'; exit 5; }
+            DENY_REGIONS=$2; shift 2 ;;
+        --seek-gl-ru)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-seek-gl-ru\n'; exit 5; }
+            SEEK_GL_RU=$2; shift 2 ;;
+        --captcha)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-captcha\n'; exit 5; }
+            CHECK_CAPTCHA=$2; shift 2 ;;
+        --comments)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-comments\n'; exit 5; }
+            CHECK_COMMENTS=$2; shift 2 ;;
+        --comments-rotate)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-comments-rotate\n'; exit 5; }
+            COMMENTS_ROTATE=$2; shift 2 ;;
+        --timeout)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-timeout\n'; exit 5; }
+            TIMEOUT=$2; shift 2 ;;
+        -h|--help)
+            printf 'usage: psiphon-check-youtube [--socks HOST:PORT] [--server-region CC] [--deny LIST] [--seek-gl-ru 0|1] [--captcha 0|1] [--comments 0|1] [--comments-rotate 0|1] [--timeout SEC]\n'
+            exit 0 ;;
+        *)
+            printf 'verdict=local-error detail=unknown-arg\n'
+            exit 5 ;;
+    esac
+done
+
+case "$TIMEOUT" in ''|*[!0-9]*|0*) TIMEOUT=20 ;; esac
+[ "$TIMEOUT" -le 60 ] 2>/dev/null || TIMEOUT=60
+DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+SERVER_REGION="$(printf '%s' "$SERVER_REGION" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+
+is_local_curl_rc() {
+    case "$1" in
+        2|3|27|45|58|59|60|77|97) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+in_deny() {
+    _id_c=$1
+    [ -n "$_id_c" ] || return 1
+    case " $DENY_REGIONS " in
+        *" $_id_c "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+hdr_has_sorry_location() {
+    awk '
+        BEGIN { IGNORECASE = 0; hit = 0 }
+        {
+            low = tolower($0)
+            if (index(low, "location:") == 1 && index(low, "/sorry") > 0) {
+                hit = 1
+                exit
+            }
+        }
+        END { exit(hit ? 0 : 1) }
+    ' "$1" 2>/dev/null
+}
+
+umask 077
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psiphon-yt.XXXXXX" 2>/dev/null)" || {
+    printf 'verdict=local-error detail=mktemp-failed\n'
+    exit 5
+}
+cleanup() {
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+}
+trap cleanup 0 1 2 15
+
+BODY="$WORK_DIR/body"
+HDR="$WORK_DIR/hdr"
+
+fetch_front() {
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    YT_HTTP="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 2097152 \
+        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+        -D "$HDR" -o "$BODY" -w '%{http_code}' 'https://www.youtube.com/' 2>/dev/null)"
+    YT_RC=$?
+    YT_HTTP="$(printf '%s' "$YT_HTTP" | tr -d ' \t\r\n')"
+}
+
+fetch_front
+if is_local_curl_rc "$YT_RC"; then
+    printf 'verdict=local-error detail=curl-rc-%s\n' "$YT_RC"
+    exit 5
+fi
+
+if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
+    # Distinguish stalled tunnel (live backup probe passes while YouTube drops
+    # twice) from a dead tunnel or external outage.
+    _bk_code="$(curl -q -sS --connect-timeout 5 --max-time 10 \
+        --socks5-hostname "$SOCKS" -o /dev/null -w '%{http_code}' \
+        'https://cp.cloudflare.com/generate_204' 2>/dev/null)"
+    _bk_rc=$?
+    _bk_code="$(printf '%s' "$_bk_code" | tr -d ' \t\r\n')"
+    if [ "$_bk_rc" -eq 0 ] && [ "$_bk_code" = "204" ]; then
+        fetch_front
+        if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
+            printf 'verdict=stalled-tunnel detail=youtube-000-cf-204\n'
+            exit 5
+        fi
+    else
+        printf 'verdict=inconclusive detail=youtube-000-no-backup\n'
+        exit 2
+    fi
+fi
+
+if [ "$YT_HTTP" != "200" ]; then
+    printf 'verdict=inconclusive detail=http-%s\n' "${YT_HTTP:-000}"
+    exit 2
+fi
+
+YT_GL="$(LC_ALL=C awk '
+    {
+        if (match($0, /"GL":"[A-Z][A-Z]"/)) {
+            print substr($0, RSTART + 6, 2)
+            exit
+        }
+    }
+' "$BODY" 2>/dev/null || true)"
+
+case "$YT_GL" in
+    [A-Z][A-Z]) ;;
+    *)
+        printf 'verdict=inconclusive detail=gl-unparsed\n'
+        exit 2 ;;
+esac
+
+if [ "$SEEK_GL_RU" = "1" ]; then
+    if [ "$YT_GL" != "RU" ]; then
+        printf 'verdict=not-gl-ru detail=gl-%s\n' "$YT_GL"
+        exit 1
+    fi
+else
+    if in_deny "$YT_GL"; then
+        printf 'verdict=google-denied detail=gl-%s\n' "$YT_GL"
+        exit 4
+    fi
+    case "$SERVER_REGION" in
+        [A-Z][A-Z])
+            if [ "$YT_GL" != "$SERVER_REGION" ]; then
+                printf 'verdict=country-mismatch detail=sr-%s-gl-%s\n' "$SERVER_REGION" "$YT_GL"
+                exit 1
+            fi ;;
+    esac
+fi
+
+VIDEO_ID=""
+fetch_rss_video_id() {
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _rss_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 262144 \
+        --socks5-hostname "$SOCKS" -D "$HDR" -o "$BODY" -w '%{http_code}' \
+        'https://www.youtube.com/feeds/videos.xml?channel_id=UCBR8-60-B28hp2BmDPdntcQ' 2>/dev/null)"
+    _rss_rc=$?
+    _rss_http="$(printf '%s' "$_rss_http" | tr -d ' \t\r\n')"
+    if [ "$_rss_rc" -eq 0 ] && hdr_has_sorry_location "$HDR"; then
+        return 3
+    fi
+    if [ "$_rss_rc" -ne 0 ] || [ "$_rss_http" != "200" ]; then
+        return 2
+    fi
+    # Extract first /watch?v=<11 chars>, explicitly skipping /shorts/ URLs.
+    VIDEO_ID="$(LC_ALL=C awk '
+        {
+            s = $0
+            while (match(s, /\/watch\?v=[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]/)) {
+                print substr(s, RSTART + 9, 11)
+                exit
+            }
+        }
+    ' "$BODY" 2>/dev/null || true)"
+    [ -n "$VIDEO_ID" ] || return 2
+    return 0
+}
+
+if [ "$CHECK_CAPTCHA" = "1" ]; then
+    _rrc=0
+    fetch_rss_video_id || _rrc=$?
+    if [ "$_rrc" = "3" ]; then
+        printf 'verdict=youtube-captcha detail=rss-sorry\n'
+        exit 3
+    elif [ "$_rrc" != "0" ]; then
+        printf 'verdict=inconclusive detail=rss-unavailable\n'
+        exit 2
+    fi
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _w_http="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 2097152 \
+        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+        -D "$HDR" -o "$BODY" -w '%{http_code}' \
+        "https://www.youtube.com/watch?v=$VIDEO_ID" 2>/dev/null)"
+    _w_rc=$?
+    _w_http="$(printf '%s' "$_w_http" | tr -d ' \t\r\n')"
+    if [ "$_w_rc" -eq 0 ] && hdr_has_sorry_location "$HDR"; then
+        printf 'verdict=youtube-captcha detail=watch-sorry\n'
+        exit 3
+    fi
+    if [ "$_w_rc" -ne 0 ] || [ "$_w_http" != "200" ]; then
+        printf 'verdict=inconclusive detail=watch-http-%s\n' "${_w_http:-000}"
+        exit 2
+    fi
+fi
+
+if [ "$CHECK_COMMENTS" = "1" ]; then
+    if [ -z "$VIDEO_ID" ]; then
+        _rrc=0
+        fetch_rss_video_id || _rrc=$?
+        if [ "$_rrc" != "0" ]; then
+            printf 'verdict=ok detail=gl-%s-comments-skipped\n' "$YT_GL"
+            exit 0
+        fi
+    fi
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _c_payload="{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250101.00.00\"}},\"videoId\":\"$VIDEO_ID\"}"
+    _c_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 262144 \
+        --socks5-hostname "$SOCKS" -H 'Content-Type: application/json' \
+        --data-raw "$_c_payload" -o "$BODY" -w '%{http_code}' \
+        'https://www.youtube.com/youtubei/v1/next?prettyPrint=false' 2>/dev/null)"
+    _c_rc=$?
+    _c_http="$(printf '%s' "$_c_http" | tr -d ' \t\r\n')"
+    if [ "$_c_rc" -eq 0 ] && [ "$_c_http" = "403" ]; then
+        if grep -Eqi '/sorry|automated queries' "$BODY" 2>/dev/null; then
+            if [ "$COMMENTS_ROTATE" = "1" ]; then
+                printf 'verdict=youtube-comments-sorry detail=http-403\n'
+                exit 3
+            fi
+            printf 'verdict=ok-comments-warn detail=gl-%s-comments-403\n' "$YT_GL"
+            exit 0
+        fi
+    fi
+fi
+
+printf 'verdict=ok detail=gl-%s\n' "$YT_GL"
+exit 0

@@ -701,6 +701,23 @@ load_settings() {
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
     WATCHDOG_PROFILE="lite"
+    CHECK_YOUTUBE="0"
+    YOUTUBE_CHECK_INTERVAL_SEC="1800"
+    YOUTUBE_CAPTCHA_CHECK="0"
+    YOUTUBE_COMMENTS_CHECK="0"
+    YOUTUBE_COMMENTS_ROTATE="0"
+    SEEK_GL_RU="0"
+    CHECK_GEMINI="0"
+    GEMINI_CHECK_INTERVAL_SEC="1800"
+    CHECK_AISTUDIO="0"
+    AISTUDIO_CHECK_INTERVAL_SEC="1800"
+    CHECK_CUSTOM="0"
+    CUSTOM_CHECK_URL=""
+    CUSTOM_CHECK_EXPECT_CODE="200"
+    CUSTOM_CHECK_EXPECT_SUBSTR=""
+    CUSTOM_CHECK_TIMEOUT_SEC="15"
+    CUSTOM_CHECK_INTERVAL_SEC="600"
+    CUSTOM_CHECK_ROTATE="0"
     CHECK_INTERVAL_SEC="300"
     RETRY_INTERVAL_SEC="60"
     STARTUP_GRACE_SEC="90"
@@ -753,6 +770,23 @@ load_settings() {
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_ls_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_ls_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_ls_val" ;;
+            CHECK_YOUTUBE) CHECK_YOUTUBE="$_ls_val" ;;
+            YOUTUBE_CHECK_INTERVAL_SEC) YOUTUBE_CHECK_INTERVAL_SEC="$_ls_val" ;;
+            YOUTUBE_CAPTCHA_CHECK) YOUTUBE_CAPTCHA_CHECK="$_ls_val" ;;
+            YOUTUBE_COMMENTS_CHECK) YOUTUBE_COMMENTS_CHECK="$_ls_val" ;;
+            YOUTUBE_COMMENTS_ROTATE) YOUTUBE_COMMENTS_ROTATE="$_ls_val" ;;
+            SEEK_GL_RU) SEEK_GL_RU="$_ls_val" ;;
+            CHECK_GEMINI) CHECK_GEMINI="$_ls_val" ;;
+            GEMINI_CHECK_INTERVAL_SEC) GEMINI_CHECK_INTERVAL_SEC="$_ls_val" ;;
+            CHECK_AISTUDIO) CHECK_AISTUDIO="$_ls_val" ;;
+            AISTUDIO_CHECK_INTERVAL_SEC) AISTUDIO_CHECK_INTERVAL_SEC="$_ls_val" ;;
+            CHECK_CUSTOM) CHECK_CUSTOM="$_ls_val" ;;
+            CUSTOM_CHECK_URL) CUSTOM_CHECK_URL="$_ls_val" ;;
+            CUSTOM_CHECK_EXPECT_CODE) CUSTOM_CHECK_EXPECT_CODE="$_ls_val" ;;
+            CUSTOM_CHECK_EXPECT_SUBSTR) CUSTOM_CHECK_EXPECT_SUBSTR="$_ls_val" ;;
+            CUSTOM_CHECK_TIMEOUT_SEC) CUSTOM_CHECK_TIMEOUT_SEC="$_ls_val" ;;
+            CUSTOM_CHECK_INTERVAL_SEC) CUSTOM_CHECK_INTERVAL_SEC="$_ls_val" ;;
+            CUSTOM_CHECK_ROTATE) CUSTOM_CHECK_ROTATE="$_ls_val" ;;
             CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_ls_val" ;;
             RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_ls_val" ;;
             STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_ls_val" ;;
@@ -1324,8 +1358,28 @@ settings_validation_check() {
     valid_gomemlimit_value "$GOMEMLIMIT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid GOMEMLIMIT"; }
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_MODE must be daemon or cron" ;; esac
-    case "$WATCHDOG_PROFILE" in lite|google) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_PROFILE must be lite or google" ;; esac
+    case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid WATCHDOG_PROFILE" ;; esac
     case "$AUTOSTART_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
+    for _svc_bf in \
+        "CHECK_YOUTUBE:$CHECK_YOUTUBE" "YOUTUBE_CAPTCHA_CHECK:$YOUTUBE_CAPTCHA_CHECK" \
+        "YOUTUBE_COMMENTS_CHECK:$YOUTUBE_COMMENTS_CHECK" "YOUTUBE_COMMENTS_ROTATE:$YOUTUBE_COMMENTS_ROTATE" \
+        "SEEK_GL_RU:$SEEK_GL_RU" "CHECK_GEMINI:$CHECK_GEMINI" "CHECK_AISTUDIO:$CHECK_AISTUDIO" \
+        "CHECK_CUSTOM:$CHECK_CUSTOM" "CUSTOM_CHECK_ROTATE:$CUSTOM_CHECK_ROTATE"
+    do
+        _svc_bk=${_svc_bf%%:*}
+        _svc_bv=${_svc_bf#*:}
+        case "$_svc_bv" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_bk must be 0 or 1" ;; esac
+    done
+    if [ -n "$CUSTOM_CHECK_URL" ] && ! valid_custom_url_value "$CUSTOM_CHECK_URL"; then
+        _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="CUSTOM_CHECK_URL must be a safe https:// URL (<=256 chars)"
+    fi
+    if [ "$SEEK_GL_RU" = "1" ]; then
+        if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
+        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
+        fi
+    fi
     for _svc_kv in \
         "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
         "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
@@ -1339,7 +1393,13 @@ settings_validation_check() {
         "POST_ROTATE_POLL_SEC:$POST_ROTATE_POLL_SEC:1:30" \
         "MAX_ROTATIONS_PER_HOUR:$MAX_ROTATIONS_PER_HOUR:0:100" \
         "LOG_MAX_KB:$LOG_MAX_KB:1:1048576" \
-        "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576"
+        "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576" \
+        "YOUTUBE_CHECK_INTERVAL_SEC:$YOUTUBE_CHECK_INTERVAL_SEC:0:86400" \
+        "GEMINI_CHECK_INTERVAL_SEC:$GEMINI_CHECK_INTERVAL_SEC:0:86400" \
+        "AISTUDIO_CHECK_INTERVAL_SEC:$AISTUDIO_CHECK_INTERVAL_SEC:0:86400" \
+        "CUSTOM_CHECK_INTERVAL_SEC:$CUSTOM_CHECK_INTERVAL_SEC:0:86400" \
+        "CUSTOM_CHECK_TIMEOUT_SEC:$CUSTOM_CHECK_TIMEOUT_SEC:1:60" \
+        "CUSTOM_CHECK_EXPECT_CODE:$CUSTOM_CHECK_EXPECT_CODE:100:599"
     do
         _svc_k=${_svc_kv%%:*}
         _svc_rest=${_svc_kv#*:}
@@ -2456,6 +2516,9 @@ do_uninstall() {
         "$PREFIX/sbin/psiphon-supervisor" \
         "$PREFIX/sbin/psiphon-watchdog" \
         "$PREFIX/sbin/psiphon-watchdogd" \
+        "$PREFIX/sbin/psiphon-check-youtube" \
+        "$PREFIX/sbin/psiphon-check-gemini" \
+        "$PREFIX/sbin/psiphon-check-custom" \
         "$PREFIX/sbin/psiphon-tunnel-core" \
         "$INIT_SCRIPT" \
         "$TEMPLATE_LINK" \
@@ -2513,6 +2576,16 @@ do_uninstall() {
         echo "psiphon: uninstalled psiphon-keenetic"
     fi
     return 0
+}
+
+valid_custom_url_value() {
+    _vcuv=${1:-}
+    case "$_vcuv" in
+        https://*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#_vcuv}" -le 256 ] || return 1
+    printf '%s\n' "$_vcuv" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9._~:/?#@!&+,=%-]+$'
 }
 
 region_word_in_list() {
@@ -2949,6 +3022,23 @@ doctor_validate_settings() {
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
     WATCHDOG_PROFILE="lite"
+    CHECK_YOUTUBE="0"
+    YOUTUBE_CHECK_INTERVAL_SEC="1800"
+    YOUTUBE_CAPTCHA_CHECK="0"
+    YOUTUBE_COMMENTS_CHECK="0"
+    YOUTUBE_COMMENTS_ROTATE="0"
+    SEEK_GL_RU="0"
+    CHECK_GEMINI="0"
+    GEMINI_CHECK_INTERVAL_SEC="1800"
+    CHECK_AISTUDIO="0"
+    AISTUDIO_CHECK_INTERVAL_SEC="1800"
+    CHECK_CUSTOM="0"
+    CUSTOM_CHECK_URL=""
+    CUSTOM_CHECK_EXPECT_CODE="200"
+    CUSTOM_CHECK_EXPECT_SUBSTR=""
+    CUSTOM_CHECK_TIMEOUT_SEC="15"
+    CUSTOM_CHECK_INTERVAL_SEC="600"
+    CUSTOM_CHECK_ROTATE="0"
     CHECK_INTERVAL_SEC="300"
     RETRY_INTERVAL_SEC="60"
     STARTUP_GRACE_SEC="90"
@@ -2995,6 +3085,23 @@ doctor_validate_settings() {
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_dvs_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_dvs_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_dvs_val" ;;
+            CHECK_YOUTUBE) CHECK_YOUTUBE="$_dvs_val" ;;
+            YOUTUBE_CHECK_INTERVAL_SEC) YOUTUBE_CHECK_INTERVAL_SEC="$_dvs_val" ;;
+            YOUTUBE_CAPTCHA_CHECK) YOUTUBE_CAPTCHA_CHECK="$_dvs_val" ;;
+            YOUTUBE_COMMENTS_CHECK) YOUTUBE_COMMENTS_CHECK="$_dvs_val" ;;
+            YOUTUBE_COMMENTS_ROTATE) YOUTUBE_COMMENTS_ROTATE="$_dvs_val" ;;
+            SEEK_GL_RU) SEEK_GL_RU="$_dvs_val" ;;
+            CHECK_GEMINI) CHECK_GEMINI="$_dvs_val" ;;
+            GEMINI_CHECK_INTERVAL_SEC) GEMINI_CHECK_INTERVAL_SEC="$_dvs_val" ;;
+            CHECK_AISTUDIO) CHECK_AISTUDIO="$_dvs_val" ;;
+            AISTUDIO_CHECK_INTERVAL_SEC) AISTUDIO_CHECK_INTERVAL_SEC="$_dvs_val" ;;
+            CHECK_CUSTOM) CHECK_CUSTOM="$_dvs_val" ;;
+            CUSTOM_CHECK_URL) CUSTOM_CHECK_URL="$_dvs_val" ;;
+            CUSTOM_CHECK_EXPECT_CODE) CUSTOM_CHECK_EXPECT_CODE="$_dvs_val" ;;
+            CUSTOM_CHECK_EXPECT_SUBSTR) CUSTOM_CHECK_EXPECT_SUBSTR="$_dvs_val" ;;
+            CUSTOM_CHECK_TIMEOUT_SEC) CUSTOM_CHECK_TIMEOUT_SEC="$_dvs_val" ;;
+            CUSTOM_CHECK_INTERVAL_SEC) CUSTOM_CHECK_INTERVAL_SEC="$_dvs_val" ;;
+            CUSTOM_CHECK_ROTATE) CUSTOM_CHECK_ROTATE="$_dvs_val" ;;
             CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_dvs_val" ;;
             RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_dvs_val" ;;
             STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_dvs_val" ;;
@@ -3040,8 +3147,18 @@ doctor_validate_settings() {
         { [ -n "$_dvs_err" ] || _dvs_err="invalid GOMEMLIMIT '$GOMEMLIMIT'"; }
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_MODE must be daemon or cron" ;; esac
-    case "$WATCHDOG_PROFILE" in lite|google) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_PROFILE must be lite or google" ;; esac
+    case "$WATCHDOG_PROFILE" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) [ -n "$_dvs_err" ] || _dvs_err="invalid WATCHDOG_PROFILE '$WATCHDOG_PROFILE'" ;; esac
     case "$AUTOSTART_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
+    if [ -n "$CUSTOM_CHECK_URL" ] && ! valid_custom_url_value "$CUSTOM_CHECK_URL"; then
+        [ -n "$_dvs_err" ] || _dvs_err="invalid CUSTOM_CHECK_URL"
+    fi
+    if [ "$SEEK_GL_RU" = "1" ]; then
+        if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
+            [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
+        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+            [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
+        fi
+    fi
     case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
     case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) [ -n "$_dvs_err" ] || _dvs_err="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
     case "$DISABLE_TACTICS" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="DISABLE_TACTICS must be 0 or 1" ;; esac
@@ -3065,7 +3182,13 @@ doctor_validate_settings() {
         "POST_ROTATE_POLL_SEC:$POST_ROTATE_POLL_SEC:1:30" \
         "MAX_ROTATIONS_PER_HOUR:$MAX_ROTATIONS_PER_HOUR:0:100" \
         "LOG_MAX_KB:$LOG_MAX_KB:1:1048576" \
-        "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576"
+        "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576" \
+        "YOUTUBE_CHECK_INTERVAL_SEC:$YOUTUBE_CHECK_INTERVAL_SEC:0:86400" \
+        "GEMINI_CHECK_INTERVAL_SEC:$GEMINI_CHECK_INTERVAL_SEC:0:86400" \
+        "AISTUDIO_CHECK_INTERVAL_SEC:$AISTUDIO_CHECK_INTERVAL_SEC:0:86400" \
+        "CUSTOM_CHECK_INTERVAL_SEC:$CUSTOM_CHECK_INTERVAL_SEC:0:86400" \
+        "CUSTOM_CHECK_TIMEOUT_SEC:$CUSTOM_CHECK_TIMEOUT_SEC:1:60" \
+        "CUSTOM_CHECK_EXPECT_CODE:$CUSTOM_CHECK_EXPECT_CODE:100:599"
     do
         _dvs_k=${_dvs_kv%%:*}
         _dvs_rest=${_dvs_kv#*:}
@@ -3283,6 +3406,11 @@ do_doctor() {
         doctor_link_check "$PREFIX/sbin/psiphon-supervisor" "$_dd_base/sbin/psiphon-supervisor" exec || _dd_links_bad=1
         doctor_link_check "$PREFIX/sbin/psiphon-watchdog" "$_dd_base/sbin/psiphon-watchdog" exec || _dd_links_bad=1
         doctor_link_check "$PREFIX/sbin/psiphon-watchdogd" "$_dd_base/sbin/psiphon-watchdogd" exec || _dd_links_bad=1
+        for _dd_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+            if [ -f "$_dd_base/sbin/$_dd_opt" ]; then
+                doctor_link_check "$PREFIX/sbin/$_dd_opt" "$_dd_base/sbin/$_dd_opt" exec || _dd_links_bad=1
+            fi
+        done
         doctor_link_check "$PREFIX/sbin/psiphon-tunnel-core" "$_dd_base/sbin/psiphon-tunnel-core" exec || _dd_links_bad=1
         doctor_link_check "$PREFIX/etc/init.d/S99psiphon" "$_dd_base/etc/init.d/S99psiphon" exec || _dd_links_bad=1
         doctor_link_check "$TEMPLATE_LINK" "$_dd_base/etc/psiphon/psiphon.config.in" file || _dd_links_bad=1
@@ -3494,6 +3622,13 @@ cli_link_links_for() {
     cli_link_one "$PREFIX/sbin/psiphon-supervisor" "$_cll_base/sbin/psiphon-supervisor" || return 1
     cli_link_one "$PREFIX/sbin/psiphon-watchdog" "$_cll_base/sbin/psiphon-watchdog" || return 1
     cli_link_one "$PREFIX/sbin/psiphon-watchdogd" "$_cll_base/sbin/psiphon-watchdogd" || return 1
+    for _cll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+        if [ -f "$_cll_base/sbin/$_cll_opt" ]; then
+            cli_link_one "$PREFIX/sbin/$_cll_opt" "$_cll_base/sbin/$_cll_opt" || return 1
+        else
+            rm -f "$PREFIX/sbin/$_cll_opt" 2>/dev/null || true
+        fi
+    done
     cli_link_one "$PREFIX/sbin/psiphon-tunnel-core" "$_cll_base/sbin/psiphon-tunnel-core" || return 1
     cli_link_one "$INIT_SCRIPT" "$_cll_base/etc/init.d/S99psiphon" || return 1
     cli_link_one "$TEMPLATE_LINK" "$_cll_base/etc/psiphon/psiphon.config.in" || return 1
@@ -4184,7 +4319,7 @@ config_effect_for() {
     case "$1" in
         SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
-        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
         AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
         EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
@@ -4212,7 +4347,41 @@ config_schema_print() {
     config_effect_for WATCHDOG_MODE
     _csp_row WATCHDOG_MODE "$WATCHDOG_MODE" daemon "daemon|cron" "$CONFIG_EFFECT" 1
     config_effect_for WATCHDOG_PROFILE
-    _csp_row WATCHDOG_PROFILE "$WATCHDOG_PROFILE" lite "lite|google" "$CONFIG_EFFECT" 1
+    _csp_row WATCHDOG_PROFILE "$WATCHDOG_PROFILE" lite "lite|generic|google|youtube|gemini|aistudio|ai|custom" "$CONFIG_EFFECT" 1
+    config_effect_for CHECK_YOUTUBE
+    _csp_row CHECK_YOUTUBE "$CHECK_YOUTUBE" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for YOUTUBE_CHECK_INTERVAL_SEC
+    _csp_row YOUTUBE_CHECK_INTERVAL_SEC "$YOUTUBE_CHECK_INTERVAL_SEC" 1800 "0..86400" "$CONFIG_EFFECT" 1
+    config_effect_for YOUTUBE_CAPTCHA_CHECK
+    _csp_row YOUTUBE_CAPTCHA_CHECK "$YOUTUBE_CAPTCHA_CHECK" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for YOUTUBE_COMMENTS_CHECK
+    _csp_row YOUTUBE_COMMENTS_CHECK "$YOUTUBE_COMMENTS_CHECK" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for YOUTUBE_COMMENTS_ROTATE
+    _csp_row YOUTUBE_COMMENTS_ROTATE "$YOUTUBE_COMMENTS_ROTATE" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for SEEK_GL_RU
+    _csp_row SEEK_GL_RU "$SEEK_GL_RU" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for CHECK_GEMINI
+    _csp_row CHECK_GEMINI "$CHECK_GEMINI" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for GEMINI_CHECK_INTERVAL_SEC
+    _csp_row GEMINI_CHECK_INTERVAL_SEC "$GEMINI_CHECK_INTERVAL_SEC" 1800 "0..86400" "$CONFIG_EFFECT" 1
+    config_effect_for CHECK_AISTUDIO
+    _csp_row CHECK_AISTUDIO "$CHECK_AISTUDIO" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for AISTUDIO_CHECK_INTERVAL_SEC
+    _csp_row AISTUDIO_CHECK_INTERVAL_SEC "$AISTUDIO_CHECK_INTERVAL_SEC" 1800 "0..86400" "$CONFIG_EFFECT" 1
+    config_effect_for CHECK_CUSTOM
+    _csp_row CHECK_CUSTOM "$CHECK_CUSTOM" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_URL
+    _csp_row CUSTOM_CHECK_URL "$CUSTOM_CHECK_URL" "" "https://... or empty" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_EXPECT_CODE
+    _csp_row CUSTOM_CHECK_EXPECT_CODE "$CUSTOM_CHECK_EXPECT_CODE" 200 "100..599" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_EXPECT_SUBSTR
+    _csp_row CUSTOM_CHECK_EXPECT_SUBSTR "$CUSTOM_CHECK_EXPECT_SUBSTR" "" "string or empty" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_TIMEOUT_SEC
+    _csp_row CUSTOM_CHECK_TIMEOUT_SEC "$CUSTOM_CHECK_TIMEOUT_SEC" 15 "1..60" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_INTERVAL_SEC
+    _csp_row CUSTOM_CHECK_INTERVAL_SEC "$CUSTOM_CHECK_INTERVAL_SEC" 600 "0..86400" "$CONFIG_EFFECT" 1
+    config_effect_for CUSTOM_CHECK_ROTATE
+    _csp_row CUSTOM_CHECK_ROTATE "$CUSTOM_CHECK_ROTATE" 0 "0|1" "$CONFIG_EFFECT" 1
     config_effect_for CHECK_INTERVAL_SEC
     _csp_row CHECK_INTERVAL_SEC "$CHECK_INTERVAL_SEC" 300 "1..86400" "$CONFIG_EFFECT" 1
     config_effect_for RETRY_INTERVAL_SEC
@@ -4291,8 +4460,33 @@ config_validate_setting() {
             uint_in_range "$_cvs_val" 1 128 || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
         GOMEMLIMIT)
             valid_gomemlimit_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; } ;;
-        WATCHDOG_ENABLED|AUTOSTART_ENABLED|REGION_POOL_FALLBACK_AUTO|DISABLE_TACTICS)
+        WATCHDOG_ENABLED|AUTOSTART_ENABLED|REGION_POOL_FALLBACK_AUTO|DISABLE_TACTICS|CHECK_YOUTUBE|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|CHECK_CUSTOM|CUSTOM_CHECK_ROTATE)
             case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac ;;
+        CHECK_GEMINI|CHECK_AISTUDIO)
+            case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac
+            if [ "$_cvs_val" = "1" ] && [ "$SEEK_GL_RU" = "1" ]; then
+                CONFIG_VALIDATION_ERROR="$_cvs_key=1 conflicts with SEEK_GL_RU=1"
+                return 2
+            fi ;;
+        SEEK_GL_RU)
+            case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="SEEK_GL_RU must be 0 or 1"; return 2 ;; esac
+            if [ "$_cvs_val" = "1" ]; then
+                if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
+                    CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
+                    return 2
+                fi
+                if region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+                    CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
+                    return 2
+                fi
+            fi ;;
+        CUSTOM_CHECK_URL)
+            if [ -n "$_cvs_val" ] && ! valid_custom_url_value "$_cvs_val"; then
+                CONFIG_VALIDATION_ERROR="CUSTOM_CHECK_URL must be a safe https:// URL (<=256 chars)"
+                return 2
+            fi ;;
+        CUSTOM_CHECK_EXPECT_SUBSTR)
+            [ "${#_cvs_val}" -le 128 ] || { CONFIG_VALIDATION_ERROR="CUSTOM_CHECK_EXPECT_SUBSTR must be <= 128 chars"; return 2; } ;;
         PROTOCOL_POLICY)
             case "$_cvs_val" in dpi-auto|no-inproxy|direct-tcp) ;; *) CONFIG_VALIDATION_ERROR="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp"; return 2 ;; esac ;;
         REGION_POOL)
@@ -4309,13 +4503,17 @@ config_validate_setting() {
         WATCHDOG_MODE)
             case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
         WATCHDOG_PROFILE)
-            case "$_cvs_val" in lite|google) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite or google"; return 2 ;; esac ;;
+            case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac ;;
         DENY_REGIONS)
             if [ -n "$_cvs_val" ]; then
                 printf '%s\n' "$_cvs_val" | grep -Eq '^[A-Z][A-Z]( [A-Z][A-Z])*$' || { CONFIG_VALIDATION_ERROR="DENY_REGIONS must be space-separated two-letter codes"; return 2; }
                 if [ -n "$REGION_POOL" ] && normalize_region_pool "$REGION_POOL" && \
                    [ -z "$(region_pool_effective "$NORMALIZED_POOL" "$_cvs_val")" ]; then
                     CONFIG_VALIDATION_ERROR="DENY_REGIONS cannot exclude every country in REGION_POOL"
+                    return 2
+                fi
+                if [ "$SEEK_GL_RU" = "1" ] && region_word_in_list "RU" "$_cvs_val"; then
+                    CONFIG_VALIDATION_ERROR="DENY_REGIONS cannot include RU while SEEK_GL_RU=1"
                     return 2
                 fi
             fi ;;
@@ -4329,7 +4527,7 @@ config_validate_setting() {
             if is_canonical_uint "$LOG_KEEP_KB" && [ "$_cvs_val" -lt "$LOG_KEEP_KB" ] 2>/dev/null; then
                 CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be >= LOG_KEEP_KB"; return 2
             fi ;;
-        CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR)
+        CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|YOUTUBE_CHECK_INTERVAL_SEC|GEMINI_CHECK_INTERVAL_SEC|AISTUDIO_CHECK_INTERVAL_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_EXPECT_CODE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR)
             _cvs_min=0
             _cvs_max=0
             case "$_cvs_key" in
@@ -4338,7 +4536,9 @@ config_validate_setting() {
                 FAIL_THRESHOLD) _cvs_min=1; _cvs_max=10 ;;
                 BULK_TEST_MB) _cvs_min=0; _cvs_max=32 ;;
                 MIN_THROUGHPUT_KBPS) _cvs_min=1; _cvs_max=1000000 ;;
-                GOOGLE_CHECK_INTERVAL_SEC) _cvs_min=0; _cvs_max=86400 ;;
+                GOOGLE_CHECK_INTERVAL_SEC|YOUTUBE_CHECK_INTERVAL_SEC|GEMINI_CHECK_INTERVAL_SEC|AISTUDIO_CHECK_INTERVAL_SEC|CUSTOM_CHECK_INTERVAL_SEC) _cvs_min=0; _cvs_max=86400 ;;
+                CUSTOM_CHECK_TIMEOUT_SEC) _cvs_min=1; _cvs_max=60 ;;
+                CUSTOM_CHECK_EXPECT_CODE) _cvs_min=100; _cvs_max=599 ;;
                 ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC) _cvs_min=1; _cvs_max=300 ;;
                 POST_ROTATE_POLL_SEC) _cvs_min=1; _cvs_max=30 ;;
                 MAX_ROTATIONS_PER_HOUR) _cvs_min=0; _cvs_max=100 ;;

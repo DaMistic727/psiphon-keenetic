@@ -2631,6 +2631,13 @@ link_links_for() {
     link_one "$SBIN_DIR/psiphon-supervisor" "$_ll_base/sbin/psiphon-supervisor" || return 1
     link_one "$SBIN_DIR/psiphon-watchdog" "$_ll_base/sbin/psiphon-watchdog" || return 1
     link_one "$SBIN_DIR/psiphon-watchdogd" "$_ll_base/sbin/psiphon-watchdogd" || return 1
+    for _ll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
+        if [ -f "$_ll_base/sbin/$_ll_opt" ]; then
+            link_one "$SBIN_DIR/$_ll_opt" "$_ll_base/sbin/$_ll_opt" || return 1
+        else
+            rm -f "$SBIN_DIR/$_ll_opt" 2>/dev/null || true
+        fi
+    done
     link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ll_base/sbin/psiphon-tunnel-core" || return 1
     link_one "$INIT_DEST" "$_ll_base/etc/init.d/S99psiphon" || return 1
     link_one "$TEMPLATE_LINK" "$_ll_base/etc/psiphon/psiphon.config.in" || return 1
@@ -3091,6 +3098,8 @@ recover_transaction() {
     rm -f "$BIN_DIR/psiphon" "$SBIN_DIR/psiphon-run" \
         "$SBIN_DIR/psiphon-supervisor" "$SBIN_DIR/psiphon-watchdog" \
         "$SBIN_DIR/psiphon-watchdogd" "$SBIN_DIR/psiphon-tunnel-core" \
+        "$SBIN_DIR/psiphon-check-youtube" "$SBIN_DIR/psiphon-check-gemini" \
+        "$SBIN_DIR/psiphon-check-custom" \
         "$INIT_DEST" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
     if [ "$TXN_SETTINGS_EXISTED" = "0" ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
@@ -3139,6 +3148,9 @@ cleanup() {
         "$SBIN_DIR/psiphon-supervisor.tmp.$$" \
         "$SBIN_DIR/psiphon-watchdog.tmp.$$" \
         "$SBIN_DIR/psiphon-watchdogd.tmp.$$" \
+        "$SBIN_DIR/psiphon-check-youtube.tmp.$$" \
+        "$SBIN_DIR/psiphon-check-gemini.tmp.$$" \
+        "$SBIN_DIR/psiphon-check-custom.tmp.$$" \
         "$SBIN_DIR/psiphon-tunnel-core.tmp.$$" \
         "$INIT_DEST.tmp.$$" \
         "$TEMPLATE_LINK.tmp.$$" \
@@ -4141,6 +4153,11 @@ do
         die "invalid archive: $_rel is not executable"
     fi
 done
+for _rel in sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom; do
+    if [ -f "$NEW_ROOT/$_rel" ] && [ ! -x "$NEW_ROOT/$_rel" ]; then
+        die "invalid archive: $_rel is not executable"
+    fi
+done
 
 _mf_format=""
 _mf_pkg=""
@@ -4221,6 +4238,9 @@ fresh_cleanup_after_failure() {
         "$SBIN_DIR/psiphon-supervisor" \
         "$SBIN_DIR/psiphon-watchdog" \
         "$SBIN_DIR/psiphon-watchdogd" \
+        "$SBIN_DIR/psiphon-check-youtube" \
+        "$SBIN_DIR/psiphon-check-gemini" \
+        "$SBIN_DIR/psiphon-check-custom" \
         "$SBIN_DIR/psiphon-tunnel-core" \
         "$INIT_DEST" \
         "$TEMPLATE_LINK" \

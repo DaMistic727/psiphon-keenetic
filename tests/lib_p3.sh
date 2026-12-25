@@ -199,7 +199,7 @@ p3_build_archive() {
     cp "$REPO_DIR/bin/psiphon" "$_pba_root/bin/psiphon" || return 1
     mkdir -p "$_pba_root/lib" || return 1
     cp "$REPO_DIR"/lib/*.sh "$_pba_root/lib/" || return 1
-    for _pba_s in psiphon-run psiphon-supervisor psiphon-watchdog psiphon-watchdogd; do
+    for _pba_s in psiphon-run psiphon-supervisor psiphon-watchdog psiphon-watchdogd psiphon-check-youtube psiphon-check-gemini psiphon-check-custom; do
         cp "$REPO_DIR/sbin/$_pba_s" "$_pba_root/sbin/$_pba_s" || return 1
     done
     case "$_pba_client" in
@@ -246,6 +246,9 @@ p3_build_archive() {
     chmod 755 "$_pba_root/bin/psiphon" "$_pba_root/sbin/psiphon-run" \
         "$_pba_root/sbin/psiphon-supervisor" "$_pba_root/sbin/psiphon-watchdog" \
         "$_pba_root/sbin/psiphon-watchdogd" \
+        "$_pba_root/sbin/psiphon-check-youtube" \
+        "$_pba_root/sbin/psiphon-check-gemini" \
+        "$_pba_root/sbin/psiphon-check-custom" \
         "$_pba_root/sbin/psiphon-tunnel-core" \
         "$_pba_root/etc/init.d/S99psiphon"
 

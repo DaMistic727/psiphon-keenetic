@@ -1,0 +1,246 @@
+#!/bin/sh
+# shellcheck disable=SC2329  # cleanup is invoked via trap
+# Service-aware Gemini and Google AI Studio health check over local SOCKS5.
+# Pure POSIX sh / BusyBox ash + Entware curl (no curl-impersonate required).
+#
+# Exit codes:
+#   0 = ok
+#   1 = gemini-refused (error 1060) or aistudio-refused (decisive)
+#   2 = inconclusive (5xx, timeout, unparsed, /sorry with non-denied Search lang)
+#   4 = gemini-denied (/sorry + Google Search lang in DENY_REGIONS, decisive)
+#   5 = local curl/argument error
+
+set -u
+
+SOCKS="127.0.0.1:10810"
+DENY_REGIONS="RU BY IR SY CU KP CN VE"
+DO_GEMINI="1"
+DO_AISTUDIO="0"
+TIMEOUT="25"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --socks)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-socks\n'; exit 5; }
+            SOCKS=$2; shift 2 ;;
+        --deny)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-deny\n'; exit 5; }
+            DENY_REGIONS=$2; shift 2 ;;
+        --gemini)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-gemini\n'; exit 5; }
+            DO_GEMINI=$2; shift 2 ;;
+        --aistudio)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-aistudio\n'; exit 5; }
+            DO_AISTUDIO=$2; shift 2 ;;
+        --timeout)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-timeout\n'; exit 5; }
+            TIMEOUT=$2; shift 2 ;;
+        -h|--help)
+            printf 'usage: psiphon-check-gemini [--socks HOST:PORT] [--deny LIST] [--gemini 0|1] [--aistudio 0|1] [--timeout SEC]\n'
+            exit 0 ;;
+        *)
+            printf 'verdict=local-error detail=unknown-arg\n'
+            exit 5 ;;
+    esac
+done
+
+case "$TIMEOUT" in ''|*[!0-9]*|0*) TIMEOUT=25 ;; esac
+[ "$TIMEOUT" -le 60 ] 2>/dev/null || TIMEOUT=60
+DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+
+is_local_curl_rc() {
+    case "$1" in
+        2|3|27|45|58|59|60|77|97) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+in_deny() {
+    _id_c=$1
+    [ -n "$_id_c" ] || return 1
+    case " $DENY_REGIONS " in
+        *" $_id_c "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+hdr_location_matches() {
+    _hlm_file=$1
+    _hlm_pat=$2
+    awk -v pat="$_hlm_pat" '
+        BEGIN { hit = 0 }
+        {
+            low = tolower($0)
+            if (index(low, "location:") == 1 && index(low, pat) > 0) {
+                hit = 1
+                exit
+            }
+        }
+        END { exit(hit ? 0 : 1) }
+    ' "$_hlm_file" 2>/dev/null
+}
+
+umask 077
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psiphon-gem.XXXXXX" 2>/dev/null)" || {
+    printf 'verdict=local-error detail=mktemp-failed\n'
+    exit 5
+}
+cleanup() {
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+}
+trap cleanup 0 1 2 15
+
+JAR="$WORK_DIR/cookies.txt"
+BODY="$WORK_DIR/body"
+HDR="$WORK_DIR/hdr"
+
+sorry_verdict() {
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _sv_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+        -o "$BODY" -w '%{http_code}' 'https://www.google.com/?hl=en' 2>/dev/null)"
+    _sv_rc=$?
+    _sv_http="$(printf '%s' "$_sv_http" | tr -d ' \t\r\n')"
+    if [ "$_sv_rc" -ne 0 ] || [ "$_sv_http" != "200" ]; then
+        printf 'verdict=inconclusive detail=sorry-search-http-%s\n' "${_sv_http:-000}"
+        exit 2
+    fi
+    _sv_cc="$(LC_ALL=C awk '
+        {
+            if (match($0, /<html[^>]*lang="[a-z][a-z][a-z]?-[A-Z][A-Z]"/)) {
+                seg = substr($0, RSTART, RLENGTH)
+                if (match(seg, /-[A-Z][A-Z]"/)) {
+                    print substr(seg, RSTART + 1, 2)
+                    exit
+                }
+            }
+        }
+    ' "$BODY" 2>/dev/null || true)"
+    case "$_sv_cc" in
+        [A-Z][A-Z])
+            if in_deny "$_sv_cc"; then
+                printf 'verdict=gemini-denied detail=sorry-search-%s\n' "$_sv_cc"
+                exit 4
+            fi
+            printf 'verdict=inconclusive detail=sorry-search-%s\n' "$_sv_cc"
+            exit 2 ;;
+        *)
+            printf 'verdict=inconclusive detail=sorry-lang-generic\n'
+            exit 2 ;;
+    esac
+}
+
+if [ "$DO_GEMINI" = "1" ]; then
+    rm -f "$BODY" "$HDR" "$JAR" 2>/dev/null || true
+    _ga_http="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 2097152 \
+        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+        -c "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' \
+        'https://gemini.google.com/app' 2>/dev/null)"
+    _ga_rc=$?
+    _ga_http="$(printf '%s' "$_ga_http" | tr -d ' \t\r\n')"
+    if is_local_curl_rc "$_ga_rc"; then
+        printf 'verdict=local-error detail=curl-rc-%s\n' "$_ga_rc"
+        exit 5
+    fi
+    if [ "$_ga_rc" -eq 0 ] && [ "$_ga_http" = "302" ] && hdr_location_matches "$HDR" "/sorry"; then
+        sorry_verdict
+    fi
+    if [ "$_ga_rc" -ne 0 ] || [ "$_ga_http" != "200" ]; then
+        printf 'verdict=inconclusive detail=app-http-%s\n' "${_ga_http:-000}"
+        exit 2
+    fi
+
+    _ga_bl="$(LC_ALL=C awk '
+        {
+            if (match($0, /"cfb2h":"[^"]+"/)) {
+                print substr($0, RSTART + 9, RLENGTH - 10)
+                exit
+            }
+        }
+    ' "$BODY" 2>/dev/null || true)"
+    _ga_sid="$(LC_ALL=C awk '
+        {
+            if (match($0, /"FdrFJe":"[^"]+"/)) {
+                print substr($0, RSTART + 10, RLENGTH - 11)
+                exit
+            }
+        }
+    ' "$BODY" 2>/dev/null || true)"
+
+    if [ -z "$_ga_bl" ] || [ -z "$_ga_sid" ]; then
+        printf 'verdict=inconclusive detail=app-tokens-missing\n'
+        exit 2
+    fi
+
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _gs_url="https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=$_ga_bl&f.sid=$_ga_sid&rt=c"
+    _gs_http="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" -b "$JAR" -H 'Accept-Language: en-US' \
+        --data-urlencode 'f.req=[null,"[[\"hi\"],null,null]"]' \
+        -D "$HDR" -o "$BODY" -w '%{http_code}' "$_gs_url" 2>/dev/null)"
+    _gs_rc=$?
+    _gs_http="$(printf '%s' "$_gs_http" | tr -d ' \t\r\n')"
+    if is_local_curl_rc "$_gs_rc"; then
+        printf 'verdict=local-error detail=curl-rc-%s\n' "$_gs_rc"
+        exit 5
+    fi
+    if [ "$_gs_rc" -ne 0 ]; then
+        printf 'verdict=inconclusive detail=stream-rc-%s\n' "$_gs_rc"
+        exit 2
+    fi
+    if [ "$_gs_http" = "302" ] && hdr_location_matches "$HDR" "/sorry"; then
+        sorry_verdict
+    fi
+    if grep -Eq 'BardErrorInfo",\[1060' "$BODY" 2>/dev/null; then
+        printf 'verdict=gemini-refused detail=error-1060\n'
+        exit 1
+    fi
+    if grep -Fq 'SWML_DESCRIPTION' "$BODY" 2>/dev/null; then
+        :
+    elif grep -Fq '/sorry/' "$BODY" 2>/dev/null; then
+        sorry_verdict
+    else
+        printf 'verdict=inconclusive detail=stream-http-%s\n' "${_gs_http:-000}"
+        exit 2
+    fi
+fi
+
+if [ "$DO_AISTUDIO" = "1" ]; then
+    rm -f "$BODY" "$HDR" 2>/dev/null || true
+    _ai_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+        -D "$HDR" -o "$BODY" -w '%{http_code}' \
+        'https://aistudio.google.com/' 2>/dev/null)"
+    _ai_rc=$?
+    _ai_http="$(printf '%s' "$_ai_http" | tr -d ' \t\r\n')"
+    if is_local_curl_rc "$_ai_rc"; then
+        printf 'verdict=local-error detail=curl-rc-%s\n' "$_ai_rc"
+        exit 5
+    fi
+    if [ "$_ai_rc" -ne 0 ]; then
+        printf 'verdict=inconclusive detail=aistudio-rc-%s\n' "$_ai_rc"
+        exit 2
+    fi
+    if hdr_location_matches "$HDR" "available_regions" || \
+       hdr_location_matches "$HDR" "available-regions" || \
+       grep -Eqi 'available_regions|not available in your country|region not supported' "$BODY" 2>/dev/null; then
+        printf 'verdict=aistudio-refused detail=region-unsupported\n'
+        exit 1
+    fi
+    case "$_ai_http" in
+        200) ;;
+        302|303)
+            if hdr_location_matches "$HDR" "accounts.google.com"; then
+                :
+            else
+                printf 'verdict=inconclusive detail=aistudio-redirect-%s\n' "$_ai_http"
+                exit 2
+            fi ;;
+        *)
+            printf 'verdict=inconclusive detail=aistudio-http-%s\n' "${_ai_http:-000}"
+            exit 2 ;;
+    esac
+fi
+
+printf 'verdict=ok detail=healthy\n'
+exit 0

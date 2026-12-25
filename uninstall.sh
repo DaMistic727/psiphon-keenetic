@@ -2675,6 +2675,9 @@ rm -f "$BIN_DIR/psiphon" \
     "$SBIN_DIR/psiphon-supervisor" \
     "$SBIN_DIR/psiphon-watchdog" \
     "$SBIN_DIR/psiphon-watchdogd" \
+    "$SBIN_DIR/psiphon-check-youtube" \
+    "$SBIN_DIR/psiphon-check-gemini" \
+    "$SBIN_DIR/psiphon-check-custom" \
     "$SBIN_DIR/psiphon-tunnel-core" \
     "$INIT_DEST" \
     "$TEMPLATE_LINK" \
@@ -2730,6 +2733,9 @@ for _lv_path in \
     "$SBIN_DIR/psiphon-supervisor" \
     "$SBIN_DIR/psiphon-watchdog" \
     "$SBIN_DIR/psiphon-watchdogd" \
+    "$SBIN_DIR/psiphon-check-youtube" \
+    "$SBIN_DIR/psiphon-check-gemini" \
+    "$SBIN_DIR/psiphon-check-custom" \
     "$SBIN_DIR/psiphon-tunnel-core" \
     "$INIT_DEST" \
     "$LIB_DIR" \

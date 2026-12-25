@@ -1,0 +1,135 @@
+#!/bin/sh
+# shellcheck disable=SC2329  # cleanup is invoked via trap
+# Custom HTTPS service health check over local SOCKS5.
+# Strictly validates URL (https:// only, <=256 chars, safe ASCII URL subset)
+# and matches optional substring via fixed-string grep -F (no ReDoS).
+#
+# Exit codes:
+#   0 = ok (or custom-warn when --rotate 0)
+#   1 = custom-failed (when --rotate 1)
+#   2 = inconclusive (network/timeout/5xx)
+#   5 = invalid URL/arguments or local curl error
+
+set -u
+
+SOCKS="127.0.0.1:10810"
+URL=""
+EXPECT_CODE="200"
+EXPECT_SUBSTR=""
+TIMEOUT="15"
+ROTATE="0"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --socks)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-socks\n'; exit 5; }
+            SOCKS=$2; shift 2 ;;
+        --url)
+            [ "$#" -ge 2 ] || { printf 'verdict=invalid-url detail=missing-url\n'; exit 5; }
+            URL=$2; shift 2 ;;
+        --expect-code)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-code\n'; exit 5; }
+            EXPECT_CODE=$2; shift 2 ;;
+        --expect-substr)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-substr\n'; exit 5; }
+            EXPECT_SUBSTR=$2; shift 2 ;;
+        --timeout)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-timeout\n'; exit 5; }
+            TIMEOUT=$2; shift 2 ;;
+        --rotate)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-rotate\n'; exit 5; }
+            ROTATE=$2; shift 2 ;;
+        -h|--help)
+            printf 'usage: psiphon-check-custom --url HTTPS_URL [--socks HOST:PORT] [--expect-code N] [--expect-substr STR] [--timeout SEC] [--rotate 0|1]\n'
+            exit 0 ;;
+        *)
+            printf 'verdict=local-error detail=unknown-arg\n'
+            exit 5 ;;
+    esac
+done
+
+valid_custom_url() {
+    _vcu=$1
+    case "$_vcu" in
+        https://*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#_vcu}" -le 256 ] || return 1
+    printf '%s\n' "$_vcu" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9._~:/?#@!&+,=%-]+$'
+}
+
+if ! valid_custom_url "$URL"; then
+    printf 'verdict=invalid-url detail=rejected\n'
+    exit 5
+fi
+
+case "$EXPECT_CODE" in
+    [1-5][0-9][0-9]) ;;
+    *) printf 'verdict=local-error detail=invalid-expect-code\n'; exit 5 ;;
+esac
+case "$TIMEOUT" in ''|*[!0-9]*|0*) TIMEOUT=15 ;; esac
+[ "$TIMEOUT" -le 60 ] 2>/dev/null || TIMEOUT=60
+
+is_local_curl_rc() {
+    case "$1" in
+        2|3|27|45|58|59|60|77|97) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+umask 077
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psiphon-cust.XXXXXX" 2>/dev/null)" || {
+    printf 'verdict=local-error detail=mktemp-failed\n'
+    exit 5
+}
+cleanup() {
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+}
+trap cleanup 0 1 2 15
+
+BODY="$WORK_DIR/body"
+
+_http="$(curl -q -sS --proto =https --connect-timeout 5 --max-time "$TIMEOUT" \
+    --max-filesize 262144 --socks5-hostname "$SOCKS" \
+    -o "$BODY" -w '%{http_code}' -- "$URL" 2>/dev/null)"
+_rc=$?
+_http="$(printf '%s' "$_http" | tr -d ' \t\r\n')"
+
+if is_local_curl_rc "$_rc"; then
+    printf 'verdict=local-error detail=curl-rc-%s\n' "$_rc"
+    exit 5
+fi
+if [ "$_rc" -ne 0 ] || [ -z "$_http" ] || [ "$_http" = "000" ]; then
+    printf 'verdict=inconclusive detail=curl-rc-%s\n' "$_rc"
+    exit 2
+fi
+
+# External 5xx server error when expecting non-5xx is inconclusive (never rotate).
+case "$_http:$EXPECT_CODE" in
+    5*:5*) ;;
+    5*:*)
+        printf 'verdict=inconclusive detail=http-%s\n' "$_http"
+        exit 2 ;;
+esac
+
+_ok=1
+if [ "$_http" != "$EXPECT_CODE" ]; then
+    _ok=0
+elif [ -n "$EXPECT_SUBSTR" ]; then
+    if ! grep -Fq -- "$EXPECT_SUBSTR" "$BODY" 2>/dev/null; then
+        _ok=0
+    fi
+fi
+
+if [ "$_ok" = "1" ]; then
+    printf 'verdict=ok detail=http-%s\n' "$_http"
+    exit 0
+fi
+
+if [ "$ROTATE" = "1" ]; then
+    printf 'verdict=custom-failed detail=http-%s\n' "$_http"
+    exit 1
+fi
+
+printf 'verdict=custom-warn detail=http-%s\n' "$_http"
+exit 0

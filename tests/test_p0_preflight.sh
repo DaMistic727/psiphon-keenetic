@@ -248,4 +248,19 @@ fi
 kill "$_foreign_pid" 2>/dev/null || true
 wait "$_foreign_pid" 2>/dev/null || true
 
+# ---------------------------------------------------------------------------
+# 6. port_listener_state: unreadable IPv4 table with empty IPv6 table -> unknown
+# ---------------------------------------------------------------------------
+printf '\n--- port_listener_state when /proc/net/tcp is missing but /proc/net/tcp6 is readable ---\n'
+p3_net_files_init
+rm -f "$ROOT/net_tcp"
+_st_out="$(PSIPHON_ROOT="$ROOT" PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6" \
+    "$P3_CLI" status --kv 2>/dev/null || true)"
+assert_contains "unreadable IPv4 + empty IPv6 reports listener.state=unknown" "$_st_out" "listener.state=unknown"
+
+seed_tcp6_row 00000000000000000000000000000000 10810 99100
+_st_out="$(PSIPHON_ROOT="$ROOT" PSIPHON_NET_TCP_FILE="$ROOT/net_tcp" PSIPHON_NET_TCP6_FILE="$ROOT/net_tcp6" \
+    "$P3_CLI" status --kv 2>/dev/null || true)"
+assert_contains "unreadable IPv4 + IPv6 wildcard still reports listener.state=wildcard" "$_st_out" "listener.state=wildcard"
+
 finish_tests

@@ -838,13 +838,15 @@ port_listener_state() {
     [ "$_pl_port" -ge 1 ] 2>/dev/null && [ "$_pl_port" -le 65535 ] 2>/dev/null || return 0
 
     _pl_hex="$(printf '%04X' "$_pl_port" 2>/dev/null)" || return 0
-    _pl_anyread=0
+    _pl_v4read=0
     _pl_loop=0
     _pl_wild=0
     _pl_other=0
     for _pl_file in "$NET_TCP_FILE" "$NET_TCP6_FILE"; do
         [ -r "$_pl_file" ] || continue
-        _pl_anyread=1
+        if [ "$_pl_file" = "$NET_TCP_FILE" ]; then
+            _pl_v4read=1
+        fi
         _pl_addrs="$(awk -v p="$_pl_hex" '
             NR > 1 {
                 split($2, a, ":")
@@ -870,10 +872,6 @@ port_listener_state() {
             esac
         done
     done
-    if [ "$_pl_anyread" = 0 ]; then
-        LISTEN_STATE="unknown"
-        return 0
-    fi
     # Same priority as psiphon-watchdog: any non-loopback listener wins, so
     # a port exposed on another address can never be reported as safe.
     if [ "$_pl_wild" = 1 ]; then
@@ -882,8 +880,10 @@ port_listener_state() {
         LISTEN_STATE="other"
     elif [ "$_pl_loop" = 1 ]; then
         LISTEN_STATE="loopback"
-    else
+    elif [ "$_pl_v4read" = 1 ]; then
         LISTEN_STATE="no"
+    else
+        LISTEN_STATE="unknown"
     fi
     return 0
 }

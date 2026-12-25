@@ -723,6 +723,8 @@ load_settings() {
     HTTP_ENABLED="0"
     HTTP_PORT="8080"
     SSH_CHANNEL_WINDOW="32"
+    TUNNEL_POOL_SIZE="1"
+    POOL_PROBE_SAMPLES="0"
     GOMEMLIMIT="64MiB"
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
@@ -795,6 +797,8 @@ load_settings() {
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
             SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_ls_val" ;;
+            TUNNEL_POOL_SIZE) TUNNEL_POOL_SIZE="$_ls_val" ;;
+            POOL_PROBE_SAMPLES) POOL_PROBE_SAMPLES="$_ls_val" ;;
             GOMEMLIMIT) GOMEMLIMIT="$_ls_val" ;;
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_ls_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_ls_val" ;;
@@ -1352,6 +1356,30 @@ valid_gomemlimit_value() {
     esac
 }
 
+gomemlimit_to_mib() {
+    _gtm_val=${1:-}
+    [ "$_gtm_val" = "off" ] && return 0
+    _gtm_num=${_gtm_val%%[!0-9]*}
+    _gtm_unit=${_gtm_val#"$_gtm_num"}
+    is_canonical_uint "$_gtm_num" || return 0
+    case "$_gtm_unit" in
+        ''|B) printf '%s\n' "$((_gtm_num / 1048576))" ;;
+        KiB) printf '%s\n' "$((_gtm_num / 1024))" ;;
+        MiB) printf '%s\n' "$_gtm_num" ;;
+        GiB) printf '%s\n' "$((_gtm_num * 1024))" ;;
+        TiB) printf '%s\n' "$((_gtm_num * 1048576))" ;;
+    esac
+}
+
+meminfo_total_kb() {
+    _mtk_file="${PSIPHON_MEMINFO_FILE:-/proc/meminfo}"
+    [ -r "$_mtk_file" ] || return 0
+    _mtk_kb="$(awk '/^MemTotal:/ {print $2; exit}' "$_mtk_file" 2>/dev/null || true)"
+    if is_canonical_uint "${_mtk_kb:-}" && [ "$_mtk_kb" -gt 0 ] 2>/dev/null; then
+        printf '%s\n' "$_mtk_kb"
+    fi
+}
+
 # Silent settings validation used by status --kv and config set.
 # Sets SETTINGS_VALIDATION_ERROR and returns 1 on the first invalid value.
 settings_validation_check() {
@@ -1387,6 +1415,8 @@ settings_validation_check() {
         _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SOCKS_PORT and HTTP_PORT must differ"
     fi
     uint_in_range "$SSH_CHANNEL_WINDOW" 1 128 || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SSH_CHANNEL_WINDOW must be 1..128"; }
+    uint_in_range "${TUNNEL_POOL_SIZE:-1}" 1 8 || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="TUNNEL_POOL_SIZE must be 1..8"; }
+    uint_in_range "${POOL_PROBE_SAMPLES:-0}" 0 8 || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="POOL_PROBE_SAMPLES must be 0..8"; }
     valid_gomemlimit_value "$GOMEMLIMIT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid GOMEMLIMIT"; }
     case "$WATCHDOG_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_ENABLED must be 0 or 1" ;; esac
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="WATCHDOG_MODE must be daemon or cron" ;; esac
@@ -1583,11 +1613,21 @@ compute_status_extras() {
     STATUS_SVC_GEMINI=""
     STATUS_SVC_AISTUDIO=""
     STATUS_SVC_CUSTOM=""
+    STATUS_POOL_SIZE="${TUNNEL_POOL_SIZE:-1}"
+    uint_in_range "$STATUS_POOL_SIZE" 1 8 || STATUS_POOL_SIZE="1"
+    STATUS_POOL_DEGRADED="0"
+    STATUS_POOL_UNIQUE_IPS="0"
     if [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
         STATUS_SVC_YOUTUBE="$(file_value "$CORE_STATE_FILE" last_youtube_verdict | tr -cd 'A-Za-z0-9._-')"
         STATUS_SVC_GEMINI="$(file_value "$CORE_STATE_FILE" last_gemini_verdict | tr -cd 'A-Za-z0-9._-')"
         STATUS_SVC_AISTUDIO="$(file_value "$CORE_STATE_FILE" last_aistudio_verdict | tr -cd 'A-Za-z0-9._-')"
         STATUS_SVC_CUSTOM="$(file_value "$CORE_STATE_FILE" last_custom_verdict | tr -cd 'A-Za-z0-9._-')"
+        _cse_pd="$(file_value "$CORE_STATE_FILE" last_pool_degraded)"
+        case "$_cse_pd" in 0|1) STATUS_POOL_DEGRADED=$_cse_pd ;; esac
+        _cse_pu="$(file_value "$CORE_STATE_FILE" last_pool_unique_ips)"
+        if uint_in_range "$_cse_pu" 0 8; then
+            STATUS_POOL_UNIQUE_IPS=$_cse_pu
+        fi
     fi
     return 0
 }
@@ -1626,6 +1666,9 @@ print_status_kv() {
     kv_emit tunnel.last_result "${STATUS_CORE_RESULT:-unknown}"
     kv_emit tunnel.last_reason "${STATUS_CORE_REASON:--}"
     kv_emit tunnel.error_class "$STATUS_ERROR_CLASS"
+    kv_emit tunnel.pool_size "$STATUS_POOL_SIZE"
+    kv_emit tunnel.pool_degraded "$(_pskv_bool "$STATUS_POOL_DEGRADED")"
+    kv_emit tunnel.pool_unique_ips "$STATUS_POOL_UNIQUE_IPS"
     kv_emit listener.port "$_pskv_port"
     kv_emit listener.state "$STATUS_LISTEN_STATE"
     kv_emit watchdog.enabled "$(_pskv_bool "$WATCHDOG_ENABLED")"
@@ -1708,7 +1751,7 @@ print_status_json() {
     if valid_port_value "$SOCKS_PORT"; then
         _psj_listener_port="$SOCKS_PORT"
     fi
-    printf '  "tunnel": {"verified": %s, "fresh": %s, "stale": %s, "exit_ip": %s, "country": %s, "server_region": %s, "generation": %s, "last_check": %s, "last_success": %s, "age_sec": %s, "last_result": %s, "last_reason": %s},\n' \
+    printf '  "tunnel": {"verified": %s, "fresh": %s, "stale": %s, "exit_ip": %s, "country": %s, "server_region": %s, "generation": %s, "last_check": %s, "last_success": %s, "age_sec": %s, "last_result": %s, "last_reason": %s, "pool_size": %s, "pool_degraded": %s, "pool_unique_ips": %s},\n' \
         "$([ "$STATUS_TUNNEL_VERIFIED" = 1 ] && printf true || printf false)" \
         "$([ "$STATUS_TUNNEL_FRESH" = 1 ] && printf true || printf false)" \
         "$([ "$STATUS_TUNNEL_FRESH" = 1 ] && printf false || printf true)" \
@@ -1720,7 +1763,10 @@ print_status_json() {
         "$(json_uint_or_null "$STATUS_LAST_SUCCESS")" \
         "$_psj_age" \
         "$(json_string "${STATUS_CORE_RESULT:-unknown}")" \
-        "$(json_string "${STATUS_CORE_REASON:--}")"
+        "$(json_string "${STATUS_CORE_REASON:--}")" \
+        "$(json_uint_or_null "$STATUS_POOL_SIZE")" \
+        "$([ "$STATUS_POOL_DEGRADED" = 1 ] && printf true || printf false)" \
+        "$(json_uint_or_null "$STATUS_POOL_UNIQUE_IPS")"
     printf '  "listener": {"port": %s, "state": %s},\n' \
         "$_psj_listener_port" "$(json_string "$STATUS_LISTEN_STATE")"
     printf '  "watchdog": {"enabled": %s, "mode": %s, "profile": %s, "daemon_running": %s, "daemon_pid": %s, "core_state": %s, "check_interval_sec": %s, "retry_interval_sec": %s, "turbo_mode": %s, "checks_enabled": %s},\n' \
@@ -3213,6 +3259,8 @@ doctor_validate_settings() {
     HTTP_ENABLED="0"
     HTTP_PORT="8080"
     SSH_CHANNEL_WINDOW="32"
+    TUNNEL_POOL_SIZE="1"
+    POOL_PROBE_SAMPLES="0"
     GOMEMLIMIT="64MiB"
     WATCHDOG_ENABLED="1"
     WATCHDOG_MODE="daemon"
@@ -3276,6 +3324,8 @@ doctor_validate_settings() {
             HTTP_ENABLED) HTTP_ENABLED="$_dvs_val" ;;
             HTTP_PORT) HTTP_PORT="$_dvs_val" ;;
             SSH_CHANNEL_WINDOW) SSH_CHANNEL_WINDOW="$_dvs_val" ;;
+            TUNNEL_POOL_SIZE) TUNNEL_POOL_SIZE="$_dvs_val" ;;
+            POOL_PROBE_SAMPLES) POOL_PROBE_SAMPLES="$_dvs_val" ;;
             GOMEMLIMIT) GOMEMLIMIT="$_dvs_val" ;;
             WATCHDOG_ENABLED) WATCHDOG_ENABLED="$_dvs_val" ;;
             WATCHDOG_MODE) WATCHDOG_MODE="$_dvs_val" ;;
@@ -3340,6 +3390,16 @@ doctor_validate_settings() {
         [ -n "$_dvs_err" ] || _dvs_err="invalid SSH_CHANNEL_WINDOW '$SSH_CHANNEL_WINDOW'"
     elif ! uint_in_range "$SSH_CHANNEL_WINDOW" 1 128; then
         [ -n "$_dvs_err" ] || _dvs_err="SSH_CHANNEL_WINDOW must be 1..128"
+    fi
+    if ! is_canonical_uint "$TUNNEL_POOL_SIZE"; then
+        [ -n "$_dvs_err" ] || _dvs_err="invalid TUNNEL_POOL_SIZE '$TUNNEL_POOL_SIZE'"
+    elif ! uint_in_range "$TUNNEL_POOL_SIZE" 1 8; then
+        [ -n "$_dvs_err" ] || _dvs_err="TUNNEL_POOL_SIZE must be 1..8"
+    fi
+    if ! is_canonical_uint "$POOL_PROBE_SAMPLES"; then
+        [ -n "$_dvs_err" ] || _dvs_err="invalid POOL_PROBE_SAMPLES '$POOL_PROBE_SAMPLES'"
+    elif ! uint_in_range "$POOL_PROBE_SAMPLES" 0 8; then
+        [ -n "$_dvs_err" ] || _dvs_err="POOL_PROBE_SAMPLES must be 0..8"
     fi
     valid_gomemlimit_value "$GOMEMLIMIT" || \
         { [ -n "$_dvs_err" ] || _dvs_err="invalid GOMEMLIMIT '$GOMEMLIMIT'"; }
@@ -3417,6 +3477,17 @@ doctor_validate_settings() {
     fi
     if is_canonical_uint "$SSH_CHANNEL_WINDOW" && [ "$SSH_CHANNEL_WINDOW" -gt 64 ] 2>/dev/null; then
         doc_warn "config: SSH_CHANNEL_WINDOW=$SSH_CHANNEL_WINDOW (>64) increases RAM usage; recommended <=32 on 128-256MB routers"
+    fi
+    if is_canonical_uint "$TUNNEL_POOL_SIZE" && [ "$TUNNEL_POOL_SIZE" -gt 1 ] 2>/dev/null; then
+        _dvs_rec_mib=$((48 + TUNNEL_POOL_SIZE * 16))
+        _dvs_gm_mib="$(gomemlimit_to_mib "$GOMEMLIMIT")"
+        if [ -n "$_dvs_gm_mib" ] && [ "$_dvs_gm_mib" -lt "$_dvs_rec_mib" ] 2>/dev/null; then
+            doc_warn "config: TUNNEL_POOL_SIZE=$TUNNEL_POOL_SIZE recommends GOMEMLIMIT >= ${_dvs_rec_mib}MiB (current: $GOMEMLIMIT)"
+        fi
+        _dvs_mem_kb="$(meminfo_total_kb)"
+        if [ -n "$_dvs_mem_kb" ] && [ "$_dvs_mem_kb" -le 131072 ] 2>/dev/null && [ "$TUNNEL_POOL_SIZE" -gt 2 ] 2>/dev/null; then
+            doc_warn "config: TUNNEL_POOL_SIZE=$TUNNEL_POOL_SIZE on <=128MB RAM device (${_dvs_mem_kb}kB) risks OOM; recommended <=2"
+        fi
     fi
     if [ "$TURBO_MODE" = "1" ] && [ "$BULK_TEST_MB" = "0" ]; then
         doc_warn "config: TURBO_MODE=1 has no effect while BULK_TEST_MB=0 (set BULK_TEST_MB >= 1)"
@@ -4556,9 +4627,9 @@ do_menu() {
 
 config_effect_for() {
     case "$1" in
-        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
+        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|TUNNEL_POOL_SIZE|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
-        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        WATCHDOG_PROFILE|POOL_PROBE_SAMPLES|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
         AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
         EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
@@ -4579,6 +4650,10 @@ config_schema_print() {
     _csp_row HTTP_PORT "$HTTP_PORT" 8080 "1..65535" "$CONFIG_EFFECT" 1
     config_effect_for SSH_CHANNEL_WINDOW
     _csp_row SSH_CHANNEL_WINDOW "$SSH_CHANNEL_WINDOW" 32 "1..128" "$CONFIG_EFFECT" 1
+    config_effect_for TUNNEL_POOL_SIZE
+    _csp_row TUNNEL_POOL_SIZE "${TUNNEL_POOL_SIZE:-1}" 1 "1..8" "$CONFIG_EFFECT" 1
+    config_effect_for POOL_PROBE_SAMPLES
+    _csp_row POOL_PROBE_SAMPLES "${POOL_PROBE_SAMPLES:-0}" 0 "0..8" "$CONFIG_EFFECT" 1
     config_effect_for GOMEMLIMIT
     _csp_row GOMEMLIMIT "$GOMEMLIMIT" 64MiB "off or N[B|KiB|MiB|GiB|TiB]" "$CONFIG_EFFECT" 1
     config_effect_for WATCHDOG_ENABLED
@@ -4703,6 +4778,10 @@ config_validate_setting() {
             fi ;;
         SSH_CHANNEL_WINDOW)
             uint_in_range "$_cvs_val" 1 128 || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
+        TUNNEL_POOL_SIZE)
+            uint_in_range "$_cvs_val" 1 8 || { CONFIG_VALIDATION_ERROR="TUNNEL_POOL_SIZE must be an integer 1..8"; return 2; } ;;
+        POOL_PROBE_SAMPLES)
+            uint_in_range "$_cvs_val" 0 8 || { CONFIG_VALIDATION_ERROR="POOL_PROBE_SAMPLES must be an integer 0..8"; return 2; } ;;
         GOMEMLIMIT)
             valid_gomemlimit_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; } ;;
         TURBO_MODE)
@@ -4926,6 +5005,19 @@ do_config() {
     fi
     printf 'saved=1\nkey=%s\nvalue=%s\neffect=%s\nrestart_required=%s\n' \
         "$_cfg_key" "$_cfg_val" "$CONFIG_EFFECT" "$_cfg_restart_required"
+    if [ "$_cfg_key" = TUNNEL_POOL_SIZE ] && [ "$_cfg_val" -gt 1 ] 2>/dev/null; then
+        _cfg_rec_mib=$((48 + _cfg_val * 16))
+        _cfg_gm_mib="$(gomemlimit_to_mib "$GOMEMLIMIT")"
+        if [ -n "$_cfg_gm_mib" ] && [ "$_cfg_gm_mib" -lt "$_cfg_rec_mib" ] 2>/dev/null; then
+            printf 'psiphon: warning: TUNNEL_POOL_SIZE=%s recommends GOMEMLIMIT >= %sMiB (current: %s)\n' \
+                "$_cfg_val" "$_cfg_rec_mib" "$GOMEMLIMIT" >&2
+        fi
+        _cfg_mem_kb="$(meminfo_total_kb)"
+        if [ -n "$_cfg_mem_kb" ] && [ "$_cfg_mem_kb" -le 131072 ] 2>/dev/null && [ "$_cfg_val" -gt 2 ] 2>/dev/null; then
+            printf 'psiphon: warning: TUNNEL_POOL_SIZE=%s on <=128MB RAM device (%skB) risks OOM; recommended <=2\n' \
+                "$_cfg_val" "$_cfg_mem_kb" >&2
+        fi
+    fi
     if [ "$_cfg_wd_rc" != 0 ]; then
         echo "psiphon: setting saved, but watchdog daemon action failed" >&2
         return 1
@@ -5383,8 +5475,8 @@ do_instance() {
                     return 1
                 fi
             fi
-            if [ -r /proc/meminfo ]; then
-                _dic_mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+            _dic_mem_kb="$(meminfo_total_kb)"
+            if [ -n "$_dic_mem_kb" ]; then
                 _dic_inst_cnt=1
                 for _dic_en in $(cli_list_instances); do
                     [ -n "$_dic_en" ] && _dic_inst_cnt=$((_dic_inst_cnt + 1))

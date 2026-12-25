@@ -638,6 +638,7 @@ jobs:
               lib/tui.sh \
               lib/report.sh \
               lib/speedtest.sh \
+              lib/notices.sh \
               sbin/psiphon-run \
               sbin/psiphon-supervisor \
               sbin/psiphon-watchdog \

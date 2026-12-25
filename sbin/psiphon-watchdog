@@ -51,6 +51,8 @@ SUP_LOG="$LOG_DIR/supervisor.log"
 WATCHDOG_LOG="$LOG_DIR/watchdog.log"
 
 STATE_TMP="$STATE_FILE.tmp.$$"
+REGION_STATE_FILE="$STATE_DIR/region.state"
+REGION_STATE_TMP="$REGION_STATE_FILE.tmp.$$"
 ROTATE_TMP="$ROTATE_REQ.tmp.$$"
 TRACE_BODY="$RUN_DIR/.watchdog-trace.$$"
 GOOGLE_BODY="$RUN_DIR/.watchdog-youtube.$$"
@@ -63,7 +65,11 @@ NET_TCP6_FILE="${PSIPHON_NET_TCP6_FILE:-/proc/net/tcp6}"
 # ---------------------------------------------------------------------------
 
 EGRESS_REGION=""
+REGION_POOL=""
+REGION_POOL_FALLBACK_AUTO="0"
 DEVICE_REGION=""
+PROTOCOL_POLICY="dpi-auto"
+DISABLE_TACTICS="0"
 SOCKS_PORT="10810"
 HTTP_ENABLED="0"
 HTTP_PORT="8080"
@@ -570,7 +576,11 @@ load_settings() {
         esac
         case "$_set_key" in
             EGRESS_REGION) EGRESS_REGION="$_set_val" ;;
+            REGION_POOL) REGION_POOL="$_set_val" ;;
+            REGION_POOL_FALLBACK_AUTO) REGION_POOL_FALLBACK_AUTO="$_set_val" ;;
             DEVICE_REGION) DEVICE_REGION="$_set_val" ;;
+            PROTOCOL_POLICY) PROTOCOL_POLICY="$_set_val" ;;
+            DISABLE_TACTICS) DISABLE_TACTICS="$_set_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_set_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_set_val" ;;
             HTTP_PORT) HTTP_PORT="$_set_val" ;;
@@ -621,9 +631,280 @@ validate_settings() {
         LOG_KEEP_KB=$LOG_MAX_KB
     fi
     DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | tr '[:lower:]' '[:upper:]')"
+    REGION_POOL="$(printf '%s' "$REGION_POOL" | tr '[:lower:],' '[:upper:] ')"
+    case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) REGION_POOL_FALLBACK_AUTO=0 ;; esac
+    case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) PROTOCOL_POLICY="dpi-auto" ;; esac
+    case "$DISABLE_TACTICS" in 0|1) ;; *) DISABLE_TACTICS=0 ;; esac
     # Existing keys are accepted for completeness; the core only needs SOCKS_PORT.
     : "$EGRESS_REGION" "$DEVICE_REGION" "$HTTP_ENABLED" "$HTTP_PORT" \
-      "$SSH_CHANNEL_WINDOW" "$GOMEMLIMIT"
+      "$SSH_CHANNEL_WINDOW" "$GOMEMLIMIT" "$PROTOCOL_POLICY" "$DISABLE_TACTICS"
+}
+
+# ---------------------------------------------------------------------------
+# Region pool state (stored in tmpfs so auto-rotation never churns flash)
+# ---------------------------------------------------------------------------
+
+RS_ACTIVE_REGION=""
+RS_LAST_GOOD_REGION=""
+RS_POOL_FAILURES="0"
+RS_POOL_EXHAUSTED_AT="0"
+POOL_EFFECTIVE=""
+POOL_AVAILABLE=""
+
+region_in_words() {
+    _riw_c=$1
+    _riw_l=$2
+    [ -n "$_riw_c" ] || return 1
+    case " $_riw_l " in
+        *" $_riw_c "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+compute_effective_pool() {
+    POOL_EFFECTIVE=""
+    [ -n "$REGION_POOL" ] || return 0
+    for _cep_c in $REGION_POOL; do
+        case "$_cep_c" in
+            [A-Z][A-Z]) ;;
+            *) continue ;;
+        esac
+        if ! region_in_words "$_cep_c" "$DENY_REGIONS" && \
+           ! region_in_words "$_cep_c" "$POOL_EFFECTIVE"; then
+            if [ -n "$POOL_EFFECTIVE" ]; then
+                POOL_EFFECTIVE="$POOL_EFFECTIVE $_cep_c"
+            else
+                POOL_EFFECTIVE="$_cep_c"
+            fi
+        fi
+    done
+}
+
+read_region_state() {
+    RS_ACTIVE_REGION=""
+    RS_LAST_GOOD_REGION=""
+    RS_POOL_FAILURES="0"
+    RS_POOL_EXHAUSTED_AT="0"
+    [ -r "$REGION_STATE_FILE" ] || return 0
+    while IFS= read -r _rrs_line || [ -n "$_rrs_line" ]; do
+        _rrs_line="${_rrs_line%"$CR"}"
+        case "$_rrs_line" in
+            active_region=*) RS_ACTIVE_REGION="${_rrs_line#active_region=}" ;;
+            last_good_region=*) RS_LAST_GOOD_REGION="${_rrs_line#last_good_region=}" ;;
+            pool_failures=*) RS_POOL_FAILURES="${_rrs_line#pool_failures=}" ;;
+            pool_exhausted_at=*) RS_POOL_EXHAUSTED_AT="${_rrs_line#pool_exhausted_at=}" ;;
+            *) ;;
+        esac
+    done < "$REGION_STATE_FILE"
+    case "$RS_ACTIVE_REGION" in
+        ''|__AUTO__|[A-Z][A-Z]) ;;
+        *) RS_ACTIVE_REGION="" ;;
+    esac
+    case "$RS_LAST_GOOD_REGION" in
+        ''|[A-Z][A-Z]) ;;
+        *) RS_LAST_GOOD_REGION="" ;;
+    esac
+    is_uint_str "$RS_POOL_FAILURES" || RS_POOL_FAILURES="0"
+    is_uint_str "$RS_POOL_EXHAUSTED_AT" || RS_POOL_EXHAUSTED_AT="0"
+}
+
+write_region_state() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+    (
+        umask 077
+        printf 'active_region=%s\n' "$RS_ACTIVE_REGION"
+        printf 'last_good_region=%s\n' "$RS_LAST_GOOD_REGION"
+        printf 'pool_failures=%s\n' "$RS_POOL_FAILURES"
+        printf 'pool_exhausted_at=%s\n' "$RS_POOL_EXHAUSTED_AT"
+    ) > "$REGION_STATE_TMP" 2>/dev/null || {
+        rm -f "$REGION_STATE_TMP" 2>/dev/null || true
+        return 1
+    }
+    chmod 600 "$REGION_STATE_TMP" 2>/dev/null || true
+    mv -f "$REGION_STATE_TMP" "$REGION_STATE_FILE" 2>/dev/null || {
+        rm -f "$REGION_STATE_TMP" 2>/dev/null || true
+        return 1
+    }
+    return 0
+}
+
+read_available_regions_notice() {
+    POOL_AVAILABLE=""
+    _ran_started=""
+    if read_kv_value "$SUP_STATE_FILE" client_started && is_uint_str "$KV_VALUE" && [ "$KV_VALUE" -gt 0 ] 2>/dev/null; then
+        _ran_started=$KV_VALUE
+    elif read_kv_value "$SUP_STATE_FILE" updated && is_uint_str "$KV_VALUE" && [ "$KV_VALUE" -gt 0 ] 2>/dev/null; then
+        _ran_started=$KV_VALUE
+    else
+        return 0
+    fi
+    _ran_files=""
+    if [ -r "$CLIENT_LOG.1" ]; then _ran_files="$CLIENT_LOG.1"; fi
+    if [ -r "$CLIENT_LOG" ]; then
+        if [ -n "$_ran_files" ]; then _ran_files="$_ran_files $CLIENT_LOG"; else _ran_files="$CLIENT_LOG"; fi
+    fi
+    [ -n "$_ran_files" ] || return 0
+    _ran_now=$(date +%s)
+    # shellcheck disable=SC2086  # fixed list of local log paths
+    _ran_raw="$(LC_ALL=C awk -v min_ep="$((_ran_started - 2))" -v max_ep="$((_ran_now + 300))" '
+        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+            if (m <= 2) y = y - 1
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            if (m > 2) m = m - 3
+            else m = m + 9
+            doy = int((153 * m + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function iso_epoch(ts,    y, mo, d, h, mi, se) {
+            if (length(ts) < 19) return -1
+            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
+            y = substr(ts, 1, 4) + 0
+            mo = substr(ts, 6, 2) + 0
+            d = substr(ts, 9, 2) + 0
+            h = substr(ts, 12, 2) + 0
+            mi = substr(ts, 15, 2) + 0
+            se = substr(ts, 18, 2) + 0
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
+            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+        }
+        BEGIN { regs = ""; best_ep = -1 }
+        {
+            if (index($0, "psiphon-run: starting ") > 0) {
+                regs = ""; best_ep = -1
+                next
+            }
+            if (index($0, "\"noticeType\":\"AvailableEgressRegions\"") <= 0) next
+            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
+            ts = substr($0, RSTART + 13, RLENGTH - 13)
+            ep = iso_epoch(ts)
+            if (ep < min_ep || ep > max_ep) next
+            if (match($0, /"regions":\[[^]]*\]/)) {
+                raw = substr($0, RSTART + 11, RLENGTH - 12)
+                if (ep >= best_ep) {
+                    regs = raw
+                    best_ep = ep
+                }
+            }
+        }
+        END {
+            if (regs == "") exit 1
+            gsub(/"/, "", regs)
+            gsub(/,/, " ", regs)
+            print regs
+        }
+    ' $_ran_files 2>/dev/null)" || return 0
+    for _ran_c in $_ran_raw; do
+        case "$_ran_c" in
+            [A-Z][A-Z])
+                if ! region_in_words "$_ran_c" "$POOL_AVAILABLE"; then
+                    if [ -n "$POOL_AVAILABLE" ]; then POOL_AVAILABLE="$POOL_AVAILABLE $_ran_c"; else POOL_AVAILABLE="$_ran_c"; fi
+                fi
+                ;;
+        esac
+    done
+}
+
+pool_record_ok() {
+    compute_effective_pool
+    [ -n "$POOL_EFFECTIVE" ] || return 0
+    read_region_state
+    _pro_good=""
+    if region_in_words "$CAND_SERVER_REGION" "$POOL_EFFECTIVE"; then
+        _pro_good=$CAND_SERVER_REGION
+    elif region_in_words "$RS_ACTIVE_REGION" "$POOL_EFFECTIVE"; then
+        _pro_good=$RS_ACTIVE_REGION
+    elif region_in_words "$CAND_COUNTRY" "$POOL_EFFECTIVE"; then
+        _pro_good=$CAND_COUNTRY
+    fi
+    if [ -n "$_pro_good" ]; then
+        RS_LAST_GOOD_REGION=$_pro_good
+        if [ -z "$RS_ACTIVE_REGION" ]; then
+            RS_ACTIVE_REGION=$_pro_good
+        fi
+    fi
+    RS_POOL_FAILURES="0"
+    RS_POOL_EXHAUSTED_AT="0"
+    write_region_state || true
+}
+
+# Advances REGION_POOL before rotation.
+# Returns 0 when ready to rotate (region.state updated), 1 when pool is exhausted.
+pool_advance_for_rotation() {
+    compute_effective_pool
+    [ -n "$POOL_EFFECTIVE" ] || return 0
+    read_region_state
+    read_available_regions_notice
+
+    # Prefer intersection with fresh AvailableEgressRegions when non-empty.
+    _pa_list=""
+    if [ -n "$POOL_AVAILABLE" ]; then
+        for _pa_c in $POOL_EFFECTIVE; do
+            if region_in_words "$_pa_c" "$POOL_AVAILABLE"; then
+                if [ -n "$_pa_list" ]; then _pa_list="$_pa_list $_pa_c"; else _pa_list="$_pa_c"; fi
+            fi
+        done
+    fi
+    [ -n "$_pa_list" ] || _pa_list=$POOL_EFFECTIVE
+
+    _pa_count=0
+    _pa_first=""
+    for _pa_c in $_pa_list; do
+        _pa_count=$((_pa_count + 1))
+        [ -n "$_pa_first" ] || _pa_first=$_pa_c
+    done
+
+    if [ -z "$RS_ACTIVE_REGION" ]; then
+        if region_in_words "$CAND_SERVER_REGION" "$_pa_list"; then
+            RS_ACTIVE_REGION=$CAND_SERVER_REGION
+        elif region_in_words "$EGRESS_REGION" "$_pa_list"; then
+            RS_ACTIVE_REGION=$EGRESS_REGION
+        else
+            RS_ACTIVE_REGION=$_pa_first
+        fi
+    fi
+
+    RS_POOL_FAILURES=$((RS_POOL_FAILURES + 1))
+    if [ "$RS_POOL_FAILURES" -ge "$_pa_count" ]; then
+        if [ "$RS_POOL_FAILURES" -eq "$_pa_count" ] && \
+           region_in_words "$RS_LAST_GOOD_REGION" "$_pa_list" && \
+           [ "$RS_LAST_GOOD_REGION" != "$RS_ACTIVE_REGION" ]; then
+            RS_ACTIVE_REGION=$RS_LAST_GOOD_REGION
+            write_region_state || true
+            log_msg "region pool: retrying last_good_region=$RS_ACTIVE_REGION"
+            return 0
+        fi
+        if [ "$REGION_POOL_FALLBACK_AUTO" = "1" ] && [ "$RS_ACTIVE_REGION" != "__AUTO__" ]; then
+            RS_ACTIVE_REGION="__AUTO__"
+            write_region_state || true
+            log_msg "region pool exhausted; falling back to auto (REGION_POOL_FALLBACK_AUTO=1)"
+            return 0
+        fi
+        RS_POOL_EXHAUSTED_AT=$NOW
+        RS_POOL_FAILURES="0"
+        write_region_state || true
+        log_msg "region pool exhausted ($POOL_EFFECTIVE); entering backoff without rotation"
+        return 1
+    fi
+
+    # Advance cyclically after RS_ACTIVE_REGION in _pa_list.
+    _pa_next=""
+    _pa_seen=0
+    for _pa_c in $_pa_list; do
+        if [ "$_pa_seen" = 1 ]; then
+            _pa_next=$_pa_c
+            break
+        fi
+        if [ "$_pa_c" = "$RS_ACTIVE_REGION" ]; then
+            _pa_seen=1
+        fi
+    done
+    [ -n "$_pa_next" ] || _pa_next=$_pa_first
+    RS_ACTIVE_REGION=$_pa_next
+    write_region_state || true
+    log_msg "region pool advanced: active_region=$RS_ACTIVE_REGION failures=$RS_POOL_FAILURES/$_pa_count"
+    return 0
 }
 
 # EVAL_FAILURE is kept as a named classification for log/debug readability.
@@ -1818,6 +2099,16 @@ handle_failure() {
         rotate_request_failed "supervisor-invalid"
     fi
 
+    if ! pool_advance_for_rotation; then
+        apply_trace_commit
+        apply_google_commit
+        apply_notices_commit
+        ST_LAST_WAN_OK=$WAN_EPOCH
+        ST_ROTATION_PERFORMED="0"
+        ST_ROTATION_SUPPRESSED="1"
+        finish_state BACKOFF pool-exhausted "pool-exhausted" 1
+    fi
+
     (umask 077; : > "$ROTATE_TMP") 2>/dev/null || {
         rm -f "$ROTATE_TMP" 2>/dev/null || true
         rotate_request_failed "request-create-failed"
@@ -1948,6 +2239,7 @@ handle_failure() {
             apply_trace_commit
             apply_google_commit
             apply_notices_commit
+            pool_record_ok
             ST_LAST_WAN_OK=$WAN_EPOCH
             ST_ROTATION_PERFORMED="1"
             ST_ROTATION_SUPPRESSED="0"
@@ -2145,6 +2437,7 @@ case "$EVAL_OUTCOME" in
         apply_trace_commit
         apply_google_commit
         apply_notices_commit
+        pool_record_ok
         ST_LAST_WAN_OK=$WAN_EPOCH
         ST_ROTATION_PERFORMED="0"
         ST_ROTATION_SUPPRESSED="0"

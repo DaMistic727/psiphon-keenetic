@@ -19,6 +19,7 @@ TEMPLATE="$PREFIX/etc/psiphon/psiphon.config.in"
 CONFIG="$PREFIX/etc/psiphon/psiphon.config"
 DATA_DIR="$PREFIX/var/lib/psiphon/data"
 BINARY="$PREFIX/sbin/psiphon-tunnel-core"
+REGION_STATE_FILE="$ROOT/tmp/psiphon/state/region.state"
 
 die() {
     printf 'psiphon-run: %s\n' "$*" >&2
@@ -71,7 +72,12 @@ load_settings() {
         esac
         case "$_ls_key" in
             EGRESS_REGION) EGRESS_REGION="$_ls_val" ;;
+            REGION_POOL) REGION_POOL="$_ls_val" ;;
+            REGION_POOL_FALLBACK_AUTO) REGION_POOL_FALLBACK_AUTO="$_ls_val" ;;
+            DENY_REGIONS) DENY_REGIONS="$_ls_val" ;;
             DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
+            PROTOCOL_POLICY) PROTOCOL_POLICY="$_ls_val" ;;
+            DISABLE_TACTICS) DISABLE_TACTICS="$_ls_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
@@ -84,7 +90,12 @@ load_settings() {
 }
 
 EGRESS_REGION=""
+REGION_POOL=""
+REGION_POOL_FALLBACK_AUTO="0"
+DENY_REGIONS="RU BY IR SY CU KP CN VE"
 DEVICE_REGION=""
+PROTOCOL_POLICY="dpi-auto"
+DISABLE_TACTICS="0"
 SOCKS_PORT="10810"
 HTTP_ENABLED="0"
 HTTP_PORT="8080"
@@ -95,6 +106,79 @@ load_settings || die "cannot read or parse settings: $SETTINGS"
 
 valid_region "$EGRESS_REGION" || die "EGRESS_REGION must be empty or two uppercase letters"
 valid_region "$DEVICE_REGION" || die "DEVICE_REGION must be empty or two uppercase letters"
+case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) die "REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
+case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) die "PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
+case "$DISABLE_TACTICS" in 0|1) ;; *) die "DISABLE_TACTICS must be 0 or 1" ;; esac
+
+region_in_list() {
+    _ril_c=$1
+    _ril_l=$2
+    [ -n "$_ril_c" ] || return 1
+    case " $_ril_l " in
+        *" $_ril_c "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Resolve effective EGRESS_REGION using REGION_POOL + runtime region.state
+# (stored in tmpfs so automatic pool rotation never rewrites settings.conf).
+DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+_eff_pool=""
+if [ -n "$REGION_POOL" ]; then
+    _rp_norm="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    for _rp_tok in $_rp_norm; do
+        valid_region "$_rp_tok" || die "REGION_POOL contains invalid country code: $_rp_tok"
+        if ! region_in_list "$_rp_tok" "$DENY_REGIONS" && ! region_in_list "$_rp_tok" "$_eff_pool"; then
+            if [ -n "$_eff_pool" ]; then _eff_pool="$_eff_pool $_rp_tok"; else _eff_pool="$_rp_tok"; fi
+        fi
+    done
+fi
+
+EFF_EGRESS_REGION="$EGRESS_REGION"
+if [ -n "$_eff_pool" ]; then
+    _rs_active=""
+    _rs_last_good=""
+    if [ -r "$REGION_STATE_FILE" ]; then
+        while IFS= read -r _rs_line || [ -n "$_rs_line" ]; do
+            _rs_line=${_rs_line%"$CR"}
+            case "$_rs_line" in
+                active_region=*) _rs_active="${_rs_line#active_region=}" ;;
+                last_good_region=*) _rs_last_good="${_rs_line#last_good_region=}" ;;
+                *) ;;
+            esac
+        done < "$REGION_STATE_FILE"
+    fi
+    if [ "$_rs_active" = "__AUTO__" ]; then
+        EFF_EGRESS_REGION=""
+    elif region_in_list "$_rs_active" "$_eff_pool"; then
+        EFF_EGRESS_REGION="$_rs_active"
+    elif region_in_list "$_rs_last_good" "$_eff_pool"; then
+        EFF_EGRESS_REGION="$_rs_last_good"
+    elif region_in_list "$EGRESS_REGION" "$_eff_pool"; then
+        EFF_EGRESS_REGION="$EGRESS_REGION"
+    else
+        for _rp_first in $_eff_pool; do
+            EFF_EGRESS_REGION="$_rp_first"
+            break
+        done
+    fi
+fi
+
+EFF_DISABLE_TACTICS="false"
+EFF_LIMIT_PROTOCOLS=""
+case "$PROTOCOL_POLICY" in
+    dpi-auto)
+        [ "$DISABLE_TACTICS" = "1" ] && EFF_DISABLE_TACTICS="true"
+        ;;
+    no-inproxy)
+        EFF_DISABLE_TACTICS="true"
+        EFF_LIMIT_PROTOCOLS='["SSH","OSSH","TLS-OSSH","QUIC-OSSH","SHADOWSOCKS-OSSH","FRONTED-MEEK-OSSH","FRONTED-MEEK-HTTP-OSSH","UNFRONTED-MEEK-OSSH","UNFRONTED-MEEK-HTTPS-OSSH","UNFRONTED-MEEK-SESSION-TICKET-OSSH"]'
+        ;;
+    direct-tcp)
+        EFF_DISABLE_TACTICS="true"
+        EFF_LIMIT_PROTOCOLS='["SSH","OSSH","TLS-OSSH","SHADOWSOCKS-OSSH","FRONTED-MEEK-OSSH","FRONTED-MEEK-HTTP-OSSH","UNFRONTED-MEEK-OSSH","UNFRONTED-MEEK-HTTPS-OSSH","UNFRONTED-MEEK-SESSION-TICKET-OSSH"]'
+        ;;
+esac
 valid_uint "$SOCKS_PORT" 1 65535 || die "SOCKS_PORT must be an integer in 1..65535"
 valid_uint "$HTTP_PORT" 1 65535 || die "HTTP_PORT must be an integer in 1..65535"
 case "$HTTP_ENABLED" in
@@ -127,9 +211,11 @@ PSIPHON_DATA_ROOT="$DATA_DIR" \
 PSIPHON_SOCKS_PORT="$SOCKS_PORT" \
 PSIPHON_HTTP_PORT="$HTTP_PORT" \
 PSIPHON_HTTP_DISABLED="$HTTP_DISABLED" \
-PSIPHON_EGRESS_REGION="$EGRESS_REGION" \
+PSIPHON_EGRESS_REGION="$EFF_EGRESS_REGION" \
 PSIPHON_DEVICE_REGION="$DEVICE_REGION" \
 PSIPHON_CHANNEL_WINDOW="$SSH_CHANNEL_WINDOW" \
+PSIPHON_DISABLE_TACTICS="$EFF_DISABLE_TACTICS" \
+PSIPHON_LIMIT_PROTOCOLS="$EFF_LIMIT_PROTOCOLS" \
 awk '
     function rep(s, token, val,    i, out) {
         out = ""
@@ -148,6 +234,12 @@ awk '
         line = rep(line, "@EGRESS_REGION@", ENVIRON["PSIPHON_EGRESS_REGION"])
         line = rep(line, "@DEVICE_REGION@", ENVIRON["PSIPHON_DEVICE_REGION"])
         line = rep(line, "@SSH_CHANNEL_WINDOW@", ENVIRON["PSIPHON_CHANNEL_WINDOW"])
+        if (index(line, "\"DisableTactics\":") > 0) {
+            if (ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] != "") {
+                print "  \"LimitTunnelProtocols\": " ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] ","
+            }
+            sub(/"DisableTactics":[[:space:]]*(true|false|@DISABLE_TACTICS@)/, "\"DisableTactics\": " ENVIRON["PSIPHON_DISABLE_TACTICS"], line)
+        }
         print line
     }
 ' "$TEMPLATE" > "$TMP_CFG" || {

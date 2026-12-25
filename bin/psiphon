@@ -55,6 +55,7 @@ WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
 WATCHDOGD_PATTERN="$PREFIX/sbin/psiphon-watchdogd"
 CORE_STATE_FILE="$STATE_DIR/watchdog.state"
 WD_STATE_FILE="$STATE_DIR/watchdogd.state"
+REGION_STATE_FILE="$STATE_DIR/region.state"
 CLIENT_LOG="$LOG_DIR/client.log"
 SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
 WATCHDOG_LOG="$LOG_DIR/watchdog.log"
@@ -687,7 +688,11 @@ ops_lock_release() {
 # Reader for the whitelisted KEY=value settings file. It never sources the file.
 load_settings() {
     EGRESS_REGION=""
+    REGION_POOL=""
+    REGION_POOL_FALLBACK_AUTO="0"
     DEVICE_REGION=""
+    PROTOCOL_POLICY="dpi-auto"
+    DISABLE_TACTICS="0"
     SOCKS_PORT="10810"
     HTTP_ENABLED="0"
     HTTP_PORT="8080"
@@ -735,7 +740,11 @@ load_settings() {
         esac
         case "$_ls_key" in
             EGRESS_REGION) EGRESS_REGION="$_ls_val" ;;
+            REGION_POOL) REGION_POOL="$_ls_val" ;;
+            REGION_POOL_FALLBACK_AUTO) REGION_POOL_FALLBACK_AUTO="$_ls_val" ;;
             DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
+            PROTOCOL_POLICY) PROTOCOL_POLICY="$_ls_val" ;;
+            DISABLE_TACTICS) DISABLE_TACTICS="$_ls_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
@@ -1295,6 +1304,16 @@ settings_validation_check() {
     }
     _svc_check_region "$EGRESS_REGION" EGRESS_REGION
     _svc_check_region "$DEVICE_REGION" DEVICE_REGION
+    if [ -n "$REGION_POOL" ]; then
+        if ! normalize_region_pool "$REGION_POOL"; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid REGION_POOL"
+        elif [ -z "$(region_pool_effective "$NORMALIZED_POOL" "$DENY_REGIONS")" ]; then
+            _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="all REGION_POOL countries are excluded by DENY_REGIONS"
+        fi
+    fi
+    case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
+    case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
+    case "$DISABLE_TACTICS" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="DISABLE_TACTICS must be 0 or 1" ;; esac
     valid_port_value "$SOCKS_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid SOCKS_PORT"; }
     case "$HTTP_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="HTTP_ENABLED must be 0 or 1" ;; esac
     valid_port_value "$HTTP_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid HTTP_PORT"; }
@@ -1707,6 +1726,28 @@ do_rotate() {
         return 1
     fi
     _rot_sup=$REC_PID
+
+    load_settings 2>/dev/null || true
+    if [ -n "$REGION_POOL" ] && normalize_region_pool "$REGION_POOL"; then
+        _rot_eff="$(region_pool_effective "$NORMALIZED_POOL" "$DENY_REGIONS")"
+        if [ -n "$_rot_eff" ]; then
+            _rot_cur="$(file_value "$REGION_STATE_FILE" active_region)"
+            _rot_lg="$(file_value "$REGION_STATE_FILE" last_good_region)"
+            _rot_next=""
+            _rot_seen=0
+            _rot_first=""
+            for _rot_c in $_rot_eff; do
+                [ -n "$_rot_first" ] || _rot_first=$_rot_c
+                if [ "$_rot_seen" = 1 ]; then
+                    _rot_next=$_rot_c
+                    break
+                fi
+                [ "$_rot_c" = "$_rot_cur" ] && _rot_seen=1
+            done
+            [ -n "$_rot_next" ] || _rot_next=$_rot_first
+            write_region_state_kv "$_rot_next" "$_rot_lg" 0 0 || true
+        fi
+    fi
 
     _rot_old_gen=0
     if read_generation; then
@@ -2474,6 +2515,138 @@ do_uninstall() {
     return 0
 }
 
+region_word_in_list() {
+    _rwil_c=$1
+    _rwil_l=$2
+    [ -n "$_rwil_c" ] || return 1
+    case " $_rwil_l " in
+        *" $_rwil_c "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Normalizes space/comma-separated ISO country codes into NORMALIZED_POOL.
+# Returns 0 on success (including empty), 2 on invalid code or >32 codes.
+normalize_region_pool() {
+    NORMALIZED_POOL=""
+    _nrp_raw=${1:-}
+    _nrp_clean="$(printf '%s' "$_nrp_raw" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_count=0
+    for _nrp_tok in $_nrp_clean; do
+        case "$_nrp_tok" in
+            [A-Z][A-Z]) ;;
+            *) return 2 ;;
+        esac
+        if ! region_word_in_list "$_nrp_tok" "$NORMALIZED_POOL"; then
+            _nrp_count=$((_nrp_count + 1))
+            [ "$_nrp_count" -le 32 ] || return 2
+            if [ -n "$NORMALIZED_POOL" ]; then
+                NORMALIZED_POOL="$NORMALIZED_POOL $_nrp_tok"
+            else
+                NORMALIZED_POOL="$_nrp_tok"
+            fi
+        fi
+    done
+    return 0
+}
+
+region_pool_effective() {
+    _rpe_pool=$1
+    _rpe_deny="$(printf '%s' "${2:-}" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    _rpe_out=""
+    for _rpe_c in $_rpe_pool; do
+        if ! region_word_in_list "$_rpe_c" "$_rpe_deny"; then
+            if [ -n "$_rpe_out" ]; then _rpe_out="$_rpe_out $_rpe_c"; else _rpe_out="$_rpe_c"; fi
+        fi
+    done
+    printf '%s\n' "$_rpe_out"
+}
+
+write_region_state_kv() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+    _wrs_tmp="$REGION_STATE_FILE.tmp.$$"
+    (
+        umask 077
+        printf 'active_region=%s\n' "${1:-}"
+        printf 'last_good_region=%s\n' "${2:-}"
+        printf 'pool_failures=%s\n' "${3:-0}"
+        printf 'pool_exhausted_at=%s\n' "${4:-0}"
+    ) > "$_wrs_tmp" 2>/dev/null || {
+        rm -f "$_wrs_tmp" 2>/dev/null || true
+        return 1
+    }
+    chmod 600 "$_wrs_tmp" 2>/dev/null || true
+    mv -f "$_wrs_tmp" "$REGION_STATE_FILE" 2>/dev/null || {
+        rm -f "$_wrs_tmp" 2>/dev/null || true
+        return 1
+    }
+    return 0
+}
+
+do_pool() {
+    if [ "$#" -eq 0 ] || [ "$1" = "show" ]; then
+        [ "$#" -le 1 ] || {
+            echo "usage: psiphon pool [show|<CC ...>|clear]" >&2
+            return 2
+        }
+        load_settings 2>/dev/null || true
+        _dp_active="$(file_value "$REGION_STATE_FILE" active_region)"
+        _dp_lg="$(file_value "$REGION_STATE_FILE" last_good_region)"
+        _dp_fail="$(file_value "$REGION_STATE_FILE" pool_failures)"
+        _dp_exh="$(file_value "$REGION_STATE_FILE" pool_exhausted_at)"
+        printf 'REGION_POOL=%s\n' "$REGION_POOL"
+        printf 'REGION_POOL_FALLBACK_AUTO=%s\n' "${REGION_POOL_FALLBACK_AUTO:-0}"
+        printf 'active_region=%s\n' "$_dp_active"
+        printf 'last_good_region=%s\n' "$_dp_lg"
+        printf 'pool_failures=%s\n' "${_dp_fail:-0}"
+        printf 'pool_exhausted_at=%s\n' "${_dp_exh:-0}"
+        return 0
+    fi
+    if [ "$#" -eq 1 ] && { [ "$1" = "clear" ] || [ -z "$1" ]; }; then
+        require_root || return 1
+        ops_lock_acquire "pool" || return 1
+        set_setting REGION_POOL "" || {
+            echo "psiphon: failed to update $SETTINGS" >&2
+            return 1
+        }
+        rm -f "$REGION_STATE_FILE" 2>/dev/null || true
+        echo "psiphon: region pool cleared (REGION_POOL=)"
+        return 0
+    fi
+    _dp_input="$*"
+    if ! normalize_region_pool "$_dp_input" || [ -z "$NORMALIZED_POOL" ]; then
+        echo "psiphon: invalid region pool '$_dp_input' (expected 1..32 two-letter ISO codes)" >&2
+        return 2
+    fi
+    require_root || return 1
+    ops_lock_acquire "pool" || return 1
+    load_settings 2>/dev/null || true
+    _dp_eff="$(region_pool_effective "$NORMALIZED_POOL" "$DENY_REGIONS")"
+    if [ -z "$_dp_eff" ]; then
+        echo "psiphon: all countries in REGION_POOL ('$NORMALIZED_POOL') are excluded by DENY_REGIONS ('$DENY_REGIONS')" >&2
+        ops_lock_release
+        return 2
+    fi
+    for _dp_c in $NORMALIZED_POOL; do
+        if region_word_in_list "$_dp_c" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+            echo "psiphon: warning: $_dp_c is currently in DENY_REGIONS and will be skipped" >&2
+        fi
+    done
+    if ! set_setting REGION_POOL "$NORMALIZED_POOL"; then
+        echo "psiphon: failed to update $SETTINGS" >&2
+        return 1
+    fi
+    _dp_cur="$(file_value "$REGION_STATE_FILE" active_region)"
+    _dp_lg="$(file_value "$REGION_STATE_FILE" last_good_region)"
+    if ! region_word_in_list "$_dp_cur" "$_dp_eff"; then
+        _dp_first=""
+        for _dp_c in $_dp_eff; do _dp_first=$_dp_c; break; done
+        write_region_state_kv "$_dp_first" "$_dp_lg" 0 0 || true
+    fi
+    echo "psiphon: region pool set to '$NORMALIZED_POOL' (effective: '$_dp_eff')"
+    return 0
+}
+
 do_region() {
     if [ "$#" -ne 1 ]; then
         echo "psiphon: region requires exactly one argument: <CC|auto>" >&2
@@ -2498,9 +2671,19 @@ do_region() {
     esac
     require_root || return 1
     ops_lock_acquire "region" || return 1
+    load_settings 2>/dev/null || true
+    if [ -n "$REGION_POOL" ] && [ -n "$_reg_out" ] && normalize_region_pool "$REGION_POOL"; then
+        if ! region_word_in_list "$_reg_out" "$NORMALIZED_POOL"; then
+            echo "psiphon: warning: region $_reg_out is outside configured REGION_POOL ('$NORMALIZED_POOL')" >&2
+        fi
+    fi
     if ! set_setting EGRESS_REGION "\"$_reg_out\""; then
         echo "psiphon: failed to update $SETTINGS" >&2
         return 1
+    fi
+    if [ -f "$REGION_STATE_FILE" ] || [ -n "$REGION_POOL" ]; then
+        _reg_lg="$(file_value "$REGION_STATE_FILE" last_good_region)"
+        write_region_state_kv "$_reg_out" "$_reg_lg" 0 0 || true
     fi
     _reg_label="${_reg_out:-auto}"
     echo "psiphon: region set to $_reg_label (EGRESS_REGION=\"$_reg_out\")"
@@ -2752,7 +2935,12 @@ doctor_validate_settings() {
     _dvs_err=""
     _dvs_line=""
     EGRESS_REGION=""
+    REGION_POOL=""
+    REGION_POOL_FALLBACK_AUTO="0"
     DEVICE_REGION=""
+    PROTOCOL_POLICY="dpi-auto"
+    DISABLE_TACTICS="0"
+    DENY_REGIONS="RU BY IR SY CU KP CN VE"
     SOCKS_PORT="10810"
     HTTP_ENABLED="0"
     HTTP_PORT="8080"
@@ -2793,7 +2981,12 @@ doctor_validate_settings() {
         esac
         case "$_dvs_key" in
             EGRESS_REGION) EGRESS_REGION="$_dvs_val" ;;
+            REGION_POOL) REGION_POOL="$_dvs_val" ;;
+            REGION_POOL_FALLBACK_AUTO) REGION_POOL_FALLBACK_AUTO="$_dvs_val" ;;
             DEVICE_REGION) DEVICE_REGION="$_dvs_val" ;;
+            PROTOCOL_POLICY) PROTOCOL_POLICY="$_dvs_val" ;;
+            DISABLE_TACTICS) DISABLE_TACTICS="$_dvs_val" ;;
+            DENY_REGIONS) DENY_REGIONS="$_dvs_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_dvs_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_dvs_val" ;;
             HTTP_PORT) HTTP_PORT="$_dvs_val" ;;
@@ -2849,6 +3042,16 @@ doctor_validate_settings() {
     case "$WATCHDOG_MODE" in daemon|cron) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_MODE must be daemon or cron" ;; esac
     case "$WATCHDOG_PROFILE" in lite|google) ;; *) [ -n "$_dvs_err" ] || _dvs_err="WATCHDOG_PROFILE must be lite or google" ;; esac
     case "$AUTOSTART_ENABLED" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="AUTOSTART_ENABLED must be 0 or 1" ;; esac
+    case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
+    case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) [ -n "$_dvs_err" ] || _dvs_err="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
+    case "$DISABLE_TACTICS" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="DISABLE_TACTICS must be 0 or 1" ;; esac
+    if [ -n "$REGION_POOL" ]; then
+        if ! normalize_region_pool "$REGION_POOL"; then
+            [ -n "$_dvs_err" ] || _dvs_err="invalid REGION_POOL '$REGION_POOL'"
+        elif [ -z "$(region_pool_effective "$NORMALIZED_POOL" "$DENY_REGIONS")" ]; then
+            [ -n "$_dvs_err" ] || _dvs_err="all REGION_POOL countries are excluded by DENY_REGIONS"
+        fi
+    fi
     for _dvs_kv in \
         "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
         "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
@@ -2880,6 +3083,16 @@ doctor_validate_settings() {
         doc_fail "config: invalid settings ($_dvs_err)"
     else
         doc_ok "config: settings valid (SOCKS_PORT=$SOCKS_PORT, HTTP_ENABLED=$HTTP_ENABLED, WATCHDOG_ENABLED=$WATCHDOG_ENABLED)"
+    fi
+    _dvs_deny_up="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    if [ -n "$EGRESS_REGION" ] && region_word_in_list "$EGRESS_REGION" "$_dvs_deny_up"; then
+        doc_warn "config: EGRESS_REGION ($EGRESS_REGION) is in DENY_REGIONS; watchdog will keep rotating"
+    fi
+    if [ "$PROTOCOL_POLICY" != "dpi-auto" ] || [ "$DISABLE_TACTICS" = "1" ]; then
+        doc_warn "config: PROTOCOL_POLICY=$PROTOCOL_POLICY DISABLE_TACTICS=$DISABLE_TACTICS may reduce DPI resilience compared to default dpi-auto"
+    fi
+    if is_canonical_uint "$SSH_CHANNEL_WINDOW" && [ "$SSH_CHANNEL_WINDOW" -gt 64 ] 2>/dev/null; then
+        doc_warn "config: SSH_CHANNEL_WINDOW=$SSH_CHANNEL_WINDOW (>64) increases RAM usage; recommended <=32 on 128-256MB routers"
     fi
     if [ ! -r "$TEMPLATE_LINK" ]; then
         doc_fail "config: template missing or unreadable ($TEMPLATE_LINK)"
@@ -3969,9 +4182,9 @@ do_menu() {
 
 config_effect_for() {
     case "$1" in
-        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT) CONFIG_EFFECT="restart-service" ;;
+        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
-        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
         AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
         EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
@@ -4008,6 +4221,14 @@ config_schema_print() {
     _csp_row STARTUP_GRACE_SEC "$STARTUP_GRACE_SEC" 90 "1..3600" "$CONFIG_EFFECT" 1
     config_effect_for DENY_REGIONS
     _csp_row DENY_REGIONS "$DENY_REGIONS" "RU BY IR SY CU KP CN VE" "space-separated CC or empty" "$CONFIG_EFFECT" 1
+    config_effect_for REGION_POOL
+    _csp_row REGION_POOL "$REGION_POOL" "" "space-separated CC or empty" "$CONFIG_EFFECT" 1
+    config_effect_for REGION_POOL_FALLBACK_AUTO
+    _csp_row REGION_POOL_FALLBACK_AUTO "$REGION_POOL_FALLBACK_AUTO" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for PROTOCOL_POLICY
+    _csp_row PROTOCOL_POLICY "$PROTOCOL_POLICY" dpi-auto "dpi-auto|no-inproxy|direct-tcp" "$CONFIG_EFFECT" 1
+    config_effect_for DISABLE_TACTICS
+    _csp_row DISABLE_TACTICS "$DISABLE_TACTICS" 0 "0|1" "$CONFIG_EFFECT" 1
     config_effect_for FAIL_THRESHOLD
     _csp_row FAIL_THRESHOLD "$FAIL_THRESHOLD" 2 "1..10" "$CONFIG_EFFECT" 1
     config_effect_for BULK_TEST_MB
@@ -4070,8 +4291,21 @@ config_validate_setting() {
             uint_in_range "$_cvs_val" 1 128 || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
         GOMEMLIMIT)
             valid_gomemlimit_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; } ;;
-        WATCHDOG_ENABLED|AUTOSTART_ENABLED)
+        WATCHDOG_ENABLED|AUTOSTART_ENABLED|REGION_POOL_FALLBACK_AUTO|DISABLE_TACTICS)
             case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac ;;
+        PROTOCOL_POLICY)
+            case "$_cvs_val" in dpi-auto|no-inproxy|direct-tcp) ;; *) CONFIG_VALIDATION_ERROR="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp"; return 2 ;; esac ;;
+        REGION_POOL)
+            if [ -n "$_cvs_val" ]; then
+                if ! normalize_region_pool "$_cvs_val"; then
+                    CONFIG_VALIDATION_ERROR="REGION_POOL must be 1..32 two-letter country codes"
+                    return 2
+                fi
+                if [ -z "$(region_pool_effective "$NORMALIZED_POOL" "$DENY_REGIONS")" ]; then
+                    CONFIG_VALIDATION_ERROR="all REGION_POOL countries are excluded by DENY_REGIONS"
+                    return 2
+                fi
+            fi ;;
         WATCHDOG_MODE)
             case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
         WATCHDOG_PROFILE)
@@ -4079,6 +4313,11 @@ config_validate_setting() {
         DENY_REGIONS)
             if [ -n "$_cvs_val" ]; then
                 printf '%s\n' "$_cvs_val" | grep -Eq '^[A-Z][A-Z]( [A-Z][A-Z])*$' || { CONFIG_VALIDATION_ERROR="DENY_REGIONS must be space-separated two-letter codes"; return 2; }
+                if [ -n "$REGION_POOL" ] && normalize_region_pool "$REGION_POOL" && \
+                   [ -z "$(region_pool_effective "$NORMALIZED_POOL" "$_cvs_val")" ]; then
+                    CONFIG_VALIDATION_ERROR="DENY_REGIONS cannot exclude every country in REGION_POOL"
+                    return 2
+                fi
             fi ;;
         LOG_KEEP_KB)
             uint_in_range "$_cvs_val" 1 1048576 || { CONFIG_VALIDATION_ERROR="LOG_KEEP_KB must be an integer 1..LOG_MAX_KB"; return 2; }
@@ -4180,6 +4419,10 @@ do_config() {
     load_settings 2>/dev/null || true
     if [ "$_cfg_key" = DENY_REGIONS ]; then
         _cfg_val=$(printf '%s' "$_cfg_val" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    elif [ "$_cfg_key" = REGION_POOL ] && [ -n "$_cfg_val" ]; then
+        if normalize_region_pool "$_cfg_val"; then
+            _cfg_val=$NORMALIZED_POOL
+        fi
     fi
     if ! config_validate_setting "$_cfg_key" "$_cfg_val"; then
         echo "psiphon: $_cfg_key: $CONFIG_VALIDATION_ERROR" >&2
@@ -4591,6 +4834,11 @@ case "${1:-status}" in
     regions)
         shift
         do_regions "$@"
+        exit $?
+        ;;
+    pool)
+        shift
+        do_pool "$@"
         exit $?
         ;;
     report)

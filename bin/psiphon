@@ -144,7 +144,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|doctor|config|autostart|export|regions|report|speedtest|menu}"
+    echo "usage: psiphon {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate] [--service generic|youtube|gemini|aistudio|custom|all]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|pool [show|<CC...>|clear]|doctor|config|autostart|export|regions|report|speedtest [--size 1..32] [--parallel 1..4] [--json]|menu}"
 }
 
 read_pid() {
@@ -1519,6 +1519,50 @@ compute_status_extras() {
     else
         STATUS_CONFIG_VALID=0
     fi
+    STATUS_REGION_POOL=""
+    if [ -n "$REGION_POOL" ] && normalize_region_pool "$REGION_POOL"; then
+        STATUS_REGION_POOL=$NORMALIZED_POOL
+    fi
+    STATUS_REGION_ACTIVE=""
+    STATUS_REGION_LAST_GOOD=""
+    if [ -r "$REGION_STATE_FILE" ]; then
+        _cse_ra="$(file_value "$REGION_STATE_FILE" active_region)"
+        case "$_cse_ra" in [A-Z][A-Z]|__AUTO__) STATUS_REGION_ACTIVE=$_cse_ra ;; esac
+        _cse_rlg="$(file_value "$REGION_STATE_FILE" last_good_region)"
+        case "$_cse_rlg" in [A-Z][A-Z]) STATUS_REGION_LAST_GOOD=$_cse_rlg ;; esac
+    fi
+    _cse_ey=${CHECK_YOUTUBE:-0}
+    _cse_eg=${CHECK_GEMINI:-0}
+    _cse_ea=${CHECK_AISTUDIO:-0}
+    _cse_ec=${CHECK_CUSTOM:-0}
+    case "${WATCHDOG_PROFILE:-lite}" in
+        google|youtube) _cse_ey=1 ;;
+        gemini) _cse_ey=1; _cse_eg=1 ;;
+        aistudio) _cse_ey=1; _cse_ea=1 ;;
+        ai) _cse_ey=1; _cse_eg=1; _cse_ea=1 ;;
+        custom) _cse_ec=1 ;;
+    esac
+    STATUS_CHECKS_ENABLED=""
+    for _cse_chk in "youtube:$_cse_ey" "gemini:$_cse_eg" "aistudio:$_cse_ea" "custom:$_cse_ec"; do
+        if [ "${_cse_chk#*:}" = "1" ]; then
+            _cse_cn=${_cse_chk%%:*}
+            if [ -n "$STATUS_CHECKS_ENABLED" ]; then
+                STATUS_CHECKS_ENABLED="$STATUS_CHECKS_ENABLED,$_cse_cn"
+            else
+                STATUS_CHECKS_ENABLED="$_cse_cn"
+            fi
+        fi
+    done
+    STATUS_SVC_YOUTUBE=""
+    STATUS_SVC_GEMINI=""
+    STATUS_SVC_AISTUDIO=""
+    STATUS_SVC_CUSTOM=""
+    if [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
+        STATUS_SVC_YOUTUBE="$(file_value "$CORE_STATE_FILE" last_youtube_verdict | tr -cd 'A-Za-z0-9._-')"
+        STATUS_SVC_GEMINI="$(file_value "$CORE_STATE_FILE" last_gemini_verdict | tr -cd 'A-Za-z0-9._-')"
+        STATUS_SVC_AISTUDIO="$(file_value "$CORE_STATE_FILE" last_aistudio_verdict | tr -cd 'A-Za-z0-9._-')"
+        STATUS_SVC_CUSTOM="$(file_value "$CORE_STATE_FILE" last_custom_verdict | tr -cd 'A-Za-z0-9._-')"
+    fi
     return 0
 }
 
@@ -1565,8 +1609,19 @@ print_status_kv() {
     kv_emit watchdog.core_state "${STATUS_CORE_STATE:-unknown}"
     kv_emit watchdog.check_interval_sec "$CHECK_INTERVAL_SEC"
     kv_emit watchdog.retry_interval_sec "$RETRY_INTERVAL_SEC"
+    kv_emit watchdog.turbo_mode "$(_pskv_bool "${TURBO_MODE:-0}")"
+    kv_emit watchdog.checks_enabled "$STATUS_CHECKS_ENABLED"
     kv_emit region.requested "$EGRESS_REGION"
     kv_emit region.device "$DEVICE_REGION"
+    kv_emit region.pool "$STATUS_REGION_POOL"
+    kv_emit region.active "$STATUS_REGION_ACTIVE"
+    kv_emit region.last_good "$STATUS_REGION_LAST_GOOD"
+    kv_emit services.youtube "$STATUS_SVC_YOUTUBE"
+    kv_emit services.gemini "$STATUS_SVC_GEMINI"
+    kv_emit services.aistudio "$STATUS_SVC_AISTUDIO"
+    kv_emit services.custom "$STATUS_SVC_CUSTOM"
+    kv_emit protocol.policy "${PROTOCOL_POLICY:-dpi-auto}"
+    kv_emit protocol.disable_tactics "$(_pskv_bool "${DISABLE_TACTICS:-0}")"
     kv_emit version.project "$STATUS_VERSION_PROJECT"
     kv_emit version.installed "$STATUS_VERSION_INSTALLED"
     kv_emit version.previous "$STATUS_VERSION_PREVIOUS"
@@ -1640,16 +1695,29 @@ print_status_json() {
         "$(json_string "${STATUS_CORE_REASON:--}")"
     printf '  "listener": {"port": %s, "state": %s},\n' \
         "$_psj_listener_port" "$(json_string "$STATUS_LISTEN_STATE")"
-    printf '  "watchdog": {"enabled": %s, "mode": %s, "profile": %s, "daemon_running": %s, "daemon_pid": %s, "core_state": %s, "check_interval_sec": %s, "retry_interval_sec": %s},\n' \
+    printf '  "watchdog": {"enabled": %s, "mode": %s, "profile": %s, "daemon_running": %s, "daemon_pid": %s, "core_state": %s, "check_interval_sec": %s, "retry_interval_sec": %s, "turbo_mode": %s, "checks_enabled": %s},\n' \
         "$([ "$WATCHDOG_ENABLED" = 1 ] && printf true || printf false)" \
         "$(json_string "$WATCHDOG_MODE")" "$(json_string "$WATCHDOG_PROFILE")" \
         "$([ "$_psj_daemon_running" = 1 ] && printf true || printf false)" \
         "$(json_uint_or_null "$_psj_daemon_pid")" \
         "$(json_string "${STATUS_CORE_STATE:-unknown}")" \
         "$(json_uint_or_null "$CHECK_INTERVAL_SEC")" \
-        "$(json_uint_or_null "$RETRY_INTERVAL_SEC")"
-    printf '  "region": {"requested": %s, "device": %s},\n' \
-        "$(json_string "${EGRESS_REGION:-}")" "$(json_string "${DEVICE_REGION:-}")"
+        "$(json_uint_or_null "$RETRY_INTERVAL_SEC")" \
+        "$([ "${TURBO_MODE:-0}" = 1 ] && printf true || printf false)" \
+        "$(json_string "$STATUS_CHECKS_ENABLED")"
+    printf '  "region": {"requested": %s, "device": %s, "pool": %s, "active": %s, "last_good": %s},\n' \
+        "$(json_string "${EGRESS_REGION:-}")" "$(json_string "${DEVICE_REGION:-}")" \
+        "$(json_string "$STATUS_REGION_POOL")" \
+        "$([ -n "$STATUS_REGION_ACTIVE" ] && json_string "$STATUS_REGION_ACTIVE" || printf null)" \
+        "$([ -n "$STATUS_REGION_LAST_GOOD" ] && json_string "$STATUS_REGION_LAST_GOOD" || printf null)"
+    printf '  "services": {"youtube": %s, "gemini": %s, "aistudio": %s, "custom": %s},\n' \
+        "$([ -n "$STATUS_SVC_YOUTUBE" ] && json_string "$STATUS_SVC_YOUTUBE" || printf null)" \
+        "$([ -n "$STATUS_SVC_GEMINI" ] && json_string "$STATUS_SVC_GEMINI" || printf null)" \
+        "$([ -n "$STATUS_SVC_AISTUDIO" ] && json_string "$STATUS_SVC_AISTUDIO" || printf null)" \
+        "$([ -n "$STATUS_SVC_CUSTOM" ] && json_string "$STATUS_SVC_CUSTOM" || printf null)"
+    printf '  "protocol": {"policy": %s, "disable_tactics": %s},\n' \
+        "$(json_string "${PROTOCOL_POLICY:-dpi-auto}")" \
+        "$([ "${DISABLE_TACTICS:-0}" = 1 ] && printf true || printf false)"
     printf '  "version": {"installed": %s, "upstream_tag": %s, "upstream_rev": %s, "upstream_sha": %s, "go_version": %s, "arch": %s},\n' \
         "$([ -n "$_psj_ver" ] && json_string "$_psj_ver" || printf null)" \
         "$([ -n "$DOC_MF_UPSTREAM_TAG" ] && json_string "$DOC_MF_UPSTREAM_TAG" || printf null)" \
@@ -1982,6 +2050,93 @@ do_logs_follow() {
         wait "$_dlf_sleep" 2>/dev/null || true
         LOGS_FOLLOW_SLEEP_PID=""
     done
+}
+
+cli_check_bin() {
+    _ccb_name=$1
+    if [ -x "$PREFIX/sbin/$_ccb_name" ]; then
+        printf '%s\n' "$PREFIX/sbin/$_ccb_name"
+        return 0
+    fi
+    cli_resolve_self
+    if [ -x "$CLI_SELF_DIR/../sbin/$_ccb_name" ]; then
+        printf '%s\n' "$CLI_SELF_DIR/../sbin/$_ccb_name"
+        return 0
+    fi
+    return 1
+}
+
+do_check_service() {
+    _dcs_svc=$1
+    load_settings 2>/dev/null || true
+    compute_status
+    compute_status_extras
+    _dcs_socks="127.0.0.1:${SOCKS_PORT:-10810}"
+    case "$_dcs_svc" in
+        generic)
+            "$WATCHDOG_CORE" --no-rotate
+            return $?
+            ;;
+        youtube)
+            _dcs_bin="$(cli_check_bin psiphon-check-youtube 2>/dev/null || true)"
+            [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-youtube" >&2; return 1; }
+            "$_dcs_bin" --socks "$_dcs_socks" \
+                --server-region "$STATUS_SERVER_REGION" \
+                --deny "$DENY_REGIONS" \
+                --seek-gl-ru "$SEEK_GL_RU" \
+                --captcha "$YOUTUBE_CAPTCHA_CHECK" \
+                --comments "$YOUTUBE_COMMENTS_CHECK" \
+                --comments-rotate "$YOUTUBE_COMMENTS_ROTATE"
+            return $?
+            ;;
+        gemini)
+            _dcs_bin="$(cli_check_bin psiphon-check-gemini 2>/dev/null || true)"
+            [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-gemini" >&2; return 1; }
+            "$_dcs_bin" --socks "$_dcs_socks" --deny "$DENY_REGIONS" --gemini 1 --aistudio 0
+            return $?
+            ;;
+        aistudio)
+            _dcs_bin="$(cli_check_bin psiphon-check-gemini 2>/dev/null || true)"
+            [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-gemini" >&2; return 1; }
+            "$_dcs_bin" --socks "$_dcs_socks" --deny "$DENY_REGIONS" --gemini 0 --aistudio 1
+            return $?
+            ;;
+        custom)
+            if [ -z "$CUSTOM_CHECK_URL" ]; then
+                echo "psiphon: CUSTOM_CHECK_URL is not configured" >&2
+                return 2
+            fi
+            _dcs_bin="$(cli_check_bin psiphon-check-custom 2>/dev/null || true)"
+            [ -n "$_dcs_bin" ] || { echo "psiphon: check helper missing: psiphon-check-custom" >&2; return 1; }
+            "$_dcs_bin" --socks "$_dcs_socks" \
+                --url "$CUSTOM_CHECK_URL" \
+                --expect-code "$CUSTOM_CHECK_EXPECT_CODE" \
+                --expect-substr "$CUSTOM_CHECK_EXPECT_SUBSTR" \
+                --timeout "$CUSTOM_CHECK_TIMEOUT_SEC" \
+                --rotate "$CUSTOM_CHECK_ROTATE"
+            return $?
+            ;;
+        all)
+            _dcs_worst=0
+            _dcs_list="youtube gemini aistudio"
+            [ -n "$CUSTOM_CHECK_URL" ] && _dcs_list="$_dcs_list custom"
+            for _dcs_one in $_dcs_list; do
+                _dcs_out="$(do_check_service "$_dcs_one")"
+                _dcs_rc=$?
+                printf '%s: %s\n' "$_dcs_one" "$_dcs_out"
+                if [ "$_dcs_rc" -ne 0 ]; then
+                    if [ "$_dcs_worst" -eq 0 ] || [ "$_dcs_worst" -eq 2 ]; then
+                        _dcs_worst=$_dcs_rc
+                    fi
+                fi
+            done
+            return "$_dcs_worst"
+            ;;
+        *)
+            echo "psiphon: unknown service '$_dcs_svc' (expected generic|youtube|gemini|aistudio|custom|all)" >&2
+            return 2
+            ;;
+    esac
 }
 
 do_check() {
@@ -5091,20 +5246,41 @@ case "${1:-status}" in
         exit $?
         ;;
     check)
-        [ "$#" -le 2 ] || {
-            usage >&2
-            exit 2
-        }
-        if [ "$#" -eq 2 ] && [ "$2" != "--rotate" ]; then
-            usage >&2
-            exit 2
+        shift
+        _chk_rot=0
+        _chk_svc=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --rotate) _chk_rot=1; shift ;;
+                --service)
+                    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+                    _chk_svc=$2
+                    shift 2 ;;
+                --service=*)
+                    _chk_svc=${1#--service=}
+                    shift ;;
+                *)
+                    usage >&2
+                    exit 2 ;;
+            esac
+        done
+        if [ -n "$_chk_svc" ]; then
+            if [ "$_chk_rot" = 1 ]; then
+                echo "psiphon: --rotate cannot be combined with --service" >&2
+                exit 2
+            fi
+            case "$_chk_svc" in
+                generic|youtube|gemini|aistudio|custom|all) ;;
+                *)
+                    echo "psiphon: unknown service '$_chk_svc' (expected generic|youtube|gemini|aistudio|custom|all)" >&2
+                    exit 2 ;;
+            esac
+            require_root || exit 1
+            do_check_service "$_chk_svc"
+            exit $?
         fi
         require_root || exit 1
-        if [ "$#" -eq 2 ]; then
-            do_check 1
-        else
-            do_check 0
-        fi
+        do_check "$_chk_rot"
         exit $?
         ;;
     watchdog)

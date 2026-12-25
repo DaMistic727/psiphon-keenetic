@@ -36,8 +36,10 @@ for the shell TUI and small scripts. It is derived from the exact same
 | `client.running`, `client.pid`, `client.generation`, `client.uptime_sec`, `client.active_tunnels` | Tunnel client state and fresh active tunnel count from `NoticeTunnels`. |
 | `tunnel.verified`, `tunnel.fresh`, `tunnel.stale`, `tunnel.exit_ip`, `tunnel.country`, `tunnel.server_region`, `tunnel.generation`, `tunnel.last_check`, `tunnel.last_success`, `tunnel.age_sec`, `tunnel.last_result`, `tunnel.last_reason`, `tunnel.error_class` | Verified/fresh tunnel data only; stale exit IP/country/server_region are empty. |
 | `listener.port`, `listener.state` | Local listener port (`null`/empty if invalid) and `loopback|wildcard|other|no|unknown`. |
-| `watchdog.enabled`, `watchdog.mode`, `watchdog.profile`, `watchdog.daemon_running`, `watchdog.daemon_pid`, `watchdog.core_state`, `watchdog.check_interval_sec`, `watchdog.retry_interval_sec` | Watchdog configuration and daemon/check state. |
-| `region.requested`, `region.device` | `EGRESS_REGION` and `DEVICE_REGION` settings. |
+| `watchdog.enabled`, `watchdog.mode`, `watchdog.profile`, `watchdog.daemon_running`, `watchdog.daemon_pid`, `watchdog.core_state`, `watchdog.check_interval_sec`, `watchdog.retry_interval_sec`, `watchdog.turbo_mode`, `watchdog.checks_enabled` | Watchdog configuration, daemon/check state, Turbo Mode flag, and CSV of active service checks. |
+| `region.requested`, `region.device`, `region.pool`, `region.active`, `region.last_good` | Requested `EGRESS_REGION`, `DEVICE_REGION`, configured `REGION_POOL`, and tmpfs runtime active/last-good pool region. |
+| `services.youtube`, `services.gemini`, `services.aistudio`, `services.custom` | Fresh per-generation verdicts of enabled service checks (empty / `null` when stale or not yet run). |
+| `protocol.policy`, `protocol.disable_tactics` | Configured `PROTOCOL_POLICY` (`dpi-auto\|no-inproxy\|direct-tcp`) and `DISABLE_TACTICS` (`0\|1`). |
 | `version.project`, `version.installed`, `version.previous`, `version.rollback_available`, `version.upstream_tag`, `version.upstream_rev`, `version.upstream_sha`, `version.go_version`, `version.arch` | Installed manifest and rollback availability. |
 | `memory.gomemlimit`, `memory.gogc`, `memory.rss_kb` | Memory settings and client/supervisor RSS. |
 | `logs.client_bytes`, `logs.supervisor_bytes`, `logs.watchdog_bytes` | Current log sizes. |
@@ -54,5 +56,7 @@ for the shell TUI and small scripts. It is derived from the exact same
 - `psiphon config schema` — TSV rows: `KEY<TAB>VALUE<TAB>DEFAULT<TAB>ALLOWED<TAB>EFFECT<TAB>EDITABLE`.
 - `psiphon regions` — `confirmed`, `generation`, `stale`, `regions`, `observed` (core-notice freshness/generation checked).
 - `psiphon export <socks5|http|sing-box|xray|xray-legacy>` — ready-to-paste configuration fragment (`xray` emits the current flat Xray-core `address`/`port` schema; `xray-legacy` retains the legacy `servers` array).
-- `psiphon speedtest --json` — structured speed test result; progress/errors go to stderr.
+- `psiphon speedtest [--size 1..32] [--parallel 1..4] --json` — structured speed test result (graceful fallback to 1 stream if `curl` lacks `--parallel`); progress/errors go to stderr.
+- `psiphon check --service <generic|youtube|gemini|aistudio|custom|all>` — direct service-aware check returning structured `verdict=... detail=...`.
+- `psiphon pool [show|<CC...>|clear]` — manage `REGION_POOL` and inspect tmpfs runtime `active_region` / `last_good_region`.
 - `psiphon report --output FILE` — local-only masked diagnostic report (never uploaded).

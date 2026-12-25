@@ -2,6 +2,43 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.3.0 — Unreleased
+
+Intelligent Watchdog milestone (Stage P1: PR #7, #8, #9, #10). Adds region
+pools, protocol policy controls, modular POSIX service-aware health checks
+(YouTube, Gemini, Google AI Studio, Custom), Watchdog 2.0 post-rotation
+validation, Turbo Mode, adaptive scheduler intervals, multi-stream speedtest,
+and additive `schema_version=1` JSON/KV API fields — while keeping all
+resource-heavy checks opt-in (`WATCHDOG_PROFILE=lite` default) and zero new
+router dependencies (no `curl-impersonate`, no Docker, no systemd).
+
+### Added
+
+- **Region pool & tmpfs runtime state (`REGION_POOL`, PR #7):**
+  - Added `REGION_POOL`, `REGION_POOL_FALLBACK_AUTO`, and `psiphon pool [show|<CC...>|clear]`.
+  - Automatic pool rotation stores `active_region`, `last_good_region`, `pool_failures`, and `pool_exhausted_at` exclusively in tmpfs (`/tmp/psiphon/state/region.state`) so USB/UBIFS flash (`settings.conf`) is never churned.
+  - Prioritizes pool countries present in fresh `NoticeAvailableEgressRegions`; retries `last_good_region` before optional `REGION_POOL_FALLBACK_AUTO=1` or entering bounded `BACKOFF` (`pool-exhausted`).
+- **Protocol policy & tactics control (`PROTOCOL_POLICY`, PR #7):**
+  - Added `PROTOCOL_POLICY` (`dpi-auto` default, `no-inproxy`, `direct-tcp`) and `DISABLE_TACTICS` (`0` default) rendered safely into `psiphon.config` by `sbin/psiphon-run`, with `psiphon doctor` DPI/RAM warnings.
+- **Modular POSIX service-aware health checks (PR #8):**
+  - Added `sbin/psiphon-check-youtube` (GL parsing, `DENY_REGIONS`, `country-mismatch`, stalled-tunnel confirmation via backup 204, `SEEK_GL_RU`, optional RSS `/watch` captcha skipping `/shorts/`, optional `youtubei/v1/next` comments check).
+  - Added `sbin/psiphon-check-gemini` (Gemini `/app` + `StreamGenerate` `1060` refusal / `SWML_DESCRIPTION` / `/sorry` + Google Search `DENY_REGIONS` check, plus `--aistudio` Google AI Studio availability check).
+  - Added `sbin/psiphon-check-custom` (strict `https://` URL whitelist `<=256` chars, `--max-filesize 262144`, fixed-string `grep -F` matching, `5xx` -> `inconclusive`).
+  - Extended `WATCHDOG_PROFILE` (`lite|generic|google|youtube|gemini|aistudio|ai|custom`) and independent `CHECK_*` toggles/intervals (all disabled by default), with contradiction validation (`SEEK_GL_RU` vs Gemini/AI Studio/`RU` in `DENY_REGIONS`).
+- **Watchdog 2.0 Core, Turbo Mode & adaptive intervals (PR #9):**
+  - Unified `NoticeConnectedServerRegion`, `NoticeTunnels`, and `NoticeAvailableEgressRegions` parsing into shared `lib/notices.sh` (allowlisted only for `bin/psiphon` and `sbin/psiphon-watchdog`).
+  - Integrated service-check modules into `sbin/psiphon-watchdog` with per-generation interval caching in `watchdog.state` (preserving `WATCHDOG_PROFILE=google` backward compatibility).
+  - Added full post-rotation validation and bounded immediate retry chains (`MAX_IMMEDIATE_ROTATIONS=1..5`, default `1`), strictly guarded by remaining `MAX_ROTATIONS_PER_HOUR` (`PSIPHON_ROTATION_BUDGET`), WAN re-verification (immediate `UPSTREAM_DOWN` on WAN drop), `REGION_POOL` exhaustion, and accurate `rotation_count` accounting in `psiphon-watchdogd`.
+  - Added `TURBO_MODE=0|1` (rotates on 1st confirmed slow test while keeping speed-endpoint outage protection) and allowed `MIN_THROUGHPUT_KBPS=0` (disabled).
+  - Added adaptive scheduler intervals in `sbin/psiphon-watchdogd`: `UPSTREAM_DOWN` step-up (`RETRY -> min(2*RETRY, CHECK) -> CHECK`) and optional `STABLE_CHECK_INTERVAL_SEC` after `>= 6` consecutive `OK` in the same generation.
+- **CLI, TUI, additive JSON/KV API & installer flags (PR #10):**
+  - Added `psiphon check --service generic|youtube|gemini|aistudio|custom|all`.
+  - Added `psiphon speedtest --parallel 1..4` with automatic `curl --parallel` detection and graceful fallback to 1 stream.
+  - Extended `psiphon status --json` (`schema_version=1`) and `psiphon status --kv` additively with `region.pool/active/last_good`, `watchdog.turbo_mode/checks_enabled`, freshness-guarded `services.{youtube,gemini,aistudio,custom}`, and `protocol.{policy,disable_tactics}`.
+  - Updated TUI (`lib/tui.sh`, `lib/i18n.sh` EN+RU) to display server region, active tunnels, region pool, service verdicts, and edit all new P1 settings while preserving v0.2.0 golden fixtures.
+  - Added optional `install.sh` flags: `--region DE,NL,FR`, `--profile`, `--turbo`, `--seek-gl-ru`, `--protocol-policy`.
+  - Verified transactional `v0.2.2 -> v0.3.0 -> v0.2.2` update and rollback with zero dangling `psiphon-check-*` symlinks.
+
 ## 0.2.2 — 2026-12-25
 
 Reliability and compatibility release (Stage P0) establishing a verified

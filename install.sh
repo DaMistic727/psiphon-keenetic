@@ -1231,6 +1231,10 @@ ui_t_en() {
         # Generic labels
         status) UI_MSG="Status" ;;
         region) UI_MSG="Region" ;;
+        server_region) UI_MSG="Server region" ;;
+        active_tunnels) UI_MSG="Active tunnels" ;;
+        region_pool) UI_MSG="Region pool" ;;
+        services) UI_MSG="Services" ;;
         exit_ip) UI_MSG="Exit IP" ;;
         socks5) UI_MSG="SOCKS5" ;;
         uptime) UI_MSG="Uptime" ;;
@@ -1395,13 +1399,30 @@ ui_t_en() {
         cfg_RETRY_INTERVAL_SEC) UI_MSG="Retry interval" ;;
         cfg_STARTUP_GRACE_SEC) UI_MSG="Startup grace" ;;
         cfg_DENY_REGIONS) UI_MSG="Deny regions" ;;
+        cfg_REGION_POOL) UI_MSG="Region pool" ;;
+        cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Pool auto fallback" ;;
+        cfg_PROTOCOL_POLICY) UI_MSG="Protocol policy" ;;
+        cfg_DISABLE_TACTICS) UI_MSG="Disable tactics" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Fail threshold" ;;
+        cfg_TURBO_MODE) UI_MSG="Turbo mode" ;;
         cfg_BULK_TEST_MB) UI_MSG="Bulk test size" ;;
         cfg_MIN_THROUGHPUT_KBPS) UI_MSG="Min throughput" ;;
+        cfg_STABLE_CHECK_INTERVAL_SEC) UI_MSG="Stable interval" ;;
         cfg_GOOGLE_CHECK_INTERVAL_SEC) UI_MSG="Google interval" ;;
+        cfg_CHECK_YOUTUBE) UI_MSG="Check YouTube" ;;
+        cfg_YOUTUBE_CHECK_INTERVAL_SEC) UI_MSG="YouTube interval" ;;
+        cfg_SEEK_GL_RU) UI_MSG="Seek GL=RU" ;;
+        cfg_CHECK_GEMINI) UI_MSG="Check Gemini" ;;
+        cfg_GEMINI_CHECK_INTERVAL_SEC) UI_MSG="Gemini interval" ;;
+        cfg_CHECK_AISTUDIO) UI_MSG="Check AI Studio" ;;
+        cfg_AISTUDIO_CHECK_INTERVAL_SEC) UI_MSG="AI Studio interval" ;;
+        cfg_CHECK_CUSTOM) UI_MSG="Check Custom" ;;
+        cfg_CUSTOM_CHECK_URL) UI_MSG="Custom URL" ;;
+        cfg_CUSTOM_CHECK_ROTATE) UI_MSG="Custom rotate" ;;
         cfg_ROTATE_TIMEOUT_SEC) UI_MSG="Rotate timeout" ;;
         cfg_TUNNEL_READY_TIMEOUT_SEC) UI_MSG="Ready timeout" ;;
         cfg_POST_ROTATE_POLL_SEC) UI_MSG="Post-rotate poll" ;;
+        cfg_MAX_IMMEDIATE_ROTATIONS) UI_MSG="Max immediate rot." ;;
         cfg_MAX_ROTATIONS_PER_HOUR) UI_MSG="Max rotations/hour" ;;
         cfg_LOG_MAX_KB) UI_MSG="Max log size" ;;
         cfg_LOG_KEEP_KB) UI_MSG="Kept log tail" ;;
@@ -1598,6 +1619,10 @@ ui_t_ru() {
     case "$1" in
         status) UI_MSG="Статус" ;;
         region) UI_MSG="Регион" ;;
+        server_region) UI_MSG="Регион сервера" ;;
+        active_tunnels) UI_MSG="Активные туннели" ;;
+        region_pool) UI_MSG="Пул регионов" ;;
+        services) UI_MSG="Сервисы" ;;
         exit_ip) UI_MSG="Exit IP" ;;
         socks5) UI_MSG="SOCKS5" ;;
         uptime) UI_MSG="Аптайм" ;;
@@ -1750,13 +1775,30 @@ ui_t_ru() {
         cfg_RETRY_INTERVAL_SEC) UI_MSG="Интервал повтора" ;;
         cfg_STARTUP_GRACE_SEC) UI_MSG="Задержка старта" ;;
         cfg_DENY_REGIONS) UI_MSG="Запрещённые регионы" ;;
+        cfg_REGION_POOL) UI_MSG="Пул регионов" ;;
+        cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Fallback на auto" ;;
+        cfg_PROTOCOL_POLICY) UI_MSG="Политика протоколов" ;;
+        cfg_DISABLE_TACTICS) UI_MSG="Отключить тактики" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Порог ошибок" ;;
+        cfg_TURBO_MODE) UI_MSG="Turbo-режим" ;;
         cfg_BULK_TEST_MB) UI_MSG="Объём speed-теста" ;;
         cfg_MIN_THROUGHPUT_KBPS) UI_MSG="Мин. скорость" ;;
+        cfg_STABLE_CHECK_INTERVAL_SEC) UI_MSG="Стабильный интервал" ;;
         cfg_GOOGLE_CHECK_INTERVAL_SEC) UI_MSG="Интервал Google" ;;
+        cfg_CHECK_YOUTUBE) UI_MSG="Проверка YouTube" ;;
+        cfg_YOUTUBE_CHECK_INTERVAL_SEC) UI_MSG="Интервал YouTube" ;;
+        cfg_SEEK_GL_RU) UI_MSG="Искать GL=RU" ;;
+        cfg_CHECK_GEMINI) UI_MSG="Проверка Gemini" ;;
+        cfg_GEMINI_CHECK_INTERVAL_SEC) UI_MSG="Интервал Gemini" ;;
+        cfg_CHECK_AISTUDIO) UI_MSG="Проверка AI Studio" ;;
+        cfg_AISTUDIO_CHECK_INTERVAL_SEC) UI_MSG="Интервал AI Studio" ;;
+        cfg_CHECK_CUSTOM) UI_MSG="Своя проверка" ;;
+        cfg_CUSTOM_CHECK_URL) UI_MSG="URL своей проверки" ;;
+        cfg_CUSTOM_CHECK_ROTATE) UI_MSG="Ротация своей пров." ;;
         cfg_ROTATE_TIMEOUT_SEC) UI_MSG="Таймаут ротации" ;;
         cfg_TUNNEL_READY_TIMEOUT_SEC) UI_MSG="Таймаут готовности" ;;
         cfg_POST_ROTATE_POLL_SEC) UI_MSG="Опрос после ротации" ;;
+        cfg_MAX_IMMEDIATE_ROTATIONS) UI_MSG="Макс. быстр. ротаций" ;;
         cfg_MAX_ROTATIONS_PER_HOUR) UI_MSG="Ротаций в час" ;;
         cfg_LOG_MAX_KB) UI_MSG="Макс. размер лога" ;;
         cfg_LOG_KEEP_KB) UI_MSG="Хвост лога" ;;
@@ -3166,7 +3208,17 @@ export PATH
 
 # --- CLI flags (parsed and validated before anything is modified) -----------
 REGION_FLAG=""
+REGION_POOL_FLAG=""
 HAVE_REGION=0
+HAVE_POOL=0
+PROFILE_FLAG=""
+HAVE_PROFILE=0
+TURBO_FLAG="0"
+HAVE_TURBO=0
+SEEK_GL_RU_FLAG="0"
+HAVE_SEEK_GL_RU=0
+PROTOCOL_POLICY_FLAG=""
+HAVE_PROTOCOL_POLICY=0
 SOCKS_FLAG="10810"
 HAVE_SOCKS=0
 HTTP_FLAG=""
@@ -3200,14 +3252,18 @@ PROMPT_REPLY=""
 usage() {
     cat <<'EOF'
 usage: install.sh [options]
-  --region CC|auto   exit country (two letters, or auto/empty)
-  --socks-port N     loopback SOCKS5 port (default 10810)
-  --http-port N      enable loopback HTTP proxy on port N
-  --no-watchdog      disable the watchdog (WATCHDOG_ENABLED=0)
-  --version X        install package version X (default: latest release)
-  --update           update an existing install (no prompts, no config flags)
-  --force            reinstall/update even when already at target version
-  --help             show this help
+  --region CC|auto|CC1,CC2  exit country, auto, or comma-separated region pool
+  --profile PROFILE         watchdog profile (lite|generic|google|youtube|gemini|aistudio|ai|custom)
+  --turbo                   enable Turbo Mode (TURBO_MODE=1, BULK_TEST_MB=1)
+  --seek-gl-ru              enable YouTube GL=RU seeking (SEEK_GL_RU=1, removes RU from DENY_REGIONS)
+  --protocol-policy POLICY  protocol policy (dpi-auto|no-inproxy|direct-tcp)
+  --socks-port N            loopback SOCKS5 port (default 10810)
+  --http-port N             enable loopback HTTP proxy on port N
+  --no-watchdog             disable the watchdog (WATCHDOG_ENABLED=0)
+  --version X               install package version X (default: latest release)
+  --update                  update an existing install (no prompts, no config flags)
+  --force                   reinstall/update even when already at target version
+  --help                    show this help
 EOF
 }
 
@@ -3259,15 +3315,79 @@ normalize_region() {
     return 0
 }
 
+normalize_region_pool() {
+    REGION_POOL_OUT=""
+    _nrp_raw="$(printf '%s' "$1" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_cnt=0
+    for _nrp_c in $_nrp_raw; do
+        case "$_nrp_c" in
+            [A-Z][A-Z]) ;;
+            *) return 1 ;;
+        esac
+        case " $REGION_POOL_OUT " in
+            *" $_nrp_c "*) continue ;;
+        esac
+        _nrp_cnt=$((_nrp_cnt + 1))
+        [ "$_nrp_cnt" -le 32 ] || return 1
+        if [ -n "$REGION_POOL_OUT" ]; then
+            REGION_POOL_OUT="$REGION_POOL_OUT $_nrp_c"
+        else
+            REGION_POOL_OUT="$_nrp_c"
+        fi
+    done
+    [ "$_nrp_cnt" -ge 2 ] || return 1
+    return 0
+}
+
 # --- Argument parsing -------------------------------------------------------
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --region)
             [ "$#" -ge 2 ] || usage_error "option --region requires an argument"
-            normalize_region "$2" || usage_error "invalid region: $2 (expected two letters or auto)"
-            REGION_FLAG="$REGION_OUT"
-            HAVE_REGION=1
+            if normalize_region "$2"; then
+                REGION_FLAG="$REGION_OUT"
+                REGION_POOL_FLAG=""
+                HAVE_POOL=0
+                HAVE_REGION=1
+            elif normalize_region_pool "$2"; then
+                REGION_FLAG=""
+                REGION_POOL_FLAG="$REGION_POOL_OUT"
+                HAVE_POOL=1
+                HAVE_REGION=1
+            else
+                usage_error "invalid region: $2 (expected two letters, auto, or comma-separated list)"
+            fi
+            shift 2
+            ;;
+        --profile)
+            [ "$#" -ge 2 ] || usage_error "option --profile requires an argument"
+            case "$2" in
+                lite|generic|google|youtube|gemini|aistudio|ai|custom) ;;
+                *) usage_error "invalid profile: $2" ;;
+            esac
+            PROFILE_FLAG="$2"
+            HAVE_PROFILE=1
+            shift 2
+            ;;
+        --turbo)
+            TURBO_FLAG="1"
+            HAVE_TURBO=1
+            shift
+            ;;
+        --seek-gl-ru)
+            SEEK_GL_RU_FLAG="1"
+            HAVE_SEEK_GL_RU=1
+            shift
+            ;;
+        --protocol-policy)
+            [ "$#" -ge 2 ] || usage_error "option --protocol-policy requires an argument"
+            case "$2" in
+                dpi-auto|no-inproxy|direct-tcp) ;;
+                *) usage_error "invalid protocol policy: $2 (expected dpi-auto, no-inproxy or direct-tcp)" ;;
+            esac
+            PROTOCOL_POLICY_FLAG="$2"
+            HAVE_PROTOCOL_POLICY=1
             shift 2
             ;;
         --socks-port)
@@ -3316,9 +3436,19 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+    case "$PROFILE_FLAG" in
+        gemini|aistudio|ai)
+            usage_error "--seek-gl-ru cannot be combined with --profile $PROFILE_FLAG"
+            ;;
+    esac
+fi
+
 if [ "$UPDATE" = 1 ]; then
-    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || [ "$HAVE_WATCHDOG" = 1 ]; then
-        usage_error "--update cannot be combined with --region/--socks-port/--http-port/--no-watchdog"
+    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || \
+       [ "$HAVE_WATCHDOG" = 1 ] || [ "$HAVE_PROFILE" = 1 ] || [ "$HAVE_TURBO" = 1 ] || \
+       [ "$HAVE_SEEK_GL_RU" = 1 ] || [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
+        usage_error "--update cannot be combined with --region/--profile/--turbo/--seek-gl-ru/--protocol-policy/--socks-port/--http-port/--no-watchdog"
     fi
 fi
 
@@ -4517,6 +4647,23 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
     cp "$NEW_ROOT/etc/psiphon/settings.conf" "$SETTINGS" 2>/dev/null || _activate_failed "cannot install settings.conf"
     chmod 600 "$SETTINGS" 2>/dev/null || _activate_failed "cannot chmod settings.conf"
     set_setting EGRESS_REGION "\"$RES_REGION\"" || _activate_failed "cannot write EGRESS_REGION"
+    if [ "$HAVE_POOL" = 1 ]; then
+        set_setting REGION_POOL "\"$REGION_POOL_FLAG\"" || _activate_failed "cannot write REGION_POOL"
+    fi
+    if [ "$HAVE_PROFILE" = 1 ]; then
+        set_setting WATCHDOG_PROFILE "$PROFILE_FLAG" || _activate_failed "cannot write WATCHDOG_PROFILE"
+    fi
+    if [ "$HAVE_TURBO" = 1 ]; then
+        set_setting BULK_TEST_MB 1 || _activate_failed "cannot write BULK_TEST_MB"
+        set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
+    fi
+    if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
+        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+    fi
+    if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
+        set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
+    fi
     set_setting SOCKS_PORT "$RES_SOCKS" || _activate_failed "cannot write SOCKS_PORT"
     set_setting HTTP_ENABLED "$RES_HTTP_ENABLED" || _activate_failed "cannot write HTTP_ENABLED"
     set_setting HTTP_PORT "$RES_HTTP_PORT" || _activate_failed "cannot write HTTP_PORT"
@@ -4524,6 +4671,23 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
 elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
     if [ "$HAVE_REGION" = 1 ]; then
         set_setting EGRESS_REGION "\"$REGION_FLAG\"" || _activate_failed "cannot write EGRESS_REGION"
+        if [ "$HAVE_POOL" = 1 ]; then
+            set_setting REGION_POOL "\"$REGION_POOL_FLAG\"" || _activate_failed "cannot write REGION_POOL"
+        fi
+    fi
+    if [ "$HAVE_PROFILE" = 1 ]; then
+        set_setting WATCHDOG_PROFILE "$PROFILE_FLAG" || _activate_failed "cannot write WATCHDOG_PROFILE"
+    fi
+    if [ "$HAVE_TURBO" = 1 ]; then
+        set_setting BULK_TEST_MB 1 || _activate_failed "cannot write BULK_TEST_MB"
+        set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
+    fi
+    if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
+        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+    fi
+    if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
+        set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
     fi
     if [ "$HAVE_SOCKS" = 1 ]; then
         set_setting SOCKS_PORT "$SOCKS_FLAG" || _activate_failed "cannot write SOCKS_PORT"

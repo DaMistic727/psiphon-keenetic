@@ -444,13 +444,13 @@ tui_kv_assign() {
         client.running) TS_CLIENT_RUNNING=$_tka_val ;;
         client.uptime_sec) TS_CLIENT_UPTIME=$_tka_val ;;
         client.generation) : ;;
-        client.active_tunnels) : ;;
+        client.active_tunnels) TS_ACTIVE_TUNNELS=$_tka_val ;;
         tunnel.verified) TS_TUNNEL_VERIFIED=$_tka_val ;;
         tunnel.fresh) TS_TUNNEL_FRESH=$_tka_val ;;
         tunnel.stale) TS_TUNNEL_STALE=$_tka_val ;;
         tunnel.exit_ip) TS_EXIT_IP=$_tka_val ;;
         tunnel.country) TS_COUNTRY=$_tka_val ;;
-        tunnel.server_region) : ;;
+        tunnel.server_region) TS_SERVER_REGION=$_tka_val ;;
         tunnel.generation) TS_GENERATION=$_tka_val ;;
         tunnel.age_sec) TS_TUNNEL_AGE=$_tka_val ;;
         tunnel.last_result) TS_TUNNEL_LAST_RESULT=$_tka_val ;;
@@ -462,7 +462,18 @@ tui_kv_assign() {
         watchdog.enabled) TS_WATCHDOG_ENABLED=$_tka_val ;;
         watchdog.mode) TS_WATCHDOG_MODE=$_tka_val ;;
         watchdog.daemon_running) TS_WATCHDOG_DAEMON_RUNNING=$_tka_val ;;
+        watchdog.turbo_mode) TS_WATCHDOG_TURBO=$_tka_val ;;
+        watchdog.checks_enabled) TS_CHECKS_ENABLED=$_tka_val ;;
         region.requested) TS_REGION_REQUESTED=$_tka_val ;;
+        region.pool) TS_REGION_POOL=$_tka_val ;;
+        region.active) TS_REGION_ACTIVE=$_tka_val ;;
+        region.last_good) TS_REGION_LAST_GOOD=$_tka_val ;;
+        services.youtube) TS_SVC_YOUTUBE=$_tka_val ;;
+        services.gemini) TS_SVC_GEMINI=$_tka_val ;;
+        services.aistudio) TS_SVC_AISTUDIO=$_tka_val ;;
+        services.custom) TS_SVC_CUSTOM=$_tka_val ;;
+        protocol.policy) TS_PROTOCOL_POLICY=$_tka_val ;;
+        protocol.disable_tactics) TS_DISABLE_TACTICS=$_tka_val ;;
         version.project) TS_VERSION_PROJECT=$_tka_val ;;
         version.installed) TS_VERSION_INSTALLED=$_tka_val ;;
         version.previous) TS_VERSION_PREVIOUS=$_tka_val ;;
@@ -483,11 +494,13 @@ tui_reset_status() {
     TS_SERVICE_BACKOFF=""
     TS_CLIENT_RUNNING=0
     TS_CLIENT_UPTIME=""
+    TS_ACTIVE_TUNNELS=""
     TS_TUNNEL_VERIFIED=0
     TS_TUNNEL_FRESH=0
     TS_TUNNEL_STALE=1
     TS_EXIT_IP=""
     TS_COUNTRY=""
+    TS_SERVER_REGION=""
     TS_GENERATION=""
     TS_TUNNEL_AGE=""
     TS_TUNNEL_LAST_RESULT=""
@@ -499,7 +512,18 @@ tui_reset_status() {
     TS_WATCHDOG_ENABLED=""
     TS_WATCHDOG_MODE=""
     TS_WATCHDOG_DAEMON_RUNNING=0
+    TS_WATCHDOG_TURBO=0
+    TS_CHECKS_ENABLED=""
     TS_REGION_REQUESTED=""
+    TS_REGION_POOL=""
+    TS_REGION_ACTIVE=""
+    TS_REGION_LAST_GOOD=""
+    TS_SVC_YOUTUBE=""
+    TS_SVC_GEMINI=""
+    TS_SVC_AISTUDIO=""
+    TS_SVC_CUSTOM=""
+    TS_PROTOCOL_POLICY=""
+    TS_DISABLE_TACTICS=0
     TS_VERSION_PROJECT=""
     TS_VERSION_INSTALLED=""
     TS_VERSION_PREVIOUS=""
@@ -936,8 +960,30 @@ tui_draw_connection() {
     ui_t status; ui_card_row "$UI_MSG" "$TUI_VAL" "$TUI_VSTYLE"
     tui_region_display
     ui_t region; ui_card_row "$UI_MSG" "$TUI_VAL" "$TUI_VSTYLE"
+    if [ -n "$TS_SERVER_REGION" ]; then
+        ui_t server_region; ui_card_row "$UI_MSG" "$TS_SERVER_REGION"
+    fi
+    if [ -n "$TS_ACTIVE_TUNNELS" ]; then
+        ui_t active_tunnels; ui_card_row "$UI_MSG" "$TS_ACTIVE_TUNNELS"
+    fi
+    if [ -n "$TS_REGION_POOL" ]; then
+        _tdc_pool=$TS_REGION_POOL
+        if [ -n "$TS_REGION_LAST_GOOD" ]; then
+            _tdc_pool="$_tdc_pool (last:$TS_REGION_LAST_GOOD)"
+        fi
+        ui_t region_pool; ui_card_row "$UI_MSG" "$_tdc_pool"
+    fi
     tui_exit_ip_display
     ui_t exit_ip; ui_card_row "$UI_MSG" "$TUI_VAL" "$TUI_VSTYLE"
+    if [ -n "$TS_CHECKS_ENABLED" ] || [ -n "$TS_SVC_YOUTUBE" ] || [ -n "$TS_SVC_GEMINI" ] || [ -n "$TS_SVC_AISTUDIO" ] || [ -n "$TS_SVC_CUSTOM" ]; then
+        _tdc_svcs=""
+        [ -n "$TS_SVC_YOUTUBE" ] && _tdc_svcs="${_tdc_svcs:+$_tdc_svcs }youtube:$TS_SVC_YOUTUBE"
+        [ -n "$TS_SVC_GEMINI" ] && _tdc_svcs="${_tdc_svcs:+$_tdc_svcs }gemini:$TS_SVC_GEMINI"
+        [ -n "$TS_SVC_AISTUDIO" ] && _tdc_svcs="${_tdc_svcs:+$_tdc_svcs }aistudio:$TS_SVC_AISTUDIO"
+        [ -n "$TS_SVC_CUSTOM" ] && _tdc_svcs="${_tdc_svcs:+$_tdc_svcs }custom:$TS_SVC_CUSTOM"
+        [ -n "$_tdc_svcs" ] || _tdc_svcs=$TS_CHECKS_ENABLED
+        ui_t services; ui_card_row "$UI_MSG" "$_tdc_svcs"
+    fi
     ui_card_end
     printf '\n'
     if [ "$TS_SERVICE_RUNNING" = 1 ]; then
@@ -974,6 +1020,9 @@ tui_draw_region() {
         ui_t automatic; _tdr_mode=$UI_MSG
     fi
     ui_t mode; ui_card_row "$UI_MSG" "$_tdr_mode"
+    if [ -n "$TS_REGION_POOL" ]; then
+        ui_t region_pool; ui_card_row "$UI_MSG" "$TS_REGION_POOL"
+    fi
     ui_t confirmed; _tdr_clbl=$UI_MSG
     if [ "$TUI_R_VALID" = 1 ]; then
         ui_card_wrap "$_tdr_clbl" "$TUI_R_REGIONS"
@@ -1051,7 +1100,7 @@ tui_draw_proxy_settings() {
     ui_t ssh_window; ui_card_row "$UI_MSG" "$_tdp_ssh"
     ui_card_end
     printf '\n'
-    _tdp_filter="SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW"
+    _tdp_filter="SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW PROTOCOL_POLICY DISABLE_TACTICS"
     _tdp_i=0
     while IFS="$TUI_TAB" read -r _tdp_k _tdp_v _tdp_d _tdp_a _tdp_e _tdp_ed || [ -n "$_tdp_k" ]; do
         case " $_tdp_filter " in *" $_tdp_k "*) ;; *) continue ;; esac
@@ -1072,7 +1121,7 @@ tui_draw_proxy_settings() {
 }
 
 tui_draw_watchdog_settings() {
-    _tdw_filter="WATCHDOG_ENABLED WATCHDOG_MODE WATCHDOG_PROFILE CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC DENY_REGIONS FAIL_THRESHOLD BULK_TEST_MB MIN_THROUGHPUT_KBPS GOOGLE_CHECK_INTERVAL_SEC ROTATE_TIMEOUT_SEC TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC MAX_ROTATIONS_PER_HOUR LOG_MAX_KB LOG_KEEP_KB"
+    _tdw_filter="WATCHDOG_ENABLED WATCHDOG_MODE WATCHDOG_PROFILE CHECK_INTERVAL_SEC STABLE_CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC DENY_REGIONS REGION_POOL REGION_POOL_FALLBACK_AUTO FAIL_THRESHOLD TURBO_MODE BULK_TEST_MB MIN_THROUGHPUT_KBPS GOOGLE_CHECK_INTERVAL_SEC CHECK_YOUTUBE YOUTUBE_CHECK_INTERVAL_SEC SEEK_GL_RU CHECK_GEMINI GEMINI_CHECK_INTERVAL_SEC CHECK_AISTUDIO AISTUDIO_CHECK_INTERVAL_SEC CHECK_CUSTOM CUSTOM_CHECK_URL CUSTOM_CHECK_ROTATE ROTATE_TIMEOUT_SEC TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC MAX_IMMEDIATE_ROTATIONS MAX_ROTATIONS_PER_HOUR LOG_MAX_KB LOG_KEEP_KB"
     ui_t title_watchdog; ui_card_begin "$UI_MSG"
     _tdw_i=0
     while IFS="$TUI_TAB" read -r _tdw_k _tdw_v _tdw_d _tdw_a _tdw_e _tdw_ed || [ -n "$_tdw_k" ]; do

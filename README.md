@@ -8,7 +8,7 @@
 
 - **Без Docker и лишних зависимостей:** статический Go-бинарник, `init.d`-скрипт и встроенный supervisor.
 - **Низкое потребление памяти:** лимиты `GOMEMLIMIT=64MiB` и `GOGC=50` из коробки.
-- **Автономный watchdog:** проверяет доступность туннеля, различает ошибки WAN/DNS/TLS/SOCKS5/endpoint и автоматически выполняет ротацию при устойчивом отказе; одиночная недоступность одного проверочного ресурса не считается потерей туннеля.
+- **Автономный Watchdog 2.0:** проверяет доступность туннеля, различает ошибки WAN/DNS/TLS/SOCKS5/endpoint, поддерживает опциональные service-aware проверки (`YouTube`, `Gemini`, `Google AI Studio`, `Custom`), пул стран (`REGION_POOL`), post-rotation валидацию, Turbo Mode и адаптивные интервалы; все тяжёлые проверки выключены по умолчанию (`WATCHDOG_PROFILE=lite`).
 - **Надёжные обновления и откат:** одна предыдущая рабочая версия сохраняется, активация транзакционная, незавершённые операции восстанавливаются, остановленный сервис остаётся остановленным, доступна команда `psiphon rollback`.
 - **Логи с ограничением размера даже без watchdog:** supervisor ротирует `client.log`/`supervisor.log` по `LOG_MAX_KB`/`LOG_KEEP_KB`.
 - **Понятное состояние сервиса:** процесс supervisor, процесс клиента и готовность туннеля различаются; `psiphon status --json` отдаёт стабильный JSON для автоматизации.
@@ -33,6 +33,18 @@ curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/downl
 
 Пошаговый мастер спросит регион выхода (`auto` или код страны, например `DE`, `NL`), порт SOCKS5 (по умолчанию `10810`), опциональный HTTP-прокси и включение watchdog.
 
+Поддерживаются опциональные флаги неинтерактивной установки:
+
+```sh
+sh install.sh --region DE,NL,FR --profile ai --turbo --protocol-policy dpi-auto
+```
+
+- `--region CC|auto|CC1,CC2,...` — одна страна (`EGRESS_REGION`), `auto`, либо список из 2+ стран для `REGION_POOL`;
+- `--profile lite|generic|google|youtube|gemini|aistudio|ai|custom` — профиль watchdog (по умолчанию `lite`);
+- `--turbo` — включает `TURBO_MODE=1` и `BULK_TEST_MB=1` (быстрая ротация с 1-го подтверждённого медленного замера);
+- `--seek-gl-ru` — включает поиск YouTube `GL=RU` (`SEEK_GL_RU=1`, убирает `RU` из `DENY_REGIONS`);
+- `--protocol-policy dpi-auto|no-inproxy|direct-tcp` — политика протоколов Psiphon (по умолчанию `dpi-auto`).
+
 После первого запуска подождите **30–90 секунд** для холодного старта через DPI, затем проверьте туннель:
 
 ```sh
@@ -49,16 +61,18 @@ psiphon status --kv         # построчный key=value для TUI (docs/st
 psiphon status --strict     # exit 0 только при подтверждённом CONNECTED
 psiphon check               # ручная проверка туннеля (без ротации)
 psiphon check --rotate      # проверка с разрешённой ротацией при отказе
+psiphon check --service all # проверка сервисов (generic|youtube|gemini|aistudio|custom|all)
 psiphon wait --timeout 120  # ждать подтверждённого CONNECTED (по умолчанию 120s)
 psiphon version             # версия проекта, upstream Core, Go, архитектура
 psiphon region DE           # сменить регион выхода (или 'auto')
+psiphon pool "DE NL FR"     # задать пул стран выхода (show / список / clear)
 psiphon rotate              # перезапуск клиента с очисткой datastore (см. ниже)
 psiphon restart             # перезапустить сервис (также start / stop)
 psiphon logs 50             # последние 50 строк логов клиента и watchdog
 psiphon watchdog on|off     # включить/выключить фоновый watchdog
 psiphon watchdog once       # один цикл watchdog (для cron)
 psiphon doctor              # диагностика окружения, памяти, конфига, процессов
-psiphon speedtest --size 5  # HTTPS-тест через локальный SOCKS5 (TTFB + скорость)
+psiphon speedtest --size 5 --parallel 2  # HTTPS-тест через SOCKS5 (1..4 потока)
 psiphon report --output /tmp/report.txt  # локальный отчёт с маскированием
 psiphon regions             # подтверждённые регионы Psiphon Core (свежесть/generation)
 psiphon config schema       # параметры, диапазоны, значения по умолчанию
@@ -100,7 +114,18 @@ alternate screen, `PSIPHON_PLAIN=1` — управляющие последов�
 
 Устаревшие или относящиеся к старому `generation` exit IP/страна не показываются как текущие: в текстовом выводе они помечаются `unverified`, а в JSON поля `exit_ip`/`country` равны `null`. Коды возврата `status` сохранены: `0` — supervisor запущен, `1` — остановлен (даже если состояние `UNKNOWN`). Для строгой проверки используйте `psiphon status --strict` или `psiphon wait`.
 
-JSON (`psiphon status --json`, schema v1) содержит поля `state`, `strict_ok`, `service`, `client`, `tunnel`, `listener`, `watchdog`, `region`, `version`, `memory`, `logs`, `last_error`, `next_command`. JSON печатается без посторонних сообщений; диагностические ошибки идут в stderr.
+JSON (`psiphon status --json`, schema v1) содержит поля `state`, `strict_ok`, `service`, `client`, `tunnel`, `listener`, `watchdog`, `region`, `services`, `protocol`, `version`, `memory`, `logs`, `last_error`, `next_command`. JSON печатается без посторонних сообщений; диагностические ошибки идут в stderr.
+
+### Watchdog 2.0, пул регионов и профили сервисов
+
+По умолчанию активен облегчённый профиль `WATCHDOG_PROFILE=lite` (алиас `generic`): все ресурсоёмкие проверки выключены, расход RAM и трафика минимален (< 5 КБ/проверка). Дополнительные возможности включаются опционально через `psiphon config set` или TUI (`Settings → Watchdog` / `Settings → Proxy`):
+
+- **Пул стран (`REGION_POOL`):** `psiphon pool "DE NL FR"` хранит runtime-состояние ротации (`active_region`, `last_good_region`, счётчик исчерпания) исключительно в tmpfs (`/tmp/psiphon/state/region.state`), не изнашивая USB/flash-накопитель. При наличии свежих `NoticeAvailableEgressRegions` приоритет отдаётся подтверждённым странам; при исчерпании пула watchdog переходит в `BACKOFF` (либо однократно пробует `auto` при `REGION_POOL_FALLBACK_AUTO=1`).
+- **Service-aware проверки (чистый POSIX `sh` + Entware `curl`, без `curl-impersonate`):** `WATCHDOG_PROFILE=youtube|gemini|aistudio|ai|custom` или независимые флаги `CHECK_YOUTUBE`, `CHECK_GEMINI`, `CHECK_AISTUDIO`, `CHECK_CUSTOM` с отдельными интервалами кэширования в пределах `generation`. Внешние 5xx/таймауты одного ресурса классифицируются как `inconclusive` и не вызывают ложных ротаций.
+- **Post-rotation валидация, Turbo Mode и адаптивные интервалы:** `MAX_IMMEDIATE_ROTATIONS` (`1..5`, по умолчанию `1`) ограничивает цепочку быстрых ротаций с жёстким учётом `MAX_ROTATIONS_PER_HOUR` и повторной проверкой WAN; `TURBO_MODE=1` (требует `BULK_TEST_MB >= 1`) ротирует с 1-го подтверждённого медленного замера; `MIN_THROUGHPUT_KBPS=0` отключает проверку порога скорости; `STABLE_CHECK_INTERVAL_SEC` увеличивает интервал проверок после ≥ 6 последовательных `OK` в одном `generation`, а при длительном `UPSTREAM_DOWN` интервал плавно растёт `RETRY → min(2×RETRY, CHECK) → CHECK`.
+- **Политика протоколов (`PROTOCOL_POLICY`):** `dpi-auto` (по умолчанию, DPI-устойчивый режим с тактиками), `no-inproxy` (исключает волонтёрские `INPROXY-*`) или `direct-tcp` (только прямые TCP-протоколы).
+
+> Примечание: функции Watchdog 2.0 (`v0.3.0`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом.
 
 ### Обновление, rollback и транзакции
 

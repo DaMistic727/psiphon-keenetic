@@ -42,6 +42,7 @@ speedtest_run() {
     SPEEDTEST_JSON=0
     SPEEDTEST_CURL_PID=""
     _st_size=5
+    _st_parallel=1
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --size)
@@ -50,6 +51,13 @@ speedtest_run() {
                 shift 2 ;;
             --size=*)
                 _st_size=${1#--size=}
+                shift ;;
+            --parallel)
+                [ "$#" -ge 2 ] || { speedtest_emit_error "--parallel requires an integer 1..4"; return 2; }
+                _st_parallel=$2
+                shift 2 ;;
+            --parallel=*)
+                _st_parallel=${1#--parallel=}
                 shift ;;
             --json)
                 SPEEDTEST_JSON=1
@@ -70,6 +78,10 @@ speedtest_run() {
         speedtest_emit_error "--size must be an integer 1..32"
         return 2
     fi
+    case "$_st_parallel" in
+        1|2|3|4) ;;
+        *) speedtest_emit_error "--parallel must be an integer 1..4"; return 2 ;;
+    esac
     if ! command -v curl >/dev/null 2>&1; then
         speedtest_emit_error "curl not found in PATH"
         return 1
@@ -162,41 +174,98 @@ speedtest_run() {
         speedtest_emit_error "invalid latency result"
         return 1
     fi
+    _st_eff_parallel=$_st_parallel
+    if [ "$_st_parallel" -gt 1 ]; then
+        if ! curl --help all 2>/dev/null | grep -F -- '--parallel' >/dev/null 2>&1 && \
+           ! curl --help 2>/dev/null | grep -F -- '--parallel' >/dev/null 2>&1; then
+            _st_eff_parallel=1
+            if [ "$SPEEDTEST_JSON" != 1 ]; then
+                printf '  Note: curl lacks --parallel; using 1 stream\n' >&2
+            fi
+        fi
+    fi
     if [ "$SPEEDTEST_JSON" != 1 ]; then
         printf '  HTTPS TTFB: %s ms (median of 3)\n' "$_st_median_ms"
-        printf '  Downloading %s MiB via SOCKS5 %s\n' "$_st_size" "$_st_socks"
-    fi
-    if [ "$_st_progress" = 1 ]; then
-        speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 1 \
-            -q -sS --socks5-hostname "$_st_socks" --proto =https \
-            --connect-timeout 5 --max-time 60 -o /dev/null --progress-bar \
-            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
-        _st_rc=$?
-        printf '\r\033[K' >&2
-    else
-        speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 0 \
-            -q -sS --socks5-hostname "$_st_socks" --proto =https \
-            --connect-timeout 5 --max-time 60 -o /dev/null \
-            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
-        _st_rc=$?
-    fi
-    if [ "$_st_rc" != 0 ]; then
-        _st_cerr=$(head -n 1 "$_st_work/dl.err" 2>/dev/null | tr -d '\r')
-        rm -rf "$_st_work"; SPEEDTEST_TMP_DIR=""
-        if [ "$_st_rc" = 130 ] || [ "$_st_rc" = 143 ]; then
-            return "$_st_rc"
+        if [ "$_st_eff_parallel" -gt 1 ]; then
+            printf '  Downloading %s MiB via SOCKS5 %s (%s parallel streams)\n' "$_st_size" "$_st_socks" "$_st_eff_parallel"
+        else
+            printf '  Downloading %s MiB via SOCKS5 %s\n' "$_st_size" "$_st_socks"
         fi
-        speedtest_emit_error "HTTPS download failed (curl-rc-$_st_rc): $_st_cerr"
-        return 1
     fi
-    _st_dl=$(cat "$_st_work/dl.out" 2>/dev/null || true)
-    _st_code=${_st_dl%% *}
-    _st_rest=${_st_dl#* }
-    _st_bytes=${_st_rest%% *}
-    _st_rest=${_st_rest#* }
-    _st_start=${_st_rest%% *}
-    _st_total=${_st_rest#* }
     _st_expect=$((_st_size * 1048576))
+    if [ "$_st_eff_parallel" -gt 1 ]; then
+        _st_chunk=$((_st_expect / _st_eff_parallel))
+        _st_rem=$((_st_expect - _st_chunk * _st_eff_parallel))
+        _st_u1="https://speed.cloudflare.com/__down?bytes=$((_st_chunk + _st_rem))"
+        _st_u2="https://speed.cloudflare.com/__down?bytes=$_st_chunk"
+        set -- -q -sS --parallel --parallel-max "$_st_eff_parallel" \
+            --socks5-hostname "$_st_socks" --proto =https \
+            --connect-timeout 5 --max-time 60 \
+            -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}\n' \
+            -o /dev/null "$_st_u1"
+        _st_pi=2
+        while [ "$_st_pi" -le "$_st_eff_parallel" ]; do
+            set -- "$@" -o /dev/null "$_st_u2"
+            _st_pi=$((_st_pi + 1))
+        done
+        speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 0 "$@"
+        _st_rc=$?
+        if [ "$_st_rc" != 0 ]; then
+            _st_cerr=$(head -n 1 "$_st_work/dl.err" 2>/dev/null | tr -d '\r')
+            rm -rf "$_st_work"; SPEEDTEST_TMP_DIR=""
+            if [ "$_st_rc" = 130 ] || [ "$_st_rc" = 143 ]; then
+                return "$_st_rc"
+            fi
+            speedtest_emit_error "HTTPS download failed (curl-rc-$_st_rc): $_st_cerr"
+            return 1
+        fi
+        _st_agg=$(LC_ALL=C awk '
+            {
+                if ($1 != "200") bad = 1
+                sum += $2 + 0
+                if (($4 + 0) > maxt) maxt = $4 + 0
+            }
+            END {
+                if (bad || sum <= 0 || maxt <= 0) { print "0 0 0"; exit }
+                printf "200 %d %.6f\n", sum, maxt
+            }
+        ' "$_st_work/dl.out")
+        _st_code=${_st_agg%% *}
+        _st_rest=${_st_agg#* }
+        _st_bytes=${_st_rest%% *}
+        _st_total=${_st_rest#* }
+    else
+        if [ "$_st_progress" = 1 ]; then
+            speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 1 \
+                -q -sS --socks5-hostname "$_st_socks" --proto =https \
+                --connect-timeout 5 --max-time 60 -o /dev/null --progress-bar \
+                -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
+            _st_rc=$?
+            printf '\r\033[K' >&2
+        else
+            speedtest_curl_capture "$_st_work/dl.out" "$_st_work/dl.err" 0 \
+                -q -sS --socks5-hostname "$_st_socks" --proto =https \
+                --connect-timeout 5 --max-time 60 -o /dev/null \
+                -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' "$_st_dl_url"
+            _st_rc=$?
+        fi
+        if [ "$_st_rc" != 0 ]; then
+            _st_cerr=$(head -n 1 "$_st_work/dl.err" 2>/dev/null | tr -d '\r')
+            rm -rf "$_st_work"; SPEEDTEST_TMP_DIR=""
+            if [ "$_st_rc" = 130 ] || [ "$_st_rc" = 143 ]; then
+                return "$_st_rc"
+            fi
+            speedtest_emit_error "HTTPS download failed (curl-rc-$_st_rc): $_st_cerr"
+            return 1
+        fi
+        _st_dl=$(cat "$_st_work/dl.out" 2>/dev/null || true)
+        _st_code=${_st_dl%% *}
+        _st_rest=${_st_dl#* }
+        _st_bytes=${_st_rest%% *}
+        _st_rest=${_st_rest#* }
+        _st_start=${_st_rest%% *}
+        _st_total=${_st_rest#* }
+    fi
     if [ "$_st_code" != "200" ] || ! [ "$_st_bytes" -eq "$_st_expect" ] 2>/dev/null; then
         rm -rf "$_st_work"; SPEEDTEST_TMP_DIR=""
         speedtest_emit_error "unexpected HTTPS download response (HTTP ${_st_code:-000}, bytes=${_st_bytes:-0}/$_st_expect)"
@@ -212,8 +281,8 @@ speedtest_run() {
     rm -rf "$_st_work"
     SPEEDTEST_TMP_DIR=""
     if [ "$SPEEDTEST_JSON" = 1 ]; then
-        printf '{"ok":true,"path":"socks5://127.0.0.1:%s","size_bytes":%s,"http_code":%s,"latency_ms_median":%s,"latency_samples":3,"download_seconds":%s,"throughput_mbps":%s}\n' \
-            "$SOCKS_PORT" "$_st_bytes" "$_st_code" "$_st_median_ms" "$_st_secs" "$_st_mbps"
+        printf '{"ok":true,"path":"socks5://127.0.0.1:%s","size_bytes":%s,"http_code":%s,"latency_ms_median":%s,"latency_samples":3,"download_seconds":%s,"throughput_mbps":%s,"parallel":%s,"parallel_requested":%s}\n' \
+            "$SOCKS_PORT" "$_st_bytes" "$_st_code" "$_st_median_ms" "$_st_secs" "$_st_mbps" "$_st_eff_parallel" "$_st_parallel"
         return 0
     fi
     printf '\n'

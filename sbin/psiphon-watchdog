@@ -122,6 +122,9 @@ GOOGLE_RAN=0
 CAND_GOOGLE_COUNTRY=""
 CAND_GOOGLE_COUNTRY_SET=0
 CAND_GOOGLE_CHECK=0
+NOTICES_PARSED=0
+CAND_SERVER_REGION=""
+CAND_TUNNELS_COUNT=""
 
 EVAL_OUTCOME=""
 EVAL_RESULT=""
@@ -139,6 +142,8 @@ SAVED_ST_GENERATION=""
 SAVED_ST_SLOW_FAIL_COUNT=""
 SAVED_ST_GOOGLE_CHECK=""
 SAVED_ST_GOOGLE_COUNTRY=""
+SAVED_ST_SERVER_REGION=""
+SAVED_ST_TUNNELS_COUNT=""
 
 # State file fields
 ST_STATE="STARTING"
@@ -150,6 +155,8 @@ ST_LAST_EXIT_IP=""
 ST_LAST_COUNTRY=""
 ST_LAST_GOOGLE_COUNTRY=""
 ST_LAST_GOOGLE_CHECK="0"
+ST_LAST_SERVER_REGION=""
+ST_LAST_TUNNELS_COUNT=""
 ST_SLOW_FAIL_COUNT="0"
 ST_GENERATION="0"
 ST_ROTATION_PERFORMED="0"
@@ -672,6 +679,8 @@ load_state() {
     ST_LAST_COUNTRY=""
     ST_LAST_GOOGLE_COUNTRY=""
     ST_LAST_GOOGLE_CHECK="0"
+    ST_LAST_SERVER_REGION=""
+    ST_LAST_TUNNELS_COUNT=""
     ST_SLOW_FAIL_COUNT="0"
     ST_GENERATION="0"
     ST_ROTATION_PERFORMED="0"
@@ -700,6 +709,8 @@ load_state() {
                 last_country) ST_LAST_COUNTRY=$_st_val ;;
                 last_google_country) ST_LAST_GOOGLE_COUNTRY=$_st_val ;;
                 last_google_check) ST_LAST_GOOGLE_CHECK=$_st_val ;;
+                last_server_region) ST_LAST_SERVER_REGION=$_st_val ;;
+                last_tunnels_count) ST_LAST_TUNNELS_COUNT=$_st_val ;;
                 slow_fail_count) ST_SLOW_FAIL_COUNT=$_st_val ;;
                 generation) ST_GENERATION=$_st_val ;;
                 rotation_performed) ST_ROTATION_PERFORMED=$_st_val ;;
@@ -743,6 +754,15 @@ load_state() {
         [A-Z][A-Z0-9]) ;;
         *) ST_LAST_GOOGLE_COUNTRY="" ;;
     esac
+    ST_LAST_SERVER_REGION="$(printf '%s' "$ST_LAST_SERVER_REGION" | tr '[:lower:]' '[:upper:]' | tr -d ' \t\r\n')"
+    case "$ST_LAST_SERVER_REGION" in
+        [A-Z][A-Z]) ;;
+        *) ST_LAST_SERVER_REGION="" ;;
+    esac
+    ST_LAST_TUNNELS_COUNT="$(printf '%s' "$ST_LAST_TUNNELS_COUNT" | tr -d ' \t\r\n')"
+    if ! is_uint_str "$ST_LAST_TUNNELS_COUNT"; then
+        ST_LAST_TUNNELS_COUNT=""
+    fi
 
     case "$ST_ROTATION_PERFORMED" in 0|1) ;; *) ST_ROTATION_PERFORMED="0" ;; esac
     case "$ST_ROTATION_SUPPRESSED" in 0|1) ;; *) ST_ROTATION_SUPPRESSED="0" ;; esac
@@ -769,6 +789,8 @@ write_state() {
         printf 'last_country=%s\n' "$ST_LAST_COUNTRY"
         printf 'last_google_country=%s\n' "$ST_LAST_GOOGLE_COUNTRY"
         printf 'last_google_check=%s\n' "$ST_LAST_GOOGLE_CHECK"
+        printf 'last_server_region=%s\n' "$ST_LAST_SERVER_REGION"
+        printf 'last_tunnels_count=%s\n' "$ST_LAST_TUNNELS_COUNT"
         printf 'slow_fail_count=%s\n' "$ST_SLOW_FAIL_COUNT"
         printf 'generation=%s\n' "$ST_GENERATION"
         printf 'rotation_performed=%s\n' "$ST_ROTATION_PERFORMED"
@@ -845,6 +867,126 @@ apply_google_commit() {
             ST_LAST_GOOGLE_COUNTRY=$CAND_GOOGLE_COUNTRY
         fi
     fi
+}
+
+apply_notices_commit() {
+    if [ "$NOTICES_PARSED" = "1" ]; then
+        ST_LAST_SERVER_REGION=$CAND_SERVER_REGION
+        ST_LAST_TUNNELS_COUNT=$CAND_TUNNELS_COUNT
+    fi
+}
+
+# Parses fresh NoticeConnectedServerRegion and NoticeTunnels from client logs,
+# bound to the active client_started epoch and ignoring notices preceding the
+# latest psiphon-run start marker or with future/stale timestamps.
+read_client_notices() {
+    NOTICES_PARSED=0
+    CAND_SERVER_REGION=""
+    CAND_TUNNELS_COUNT=""
+    _rcn_started=""
+    if read_kv_value "$SUP_STATE_FILE" client_started && is_uint_str "$KV_VALUE" && [ "$KV_VALUE" -gt 0 ] 2>/dev/null; then
+        _rcn_started=$KV_VALUE
+    elif read_kv_value "$SUP_STATE_FILE" updated && is_uint_str "$KV_VALUE" && [ "$KV_VALUE" -gt 0 ] 2>/dev/null; then
+        _rcn_started=$KV_VALUE
+    else
+        return 0
+    fi
+    _rcn_files=""
+    if [ -r "$CLIENT_LOG.1" ]; then _rcn_files="$CLIENT_LOG.1"; fi
+    if [ -r "$CLIENT_LOG" ]; then
+        if [ -n "$_rcn_files" ]; then _rcn_files="$_rcn_files $CLIENT_LOG"; else _rcn_files="$CLIENT_LOG"; fi
+    fi
+    [ -n "$_rcn_files" ] || return 0
+    _rcn_now=$(date +%s)
+    # shellcheck disable=SC2086  # fixed list of local log paths
+    _rcn_out="$(LC_ALL=C awk -v min_ep="$((_rcn_started - 2))" -v max_ep="$((_rcn_now + 300))" '
+        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+            if (m <= 2) y = y - 1
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            if (m > 2) m = m - 3
+            else m = m + 9
+            doy = int((153 * m + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function iso_epoch(ts,    y, mo, d, h, mi, se) {
+            if (length(ts) < 19) return -1
+            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
+            y = substr(ts, 1, 4) + 0
+            mo = substr(ts, 6, 2) + 0
+            d = substr(ts, 9, 2) + 0
+            h = substr(ts, 12, 2) + 0
+            mi = substr(ts, 15, 2) + 0
+            se = substr(ts, 18, 2) + 0
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
+            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+        }
+        BEGIN {
+            sr = ""; sr_ep = -1; sr_seq = 0
+            tn = ""; tn_ep = -1; tn_seq = 0
+            seq = 0
+        }
+        {
+            seq++
+            if (index($0, "psiphon-run: starting ") > 0) {
+                sr = ""; sr_ep = -1; sr_seq = 0
+                tn = ""; tn_ep = -1; tn_seq = 0
+                next
+            }
+            is_sr = (index($0, "\"noticeType\":\"ConnectedServerRegion\"") > 0)
+            is_tn = (index($0, "\"noticeType\":\"Tunnels\"") > 0)
+            if (!is_sr && !is_tn) next
+            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
+            ts = substr($0, RSTART + 13, RLENGTH - 13)
+            ep = iso_epoch(ts)
+            if (ep < min_ep || ep > max_ep) next
+            if (is_sr) {
+                if (match($0, /"serverRegion":"[A-Z][A-Z]"/)) {
+                    val = substr($0, RSTART + 16, 2)
+                    if (ep >= sr_ep) {
+                        sr = val
+                        sr_ep = ep
+                        sr_seq = seq
+                    }
+                }
+            } else if (is_tn) {
+                if (match($0, /"count":[0-9]+/)) {
+                    val = substr($0, RSTART + 8, RLENGTH - 8)
+                    if (ep >= tn_ep) {
+                        tn = val
+                        tn_ep = ep
+                        tn_seq = seq
+                    }
+                    if (val == "0" && (ep > sr_ep || (ep == sr_ep && seq > sr_seq))) {
+                        sr = ""
+                        sr_ep = -1
+                        sr_seq = 0
+                    }
+                }
+            }
+        }
+        END {
+            if (tn == "0" && (tn_ep > sr_ep || (tn_ep == sr_ep && tn_seq > sr_seq))) {
+                sr = ""
+            }
+            if (sr == "" && tn == "") exit 1
+            printf "%s\n%s\n", sr, tn
+        }
+    ' $_rcn_files 2>/dev/null)" || return 0
+    _rcn_sr="$(printf '%s\n' "$_rcn_out" | sed -n '1p')"
+    _rcn_tn="$(printf '%s\n' "$_rcn_out" | sed -n '2p')"
+    case "$_rcn_sr" in
+        [A-Z][A-Z]) CAND_SERVER_REGION=$_rcn_sr ;;
+        *) CAND_SERVER_REGION="" ;;
+    esac
+    if is_uint_str "$_rcn_tn"; then
+        CAND_TUNNELS_COUNT=$_rcn_tn
+    else
+        CAND_TUNNELS_COUNT=""
+    fi
+    NOTICES_PARSED=1
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1374,9 @@ reset_candidates() {
     CAND_GOOGLE_COUNTRY=""
     CAND_GOOGLE_COUNTRY_SET=0
     CAND_GOOGLE_CHECK=0
+    NOTICES_PARSED=0
+    CAND_SERVER_REGION=""
+    CAND_TUNNELS_COUNT=""
 }
 
 restore_eval_generation_reset() {
@@ -1240,6 +1385,8 @@ restore_eval_generation_reset() {
         ST_SLOW_FAIL_COUNT=$SAVED_ST_SLOW_FAIL_COUNT
         ST_LAST_GOOGLE_CHECK=$SAVED_ST_GOOGLE_CHECK
         ST_LAST_GOOGLE_COUNTRY=$SAVED_ST_GOOGLE_COUNTRY
+        ST_LAST_SERVER_REGION=$SAVED_ST_SERVER_REGION
+        ST_LAST_TUNNELS_COUNT=$SAVED_ST_TUNNELS_COUNT
     fi
 }
 
@@ -1333,6 +1480,8 @@ evaluate_tunnel() {
         loopback)
             ;;
     esac
+
+    read_client_notices
 
     _et_have_trace=0
     if [ "$_et_mode" != "post" ]; then
@@ -1511,8 +1660,11 @@ evaluate_tunnel() {
 
     if [ "$BULK_TEST_MB" -gt 0 ]; then
         _et_bytes=$((BULK_TEST_MB * 1048576))
+        _et_smax=$((BULK_TEST_MB * 10))
+        [ "$_et_smax" -ge 30 ] || _et_smax=30
+        [ "$_et_smax" -le 60 ] || _et_smax=60
         _et_surl="https://speed.cloudflare.com/__down?bytes=$_et_bytes"
-        _et_sout="$(curl -q -sS --connect-timeout 5 --max-time 120 \
+        _et_sout="$(curl -q -sS --connect-timeout 5 --max-time "$_et_smax" \
             --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o /dev/null \
             -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' \
             "$_et_surl" 2>/dev/null)"
@@ -1524,18 +1676,58 @@ evaluate_tunnel() {
             ERROR_CLASS="$(curl_error_class "$_et_src" 000 proxied)"
             return 0
         fi
-        _et_code="${_et_sout%% *}"
+        _et_code="$(printf '%s\n' "$_et_sout" | awk '{print $1}')"
+        _et_size="$(printf '%s\n' "$_et_sout" | awk '{print $2}')"
         _et_code="$(printf '%s' "$_et_code" | tr -d ' \t\r\n')"
-        _et_kbps="0"
-        _et_slow=1
-        if [ "$_et_src" -eq 0 ] && [ "$_et_code" = "200" ]; then
+        _et_size="$(printf '%s' "$_et_size" | tr -d ' \t\r\n')"
+        case "$_et_size" in ''|*[!0-9]*) _et_size=0 ;; esac
+
+        _et_speed_verdict="unavailable"
+        if [ "$_et_src" -eq 0 ]; then
+            if [ "$_et_code" = "200" ] && [ "$_et_size" -gt 0 ] 2>/dev/null; then
+                _et_speed_verdict="measured"
+            else
+                log_msg "speed test unavailable (endpoint): rc=0 code=${_et_code:-none} size=$_et_size; preserving slow_fail_count=$ST_SLOW_FAIL_COUNT"
+            fi
+        else
+            # Distinguish speed endpoint unavailability from tunnel failure by
+            # re-probing tunnel liveness immediately over the same SOCKS5 port.
+            liveness_once
+            if is_local_curl_rc "$LIVE_RC"; then
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="curl-rc-$LIVE_RC"
+                ERROR_CLASS="$(curl_error_class "$LIVE_RC" 000 proxied)"
+                return 0
+            fi
+            if [ "$LIVE_RC" -ne 0 ] || [ "$LIVE_CODE" != "204" ]; then
+                log_msg "speed test tunnel error: speed_rc=$_et_src liveness_rc=$LIVE_RC liveness_code=${LIVE_CODE:-none}"
+                EVAL_OUTCOME="failure"
+                EVAL_RESULT="tunnel-dead"
+                EVAL_REASON="speed-curl-rc-$_et_src"
+                EVAL_FAILURE="tunnel-dead"
+                ERROR_CLASS="$(curl_error_class "$_et_src" 000 proxied)"
+                return 0
+            fi
+            # Tunnel is still alive. A partial HTTP 200 download >= 50000 bytes
+            # that hit timeout is a confirmed slow transfer; otherwise the
+            # measurement endpoint itself was unreachable.
+            if [ "$_et_src" -eq 28 ] && [ "$_et_code" = "200" ] && [ "$_et_size" -ge 50000 ] 2>/dev/null; then
+                _et_speed_verdict="measured"
+            else
+                log_msg "speed test unavailable (endpoint): rc=$_et_src code=${_et_code:-none} size=$_et_size liveness=204; preserving slow_fail_count=$ST_SLOW_FAIL_COUNT"
+            fi
+        fi
+
+        if [ "$_et_speed_verdict" = "measured" ]; then
             _et_kbps="$(printf '%s\n' "$_et_sout" | awk '
                 {
                     size = $2 + 0;
                     start = $3 + 0;
                     total = $4 + 0;
                     d = total - start;
-                    if (d <= 0 || size <= 0) { print "0"; exit }
+                    if (size <= 0) { print "0"; exit }
+                    if (d <= 0) { print "999999"; exit }
                     kbps = size / d / 1024;
                     if (kbps < 0 || kbps != kbps) { print "0"; exit }
                     printf "%.3f\n", kbps;
@@ -1545,23 +1737,20 @@ evaluate_tunnel() {
             esac
             if awk -v k="$_et_kbps" -v min="$MIN_THROUGHPUT_KBPS" \
                 'BEGIN { exit !((k + 0) >= (min + 0)) }'; then
-                _et_slow=0
+                EVAL_SLOW_COUNT=0
+                log_msg "speed test ok: kbps=$_et_kbps"
+            else
+                EVAL_SLOW_COUNT=$((ST_SLOW_FAIL_COUNT + 1))
+                log_msg "speed test slow: kbps=$_et_kbps rc=$_et_src code=${_et_code:-none} size=$_et_size min=${MIN_THROUGHPUT_KBPS} count=$EVAL_SLOW_COUNT/$FAIL_THRESHOLD"
+                if [ "$EVAL_SLOW_COUNT" -ge "$FAIL_THRESHOLD" ]; then
+                    EVAL_OUTCOME="failure"
+                    EVAL_RESULT="slow-tunnel"
+                    EVAL_REASON="slow-${_et_kbps}kbps"
+                    EVAL_FAILURE="slow-tunnel"
+                    ERROR_CLASS="endpoint"
+                    return 0
+                fi
             fi
-        fi
-        if [ "$_et_slow" = "1" ]; then
-            EVAL_SLOW_COUNT=$((ST_SLOW_FAIL_COUNT + 1))
-            log_msg "speed test slow: kbps=$_et_kbps rc=$_et_src code=${_et_code:-none} min=${MIN_THROUGHPUT_KBPS} count=$EVAL_SLOW_COUNT/$FAIL_THRESHOLD"
-            if [ "$EVAL_SLOW_COUNT" -ge "$FAIL_THRESHOLD" ]; then
-                EVAL_OUTCOME="failure"
-                EVAL_RESULT="slow-tunnel"
-                EVAL_REASON="slow-${_et_kbps}kbps"
-                EVAL_FAILURE="slow-tunnel"
-                ERROR_CLASS="endpoint"
-                return 0
-            fi
-        else
-            EVAL_SLOW_COUNT=0
-            log_msg "speed test ok: kbps=$_et_kbps"
         fi
     fi
 
@@ -1576,6 +1765,7 @@ rotate_request_failed() {
     _rrf_reason=$1
     apply_trace_commit
     apply_google_commit
+    apply_notices_commit
     ST_LAST_WAN_OK=$WAN_EPOCH
     ST_ROTATION_PERFORMED="0"
     ST_ROTATION_SUPPRESSED="1"
@@ -1592,6 +1782,7 @@ handle_failure() {
     if [ "$NO_ROTATE" = "1" ]; then
         apply_trace_commit
         apply_google_commit
+        apply_notices_commit
         ST_LAST_WAN_OK=$WAN_EPOCH
         ST_ROTATION_PERFORMED="0"
         ST_ROTATION_SUPPRESSED="1"
@@ -1657,6 +1848,7 @@ handle_failure() {
     if [ -z "$_hf_new_gen" ]; then
         apply_trace_commit
         apply_google_commit
+        apply_notices_commit
         ST_LAST_WAN_OK=$WAN_EPOCH
         ST_ROTATION_PERFORMED="1"
         ST_ROTATION_SUPPRESSED="0"
@@ -1665,6 +1857,8 @@ handle_failure() {
 
     ST_GENERATION=$_hf_new_gen
     ST_SLOW_FAIL_COUNT="0"
+    ST_LAST_SERVER_REGION=""
+    ST_LAST_TUNNELS_COUNT=""
     if [ "$WATCHDOG_PROFILE" = "google" ]; then
         ST_LAST_GOOGLE_CHECK="0"
         ST_LAST_GOOGLE_COUNTRY=""
@@ -1737,6 +1931,7 @@ handle_failure() {
             ST_SLOW_FAIL_COUNT=$EVAL_SLOW_COUNT
             apply_trace_commit
             apply_google_commit
+            apply_notices_commit
             ST_LAST_WAN_OK=$WAN_EPOCH
             ST_ROTATION_PERFORMED="1"
             ST_ROTATION_SUPPRESSED="0"
@@ -1746,6 +1941,7 @@ handle_failure() {
             ST_SLOW_FAIL_COUNT=$EVAL_SLOW_COUNT
             apply_trace_commit
             apply_google_commit
+            apply_notices_commit
             ST_LAST_WAN_OK=$WAN_EPOCH
             ST_ROTATION_PERFORMED="1"
             ST_ROTATION_SUPPRESSED="0"
@@ -1900,8 +2096,12 @@ if [ "$ST_GENERATION" != "$CUR_GEN" ]; then
     SAVED_ST_SLOW_FAIL_COUNT=$ST_SLOW_FAIL_COUNT
     SAVED_ST_GOOGLE_CHECK=$ST_LAST_GOOGLE_CHECK
     SAVED_ST_GOOGLE_COUNTRY=$ST_LAST_GOOGLE_COUNTRY
+    SAVED_ST_SERVER_REGION=$ST_LAST_SERVER_REGION
+    SAVED_ST_TUNNELS_COUNT=$ST_LAST_TUNNELS_COUNT
     ST_GENERATION=$CUR_GEN
     ST_SLOW_FAIL_COUNT="0"
+    ST_LAST_SERVER_REGION=""
+    ST_LAST_TUNNELS_COUNT=""
     if [ "$WATCHDOG_PROFILE" = "google" ]; then
         ST_LAST_GOOGLE_CHECK="0"
         ST_LAST_GOOGLE_COUNTRY=""
@@ -1928,6 +2128,7 @@ case "$EVAL_OUTCOME" in
         ST_SLOW_FAIL_COUNT=$EVAL_SLOW_COUNT
         apply_trace_commit
         apply_google_commit
+        apply_notices_commit
         ST_LAST_WAN_OK=$WAN_EPOCH
         ST_ROTATION_PERFORMED="0"
         ST_ROTATION_SUPPRESSED="0"

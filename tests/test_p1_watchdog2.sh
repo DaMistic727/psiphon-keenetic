@@ -158,6 +158,7 @@ settings_set MAX_ROTATIONS_PER_HOUR 6
 curl_conf_set trace_loc=RU
 after_rotate_from_current trace_loc=IR trace_ip=198.51.100.42
 PSIPHON_ROTATION_BUDGET=1 run_watchdog
+unset PSIPHON_ROTATION_BUDGET
 assert_rc "budget=1 caps rotations at 1" 1 "$WD_RC"
 assert_eq "rotation_count capped at 1 by budget" "1" "$(kv_get "$STATE_FILE" rotation_count)"
 assert_eq "generation is 2 under budget=1" "2" "$(cat "$RUN_DIR/generation")"

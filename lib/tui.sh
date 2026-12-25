@@ -435,6 +435,7 @@ tui_kv_assign() {
     _tka_key=$1
     _tka_val=$2
     case "$_tka_key" in
+        instance) TS_INSTANCE=$_tka_val ;;
         state) TS_STATE=$_tka_val ;;
         service.running) TS_SERVICE_RUNNING=$_tka_val ;;
         service.state) TS_SERVICE_STATE=$_tka_val ;;
@@ -487,6 +488,7 @@ tui_kv_assign() {
 }
 
 tui_reset_status() {
+    TS_INSTANCE="default"
     TS_STATE=UNKNOWN
     TS_SERVICE_RUNNING=0
     TS_SERVICE_STATE=""
@@ -809,6 +811,9 @@ tui_human_error() {
 
 tui_header() {
     _thd_left=" psiphon-keenetic"
+    if [ -n "${TS_INSTANCE:-}" ] && [ "$TS_INSTANCE" != "default" ]; then
+        _thd_left=" psiphon-keenetic [$TS_INSTANCE]"
+    fi
     _thd_ver=$TS_VERSION_PROJECT
     if [ -z "$_thd_ver" ]; then _thd_ver=$TS_VERSION_INSTALLED; fi
     tui_version_label "$_thd_ver"

@@ -24,11 +24,32 @@ PREFIX="$ROOT/opt"
 
 CR="$(printf '\r')"
 
-SETTINGS="$PREFIX/etc/psiphon/settings.conf"
-WATCHDOG="$PREFIX/sbin/psiphon-watchdog"
+INSTANCE="${PSIPHON_INSTANCE:-default}"
+[ -n "$INSTANCE" ] || INSTANCE="default"
+case "$INSTANCE" in
+    default) ;;
+    all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*)
+        printf 'psiphon-watchdogd: invalid PSIPHON_INSTANCE: %s\n' "$INSTANCE" >&2
+        exit 2 ;;
+    *)
+        [ "${#INSTANCE}" -le 24 ] || {
+            printf 'psiphon-watchdogd: invalid PSIPHON_INSTANCE (too long): %s\n' "$INSTANCE" >&2
+            exit 2
+        } ;;
+esac
+PSIPHON_INSTANCE="$INSTANCE"
+export PSIPHON_INSTANCE
 
-RUN_DIR="$ROOT/tmp/psiphon/run"
-STATE_DIR="$ROOT/tmp/psiphon/state"
+WATCHDOG="$PREFIX/sbin/psiphon-watchdog"
+if [ "$INSTANCE" = "default" ]; then
+    SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    RUN_DIR="$ROOT/tmp/psiphon/run"
+    STATE_DIR="$ROOT/tmp/psiphon/state"
+else
+    SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    RUN_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/run"
+    STATE_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/state"
+fi
 LOCK_DIR="$RUN_DIR/watchdog.lock"
 PID_FILE="$RUN_DIR/watchdogd.pid"
 CORE_STATE="$STATE_DIR/watchdog.state"

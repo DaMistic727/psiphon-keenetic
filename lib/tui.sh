@@ -1761,7 +1761,7 @@ tui_do_export_save() {
     ui_restore_terminal
     printf '\n'
     ui_t prompt_select_format; _teds_msg=$UI_MSG
-    ui_prompt_line "$_teds_msg (socks5|http|sing-box|xray): "
+    ui_prompt_line "$_teds_msg (socks5|http|sing-box|xray|xray-legacy): "
     tui_read_line
     case "$TUI_READ_STATUS" in
         signal) tui_exit_now "$TUI_SIGNAL" ;;
@@ -1770,7 +1770,7 @@ tui_do_export_save() {
     tui_trim_input
     _teds_fmt=$TUI_INPUT
     case "$_teds_fmt" in
-        socks5|http|sing-box|xray) ;;
+        socks5|http|sing-box|xray|xray-legacy) ;;
         '') return 0 ;;
         *) ui_t msg_invalid_choice_prefix; ui_message_warn "$UI_MSG '$_teds_fmt'"; tui_pause_enter; return 0 ;;
     esac

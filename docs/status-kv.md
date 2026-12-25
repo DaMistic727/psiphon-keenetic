@@ -53,6 +53,6 @@ for the shell TUI and small scripts. It is derived from the exact same
 - `psiphon update --check --json` — `installed`, `available`, `update_available`.
 - `psiphon config schema` — TSV rows: `KEY<TAB>VALUE<TAB>DEFAULT<TAB>ALLOWED<TAB>EFFECT<TAB>EDITABLE`.
 - `psiphon regions` — `confirmed`, `generation`, `stale`, `regions`, `observed` (core-notice freshness/generation checked).
-- `psiphon export <socks5|http|sing-box|xray>` — ready-to-paste configuration fragment.
+- `psiphon export <socks5|http|sing-box|xray|xray-legacy>` — ready-to-paste configuration fragment (`xray` emits the current flat Xray-core `address`/`port` schema; `xray-legacy` retains the legacy `servers` array).
 - `psiphon speedtest --json` — structured speed test result; progress/errors go to stderr.
 - `psiphon report --output FILE` — local-only masked diagnostic report (never uploaded).

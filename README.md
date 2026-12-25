@@ -64,7 +64,7 @@ psiphon regions             # подтверждённые регионы Psipho
 psiphon config schema       # параметры, диапазоны, значения по умолчанию
 psiphon config set KEY VAL  # валидированное атомарное изменение настройки
 psiphon autostart status    # автозапуск через Entware rc.unslung (on|off)
-psiphon export socks5       # socks5|http|sing-box|xray
+psiphon export socks5       # socks5|http|sing-box|xray|xray-legacy
 psiphon update --check      # проверить наличие обновления без установки
 psiphon update              # обновиться до последнего релиза
 psiphon rollback            # вернуться к предыдущей рабочей версии
@@ -160,6 +160,21 @@ socks5://127.0.0.1:10810#Psiphon
   "version": "5"
 }
 ```
+
+**Блок `outbound` для актуального `Xray-core` (`psiphon export xray`):**
+
+```json
+{
+  "tag": "psiphon-socks",
+  "protocol": "socks",
+  "settings": {
+    "address": "127.0.0.1",
+    "port": 10810
+  }
+}
+```
+
+Для старых сборок V2Ray / Xray, ожидающих массив `settings.servers`, доступен `psiphon export xray-legacy`.
 
 **Важно при настройке правил:**
 

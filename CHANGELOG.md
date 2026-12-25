@@ -2,7 +2,7 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
-## 0.3.0 — Unreleased
+## 0.3.0 — 2026-12-25
 
 Intelligent Watchdog milestone (Stage P1: PR #7, #8, #9, #10). Adds region
 pools, protocol policy controls, modular POSIX service-aware health checks

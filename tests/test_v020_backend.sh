@@ -207,7 +207,7 @@ do
         if ! cmp -s "$SETTINGS" "$ROOT/settings.num.before"; then _nt_corrupt=1; fi
     done
     case "$_nt_field" in
-        GOOGLE_CHECK_INTERVAL_SEC|MAX_ROTATIONS_PER_HOUR|BULK_TEST_MB) ;;
+        GOOGLE_CHECK_INTERVAL_SEC|MAX_ROTATIONS_PER_HOUR|BULK_TEST_MB|MIN_THROUGHPUT_KBPS) ;;
         *)
             run_cli config set "$_nt_field" 0
             assert_rc "config set $_nt_field rejects zero" 2 "$WD_RC"

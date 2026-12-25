@@ -345,4 +345,122 @@ assert_eq "future notice server_region null" "null" \
 assert_eq "future notice active_tunnels null" "null" \
     "$(json_value client.active_tunnels 2>/dev/null || true)"
 
+printf '\n--- auto-reconnect: Tunnels=0 followed by Tunnels=1 without new ConnectedServerRegion ---\n'
+setup_watchdog_case
+_now=$(date +%s)
+_started=$((_now - 200))
+_ts1=$(iso_utc_at $((_started + 5)))
+_ts2=$(iso_utc_at $((_started + 20)))
+_ts3=$(iso_utc_at $((_started + 30)))
+cat > "$RUN_DIR/supervisor.state" <<EOF
+state=running
+generation=1
+restarts=0
+last_exit=
+backoff=5
+started=$_started
+client_started=$_started
+updated=$_started
+EOF
+cat > "$LOG_DIR/client.log" <<EOF
+psiphon-run: starting GOMEMLIMIT=64MiB GOGC=50 SOCKS=127.0.0.1:10810
+{"data":{"serverRegion":"DE"},"noticeType":"ConnectedServerRegion","timestamp":"$_ts1"}
+{"data":{"count":1},"noticeType":"Tunnels","timestamp":"$_ts1"}
+{"data":{"count":0},"noticeType":"Tunnels","timestamp":"$_ts2"}
+{"data":{"count":1},"noticeType":"Tunnels","timestamp":"$_ts3"}
+EOF
+run_watchdog --no-rotate
+assert_rc "watchdog ok after in-process reconnect" 0 "$WD_RC"
+assert_eq "watchdog clears pre-disconnect server_region across reconnect" "" \
+    "$(kv_get "$STATE_FILE" last_server_region)"
+assert_eq "watchdog records active tunnels=1 after reconnect" "1" \
+    "$(kv_get "$STATE_FILE" last_tunnels_count)"
+run_cli status --json
+assert_eq "json clears pre-disconnect server_region across reconnect" "null" \
+    "$(json_value tunnel.server_region 2>/dev/null || true)"
+assert_eq "json active_tunnels=1 after reconnect" "1" \
+    "$(json_value client.active_tunnels 2>/dev/null || true)"
+
+printf '\n--- tunnel-dead failure commits Tunnels=0 and clears stale server_region in watchdog.state ---\n'
+setup_watchdog_case
+_now=$(date +%s)
+_started=$((_now - 200))
+_ts1=$(iso_utc_at $((_started + 5)))
+_ts2=$(iso_utc_at $((_started + 50)))
+cat > "$RUN_DIR/supervisor.state" <<EOF
+state=running
+generation=1
+restarts=0
+last_exit=
+backoff=5
+started=$_started
+client_started=$_started
+updated=$_started
+EOF
+cat > "$LOG_DIR/client.log" <<EOF
+psiphon-run: starting GOMEMLIMIT=64MiB GOGC=50 SOCKS=127.0.0.1:10810
+{"data":{"serverRegion":"DE"},"noticeType":"ConnectedServerRegion","timestamp":"$_ts1"}
+{"data":{"count":1},"noticeType":"Tunnels","timestamp":"$_ts1"}
+EOF
+run_watchdog --no-rotate
+assert_rc "initial healthy watchdog run ok" 0 "$WD_RC"
+assert_eq "initial last_server_region=DE" "DE" "$(kv_get "$STATE_FILE" last_server_region)"
+assert_eq "initial last_tunnels_count=1" "1" "$(kv_get "$STATE_FILE" last_tunnels_count)"
+# Tunnel drops: client logs Tunnels=0, liveness and trace both fail
+printf '{"data":{"count":0},"noticeType":"Tunnels","timestamp":"%s"}\n' "$_ts2" >> "$LOG_DIR/client.log"
+curl_conf_set live_rc=7
+curl_conf_set live_code=000
+curl_conf_set trace_rc=7
+run_watchdog --no-rotate
+assert_rc "tunnel-dead watchdog exits 1" 1 "$WD_RC"
+assert_eq "tunnel-dead clears last_server_region in watchdog.state" "" \
+    "$(kv_get "$STATE_FILE" last_server_region)"
+assert_eq "tunnel-dead updates last_tunnels_count=0 in watchdog.state" "0" \
+    "$(kv_get "$STATE_FILE" last_tunnels_count)"
+
+printf '\n--- log rotation & watchdog.state fallback (OK vs BACKOFF) ---\n'
+setup_watchdog_case
+_now=$(date +%s)
+_started=$((_now - 200))
+_ts1=$(iso_utc_at $((_started + 5)))
+_ts2=$(iso_utc_at $((_started + 40)))
+cat > "$RUN_DIR/supervisor.state" <<EOF
+state=running
+generation=1
+restarts=0
+last_exit=
+backoff=5
+started=$_started
+client_started=$_started
+updated=$_started
+EOF
+# Case A: ConnectedServerRegion in rotated client.log.1, newer Tunnels in client.log
+cat > "$LOG_DIR/client.log.1" <<EOF
+psiphon-run: starting GOMEMLIMIT=64MiB GOGC=50 SOCKS=127.0.0.1:10810
+{"data":{"serverRegion":"SG"},"noticeType":"ConnectedServerRegion","timestamp":"$_ts1"}
+{"data":{"count":1},"noticeType":"Tunnels","timestamp":"$_ts1"}
+EOF
+cat > "$LOG_DIR/client.log" <<EOF
+{"data":{"count":2},"noticeType":"Tunnels","timestamp":"$_ts2"}
+EOF
+run_watchdog --no-rotate
+assert_rc "watchdog across rotated log ok" 0 "$WD_RC"
+assert_eq "rotated log preserves server_region SG" "SG" "$(kv_get "$STATE_FILE" last_server_region)"
+assert_eq "rotated log reads latest tunnels=2" "2" "$(kv_get "$STATE_FILE" last_tunnels_count)"
+# Case B: both client.log.1 and client.log rotate out all notices; OK state falls back cleanly
+: > "$LOG_DIR/client.log.1"
+: > "$LOG_DIR/client.log"
+run_cli status --json
+assert_eq "fresh OK watchdog.state fallback server_region=SG" "SG" \
+    "$(json_value tunnel.server_region 2>/dev/null || true)"
+assert_eq "fresh OK watchdog.state fallback active_tunnels=2" "2" \
+    "$(json_value client.active_tunnels 2>/dev/null || true)"
+# Case C: watchdog.state is BACKOFF (same generation) -> MUST NOT fall back to old server_region/tunnels
+kv_set "$STATE_FILE" state BACKOFF
+run_cli status --json
+assert_eq "BACKOFF watchdog.state does not leak server_region fallback" "null" \
+    "$(json_value tunnel.server_region 2>/dev/null || true)"
+assert_eq "BACKOFF watchdog.state does not leak active_tunnels fallback" "null" \
+    "$(json_value client.active_tunnels 2>/dev/null || true)"
+
 finish_tests

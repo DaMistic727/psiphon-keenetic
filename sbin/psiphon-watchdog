@@ -958,6 +958,11 @@ read_client_notices() {
                         tn_ep = ep
                         tn_seq = seq
                     }
+                    if (val == "0" && (ep > sr_ep || (ep == sr_ep && seq > sr_seq))) {
+                        sr = ""
+                        sr_ep = -1
+                        sr_seq = 0
+                    }
                 }
             }
         }
@@ -1476,6 +1481,8 @@ evaluate_tunnel() {
             ;;
     esac
 
+    read_client_notices
+
     _et_have_trace=0
     if [ "$_et_mode" != "post" ]; then
         _et_live_ok=0
@@ -1574,8 +1581,6 @@ evaluate_tunnel() {
                 ;;
         esac
     fi
-
-    read_client_notices
 
     if is_denied_region "$CAND_COUNTRY"; then
         EVAL_OUTCOME="failure"

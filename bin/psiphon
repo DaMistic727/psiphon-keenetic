@@ -1388,7 +1388,7 @@ compute_status_extras() {
         if notices_parse_connection "$STATUS_CLIENT_STARTED" "$_cse_now"; then
             STATUS_SERVER_REGION=$NOTICE_SERVER_REGION
             STATUS_ACTIVE_TUNNELS=$NOTICE_ACTIVE_TUNNELS
-        elif [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
+        elif [ "$STATUS_TUNNEL_FRESH" = 1 ] && [ "$STATUS_CORE_STATE" = "OK" ]; then
             _cse_wsr="$(file_value "$CORE_STATE_FILE" last_server_region)"
             case "$_cse_wsr" in [A-Z][A-Z]) STATUS_SERVER_REGION=$_cse_wsr ;; esac
             _cse_wtn="$(file_value "$CORE_STATE_FILE" last_tunnels_count)"
@@ -4466,6 +4466,11 @@ notices_parse_connection() {
                         tn = val
                         tn_ep = ep
                         tn_seq = seq
+                    }
+                    if (val == "0" && (ep > sr_ep || (ep == sr_ep && seq > sr_seq))) {
+                        sr = ""
+                        sr_ep = -1
+                        sr_seq = 0
                     }
                 }
             }

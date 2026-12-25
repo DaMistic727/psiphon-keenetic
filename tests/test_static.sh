@@ -9,7 +9,7 @@
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 
-PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh tools/sync-ui.sh"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom sbin/psiphon-ndm lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh tools/sync-ui.sh"
 
 SYNTAX_SH="$TEST_SHELL_BIN"
 pass "syntax check shell available ($SYNTAX_SH)"

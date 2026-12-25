@@ -64,6 +64,8 @@ CLIENT_PID_FILE="$RUN_DIR/client.pid"
 ROTATE_REQ="$RUN_DIR/rotate.request"
 WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
 WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
+NET_TCP_FILE="${PSIPHON_NET_TCP_FILE:-/proc/net/tcp}"
+NET_TCP6_FILE="${PSIPHON_NET_TCP6_FILE:-/proc/net/tcp6}"
 
 # Entware rc.unslung sources executable S* scripts at boot. When autostart is
 # disabled in settings.conf, skip only that boot-time start; manual invocations
@@ -653,6 +655,115 @@ load_watchdog_settings() {
     return 0
 }
 
+load_port_settings() {
+    INIT_SOCKS_PORT="10810"
+    INIT_HTTP_ENABLED="0"
+    INIT_HTTP_PORT="8080"
+    [ -r "$SETTINGS" ] || return 0
+    _lps_line=""
+    while IFS= read -r _lps_line || [ -n "$_lps_line" ]; do
+        _lps_line=${_lps_line%"$CR"}
+        case "$_lps_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _lps_key=${_lps_line%%=*}
+        _lps_val=${_lps_line#*=}
+        case "$_lps_val" in
+            \"*\") _lps_val=${_lps_val#\"}; _lps_val=${_lps_val%\"} ;;
+            \'*\') _lps_val=${_lps_val#\'}; _lps_val=${_lps_val%\'} ;;
+        esac
+        case "$_lps_key" in
+            SOCKS_PORT) INIT_SOCKS_PORT=$_lps_val ;;
+            HTTP_ENABLED) INIT_HTTP_ENABLED=$_lps_val ;;
+            HTTP_PORT) INIT_HTTP_PORT=$_lps_val ;;
+            *) ;;
+        esac
+    done < "$SETTINGS"
+    return 0
+}
+
+# Checks whether binding IPv4 127.0.0.1:<port> collides with an existing LISTEN
+# socket in /proc/net/tcp or /proc/net/tcp6 (IPv4 0.0.0.0/127.0.0.1 LE+BE,
+# IPv6 :: / ::ffff:0.0.0.0 / ::ffff:127.0.0.1 LE+BE). Non-colliding specific
+# IPv4 addresses and pure IPv6 ::1 are ignored.
+# Returns: 0 = conflict (sets INIT_PORT_CONFLICT), 1 = free, 2 = unknown.
+init_port_conflict_check() {
+    INIT_PORT_CONFLICT=""
+    _ipc_port=$1
+    case "$_ipc_port" in
+        ''|*[!0-9]*|0*) return 2 ;;
+    esac
+    [ "$_ipc_port" -ge 1 ] 2>/dev/null && [ "$_ipc_port" -le 65535 ] 2>/dev/null || return 2
+    _ipc_hex="$(printf '%04X' "$_ipc_port" 2>/dev/null)" || return 2
+    _ipc_any=0
+    if [ -r "$NET_TCP_FILE" ]; then
+        _ipc_any=1
+        _ipc_hit="$(awk -v p="$_ipc_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    if (addr == "00000000") { print "IPv4 wildcard 0.0.0.0"; exit }
+                    if (addr == "0100007F" || addr == "7F000001") { print "IPv4 loopback 127.0.0.1"; exit }
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null || true)"
+        if [ -n "$_ipc_hit" ]; then
+            INIT_PORT_CONFLICT=$_ipc_hit
+            return 0
+        fi
+    fi
+    if [ -r "$NET_TCP6_FILE" ]; then
+        _ipc_any=1
+        _ipc_hit="$(awk -v p="$_ipc_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    if (addr == "00000000000000000000000000000000") { print "IPv6 wildcard ::"; exit }
+                    if (addr == "0000000000000000FFFF000000000000" || addr == "00000000000000000000FFFF00000000") { print "IPv4-mapped IPv6 wildcard ::ffff:0.0.0.0"; exit }
+                    if (addr == "0000000000000000FFFF00000100007F" || addr == "00000000000000000000FFFF7F000001") { print "IPv4-mapped IPv6 loopback ::ffff:127.0.0.1"; exit }
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null || true)"
+        if [ -n "$_ipc_hit" ]; then
+            INIT_PORT_CONFLICT=$_ipc_hit
+            return 0
+        fi
+    fi
+    if [ "$_ipc_any" = 0 ]; then
+        return 2
+    fi
+    return 1
+}
+
+# Inspects client.log for SocksProxyPortInUse / HttpProxyPortInUse emitted
+# AFTER line $1 (captured before spawning supervisor), or from line 1 if the
+# log shrank due to rotation. Always resets on each psiphon-run start marker.
+init_client_log_port_in_use() {
+    [ -r "$LOG_DIR/client.log" ] || return 1
+    _iclp_start=${1:-0}
+    case "$_iclp_start" in ''|*[!0-9]*) _iclp_start=0 ;; esac
+    _iclp_cur=$(wc -l < "$LOG_DIR/client.log" 2>/dev/null | tr -d ' \t\r\n')
+    case "$_iclp_cur" in ''|*[!0-9]*) _iclp_cur=0 ;; esac
+    if [ "$_iclp_cur" -lt "$_iclp_start" ]; then
+        _iclp_start=0
+    fi
+    awk -v start_line="$_iclp_start" '
+        BEGIN { hit = "" }
+        NR <= start_line { next }
+        index($0, "psiphon-run: starting ") > 0 { hit = ""; next }
+        index($0, "\"noticeType\":\"SocksProxyPortInUse\"") > 0 { hit = "SOCKS5"; next }
+        index($0, "\"noticeType\":\"HttpProxyPortInUse\"") > 0 { hit = "HTTP"; next }
+        END {
+            if (hit != "") { print hit; exit 0 }
+            exit 1
+        }
+    ' "$LOG_DIR/client.log" 2>/dev/null
+}
+
 # Sets WD_PID to a live, start-token and cmdline-validated watchdogd PID from
 # its PID file (or, as a fallback, from the owner of the daemon lock).
 watchdogd_live_pid() {
@@ -976,6 +1087,31 @@ do_start() {
             return 1
         }
 
+        # Listener preflight: at this point no psiphon client or orphan is
+        # running, so any colliding LISTEN socket belongs to another process.
+        # Never kill foreign processes and never silently relocate ports.
+        load_port_settings
+        _pref_rc=0
+        init_port_conflict_check "$INIT_SOCKS_PORT" || _pref_rc=$?
+        if [ "$_pref_rc" = 0 ]; then
+            echo "psiphon: SOCKS5 port $INIT_SOCKS_PORT is already in use ($INIT_PORT_CONFLICT); refusing to start" >&2
+            return 1
+        fi
+        if [ "$INIT_HTTP_ENABLED" = "1" ]; then
+            _pref_rc=0
+            init_port_conflict_check "$INIT_HTTP_PORT" || _pref_rc=$?
+            if [ "$_pref_rc" = 0 ]; then
+                echo "psiphon: HTTP port $INIT_HTTP_PORT is already in use ($INIT_PORT_CONFLICT); refusing to start" >&2
+                return 1
+            fi
+        fi
+
+        _pref_log_lines=0
+        if [ -r "$LOG_DIR/client.log" ]; then
+            _pref_log_lines=$(wc -l < "$LOG_DIR/client.log" 2>/dev/null | tr -d ' \t\r\n')
+            case "$_pref_log_lines" in ''|*[!0-9]*) _pref_log_lines=0 ;; esac
+        fi
+
         PSIPHON_LOCK_HELD=0 "$SUPERVISOR_BIN" </dev/null >> "$LOG_DIR/supervisor.log" 2>&1 &
         _spawned=$!
 
@@ -1002,6 +1138,24 @@ do_start() {
             if pid_alive "$_spawned"; then
                 kill -TERM "$_spawned" 2>/dev/null || true
             fi
+            return 1
+        fi
+
+        # Guard against a preflight-to-bind race where another process bound
+        # the port between our check above and psiphon-tunnel-core's bind().
+        _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
+        if [ -z "$_race_hit" ]; then
+            if [ "$_i" -eq 0 ] || ! pid_record_read "$CLIENT_PID_FILE"; then
+                sleep 1
+                _race_hit="$(init_client_log_port_in_use "$_pref_log_lines" || true)"
+            fi
+        fi
+        if [ -n "$_race_hit" ]; then
+            echo "psiphon: $_race_hit port bind failed after startup (port in use by another process); stopping supervisor" >&2
+            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 10 "supervisor"
+            stop_orphans
+            rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$SUP_PID_FILE.start" \
+                "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
             return 1
         fi
     fi

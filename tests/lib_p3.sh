@@ -442,6 +442,7 @@ p3_assert_active_layout() {
         lib/tui.sh \
         lib/report.sh \
         lib/speedtest.sh \
+        lib/notices.sh \
         etc/psiphon/settings.conf \
         etc/psiphon/psiphon.config.in \
         LICENSE \

@@ -719,16 +719,19 @@ load_settings() {
     CUSTOM_CHECK_INTERVAL_SEC="600"
     CUSTOM_CHECK_ROTATE="0"
     CHECK_INTERVAL_SEC="300"
+    STABLE_CHECK_INTERVAL_SEC="0"
     RETRY_INTERVAL_SEC="60"
     STARTUP_GRACE_SEC="90"
     DENY_REGIONS="RU BY IR SY CU KP CN VE"
     FAIL_THRESHOLD="2"
+    TURBO_MODE="0"
     BULK_TEST_MB="0"
     MIN_THROUGHPUT_KBPS="800"
     GOOGLE_CHECK_INTERVAL_SEC="3600"
     ROTATE_TIMEOUT_SEC="20"
     TUNNEL_READY_TIMEOUT_SEC="90"
     POST_ROTATE_POLL_SEC="3"
+    MAX_IMMEDIATE_ROTATIONS="1"
     MAX_ROTATIONS_PER_HOUR="6"
     LOG_MAX_KB="256"
     LOG_KEEP_KB="128"
@@ -788,16 +791,19 @@ load_settings() {
             CUSTOM_CHECK_INTERVAL_SEC) CUSTOM_CHECK_INTERVAL_SEC="$_ls_val" ;;
             CUSTOM_CHECK_ROTATE) CUSTOM_CHECK_ROTATE="$_ls_val" ;;
             CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_ls_val" ;;
+            STABLE_CHECK_INTERVAL_SEC) STABLE_CHECK_INTERVAL_SEC="$_ls_val" ;;
             RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_ls_val" ;;
             STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_ls_val" ;;
             DENY_REGIONS) DENY_REGIONS="$_ls_val" ;;
             FAIL_THRESHOLD) FAIL_THRESHOLD="$_ls_val" ;;
+            TURBO_MODE) TURBO_MODE="$_ls_val" ;;
             BULK_TEST_MB) BULK_TEST_MB="$_ls_val" ;;
             MIN_THROUGHPUT_KBPS) MIN_THROUGHPUT_KBPS="$_ls_val" ;;
             GOOGLE_CHECK_INTERVAL_SEC) GOOGLE_CHECK_INTERVAL_SEC="$_ls_val" ;;
             ROTATE_TIMEOUT_SEC) ROTATE_TIMEOUT_SEC="$_ls_val" ;;
             TUNNEL_READY_TIMEOUT_SEC) TUNNEL_READY_TIMEOUT_SEC="$_ls_val" ;;
             POST_ROTATE_POLL_SEC) POST_ROTATE_POLL_SEC="$_ls_val" ;;
+            MAX_IMMEDIATE_ROTATIONS) MAX_IMMEDIATE_ROTATIONS="$_ls_val" ;;
             MAX_ROTATIONS_PER_HOUR) MAX_ROTATIONS_PER_HOUR="$_ls_val" ;;
             LOG_MAX_KB) LOG_MAX_KB="$_ls_val" ;;
             LOG_KEEP_KB) LOG_KEEP_KB="$_ls_val" ;;
@@ -1364,12 +1370,16 @@ settings_validation_check() {
         "CHECK_YOUTUBE:$CHECK_YOUTUBE" "YOUTUBE_CAPTCHA_CHECK:$YOUTUBE_CAPTCHA_CHECK" \
         "YOUTUBE_COMMENTS_CHECK:$YOUTUBE_COMMENTS_CHECK" "YOUTUBE_COMMENTS_ROTATE:$YOUTUBE_COMMENTS_ROTATE" \
         "SEEK_GL_RU:$SEEK_GL_RU" "CHECK_GEMINI:$CHECK_GEMINI" "CHECK_AISTUDIO:$CHECK_AISTUDIO" \
-        "CHECK_CUSTOM:$CHECK_CUSTOM" "CUSTOM_CHECK_ROTATE:$CUSTOM_CHECK_ROTATE"
+        "CHECK_CUSTOM:$CHECK_CUSTOM" "CUSTOM_CHECK_ROTATE:$CUSTOM_CHECK_ROTATE" \
+        "TURBO_MODE:$TURBO_MODE"
     do
         _svc_bk=${_svc_bf%%:*}
         _svc_bv=${_svc_bf#*:}
         case "$_svc_bv" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="$_svc_bk must be 0 or 1" ;; esac
     done
+    if [ "$TURBO_MODE" = "1" ] && [ "$BULK_TEST_MB" = "0" ]; then
+        _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="TURBO_MODE=1 requires BULK_TEST_MB >= 1"
+    fi
     if [ -n "$CUSTOM_CHECK_URL" ] && ! valid_custom_url_value "$CUSTOM_CHECK_URL"; then
         _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="CUSTOM_CHECK_URL must be a safe https:// URL (<=256 chars)"
     fi
@@ -1382,15 +1392,17 @@ settings_validation_check() {
     fi
     for _svc_kv in \
         "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
+        "STABLE_CHECK_INTERVAL_SEC:$STABLE_CHECK_INTERVAL_SEC:0:86400" \
         "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
         "STARTUP_GRACE_SEC:$STARTUP_GRACE_SEC:1:3600" \
         "FAIL_THRESHOLD:$FAIL_THRESHOLD:1:10" \
         "BULK_TEST_MB:$BULK_TEST_MB:0:32" \
-        "MIN_THROUGHPUT_KBPS:$MIN_THROUGHPUT_KBPS:1:1000000" \
+        "MIN_THROUGHPUT_KBPS:$MIN_THROUGHPUT_KBPS:0:1000000" \
         "GOOGLE_CHECK_INTERVAL_SEC:$GOOGLE_CHECK_INTERVAL_SEC:0:86400" \
         "ROTATE_TIMEOUT_SEC:$ROTATE_TIMEOUT_SEC:1:300" \
         "TUNNEL_READY_TIMEOUT_SEC:$TUNNEL_READY_TIMEOUT_SEC:1:300" \
         "POST_ROTATE_POLL_SEC:$POST_ROTATE_POLL_SEC:1:30" \
+        "MAX_IMMEDIATE_ROTATIONS:$MAX_IMMEDIATE_ROTATIONS:1:5" \
         "MAX_ROTATIONS_PER_HOUR:$MAX_ROTATIONS_PER_HOUR:0:100" \
         "LOG_MAX_KB:$LOG_MAX_KB:1:1048576" \
         "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576" \
@@ -3103,15 +3115,18 @@ doctor_validate_settings() {
             CUSTOM_CHECK_INTERVAL_SEC) CUSTOM_CHECK_INTERVAL_SEC="$_dvs_val" ;;
             CUSTOM_CHECK_ROTATE) CUSTOM_CHECK_ROTATE="$_dvs_val" ;;
             CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_dvs_val" ;;
+            STABLE_CHECK_INTERVAL_SEC) STABLE_CHECK_INTERVAL_SEC="$_dvs_val" ;;
             RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_dvs_val" ;;
             STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_dvs_val" ;;
             FAIL_THRESHOLD) FAIL_THRESHOLD="$_dvs_val" ;;
+            TURBO_MODE) TURBO_MODE="$_dvs_val" ;;
             BULK_TEST_MB) BULK_TEST_MB="$_dvs_val" ;;
             MIN_THROUGHPUT_KBPS) MIN_THROUGHPUT_KBPS="$_dvs_val" ;;
             GOOGLE_CHECK_INTERVAL_SEC) GOOGLE_CHECK_INTERVAL_SEC="$_dvs_val" ;;
             ROTATE_TIMEOUT_SEC) ROTATE_TIMEOUT_SEC="$_dvs_val" ;;
             TUNNEL_READY_TIMEOUT_SEC) TUNNEL_READY_TIMEOUT_SEC="$_dvs_val" ;;
             POST_ROTATE_POLL_SEC) POST_ROTATE_POLL_SEC="$_dvs_val" ;;
+            MAX_IMMEDIATE_ROTATIONS) MAX_IMMEDIATE_ROTATIONS="$_dvs_val" ;;
             MAX_ROTATIONS_PER_HOUR) MAX_ROTATIONS_PER_HOUR="$_dvs_val" ;;
             LOG_MAX_KB) LOG_MAX_KB="$_dvs_val" ;;
             LOG_KEEP_KB) LOG_KEEP_KB="$_dvs_val" ;;
@@ -3169,17 +3184,20 @@ doctor_validate_settings() {
             [ -n "$_dvs_err" ] || _dvs_err="all REGION_POOL countries are excluded by DENY_REGIONS"
         fi
     fi
+    case "$TURBO_MODE" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="TURBO_MODE must be 0 or 1" ;; esac
     for _dvs_kv in \
         "CHECK_INTERVAL_SEC:$CHECK_INTERVAL_SEC:1:86400" \
+        "STABLE_CHECK_INTERVAL_SEC:$STABLE_CHECK_INTERVAL_SEC:0:86400" \
         "RETRY_INTERVAL_SEC:$RETRY_INTERVAL_SEC:1:86400" \
         "STARTUP_GRACE_SEC:$STARTUP_GRACE_SEC:1:3600" \
         "FAIL_THRESHOLD:$FAIL_THRESHOLD:1:10" \
         "BULK_TEST_MB:$BULK_TEST_MB:0:32" \
-        "MIN_THROUGHPUT_KBPS:$MIN_THROUGHPUT_KBPS:1:1000000" \
+        "MIN_THROUGHPUT_KBPS:$MIN_THROUGHPUT_KBPS:0:1000000" \
         "GOOGLE_CHECK_INTERVAL_SEC:$GOOGLE_CHECK_INTERVAL_SEC:0:86400" \
         "ROTATE_TIMEOUT_SEC:$ROTATE_TIMEOUT_SEC:1:300" \
         "TUNNEL_READY_TIMEOUT_SEC:$TUNNEL_READY_TIMEOUT_SEC:1:300" \
         "POST_ROTATE_POLL_SEC:$POST_ROTATE_POLL_SEC:1:30" \
+        "MAX_IMMEDIATE_ROTATIONS:$MAX_IMMEDIATE_ROTATIONS:1:5" \
         "MAX_ROTATIONS_PER_HOUR:$MAX_ROTATIONS_PER_HOUR:0:100" \
         "LOG_MAX_KB:$LOG_MAX_KB:1:1048576" \
         "LOG_KEEP_KB:$LOG_KEEP_KB:1:1048576" \
@@ -3216,6 +3234,9 @@ doctor_validate_settings() {
     fi
     if is_canonical_uint "$SSH_CHANNEL_WINDOW" && [ "$SSH_CHANNEL_WINDOW" -gt 64 ] 2>/dev/null; then
         doc_warn "config: SSH_CHANNEL_WINDOW=$SSH_CHANNEL_WINDOW (>64) increases RAM usage; recommended <=32 on 128-256MB routers"
+    fi
+    if [ "$TURBO_MODE" = "1" ] && [ "$BULK_TEST_MB" = "0" ]; then
+        doc_warn "config: TURBO_MODE=1 has no effect while BULK_TEST_MB=0 (set BULK_TEST_MB >= 1)"
     fi
     if [ ! -r "$TEMPLATE_LINK" ]; then
         doc_fail "config: template missing or unreadable ($TEMPLATE_LINK)"
@@ -4319,7 +4340,7 @@ config_effect_for() {
     case "$1" in
         SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
-        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
+        WATCHDOG_PROFILE|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
         AUTOSTART_ENABLED) CONFIG_EFFECT="boot-only" ;;
         EGRESS_REGION) CONFIG_EFFECT="rotate" ;;
@@ -4400,10 +4421,14 @@ config_schema_print() {
     _csp_row DISABLE_TACTICS "$DISABLE_TACTICS" 0 "0|1" "$CONFIG_EFFECT" 1
     config_effect_for FAIL_THRESHOLD
     _csp_row FAIL_THRESHOLD "$FAIL_THRESHOLD" 2 "1..10" "$CONFIG_EFFECT" 1
+    config_effect_for TURBO_MODE
+    _csp_row TURBO_MODE "$TURBO_MODE" 0 "0|1" "$CONFIG_EFFECT" 1
     config_effect_for BULK_TEST_MB
     _csp_row BULK_TEST_MB "$BULK_TEST_MB" 0 "0..32" "$CONFIG_EFFECT" 1
     config_effect_for MIN_THROUGHPUT_KBPS
-    _csp_row MIN_THROUGHPUT_KBPS "$MIN_THROUGHPUT_KBPS" 800 "1..1000000" "$CONFIG_EFFECT" 1
+    _csp_row MIN_THROUGHPUT_KBPS "$MIN_THROUGHPUT_KBPS" 800 "0..1000000" "$CONFIG_EFFECT" 1
+    config_effect_for STABLE_CHECK_INTERVAL_SEC
+    _csp_row STABLE_CHECK_INTERVAL_SEC "$STABLE_CHECK_INTERVAL_SEC" 0 "0..86400" "$CONFIG_EFFECT" 1
     config_effect_for GOOGLE_CHECK_INTERVAL_SEC
     _csp_row GOOGLE_CHECK_INTERVAL_SEC "$GOOGLE_CHECK_INTERVAL_SEC" 3600 "0..86400" "$CONFIG_EFFECT" 1
     config_effect_for ROTATE_TIMEOUT_SEC
@@ -4412,6 +4437,8 @@ config_schema_print() {
     _csp_row TUNNEL_READY_TIMEOUT_SEC "$TUNNEL_READY_TIMEOUT_SEC" 90 "1..300" "$CONFIG_EFFECT" 1
     config_effect_for POST_ROTATE_POLL_SEC
     _csp_row POST_ROTATE_POLL_SEC "$POST_ROTATE_POLL_SEC" 3 "1..30" "$CONFIG_EFFECT" 1
+    config_effect_for MAX_IMMEDIATE_ROTATIONS
+    _csp_row MAX_IMMEDIATE_ROTATIONS "$MAX_IMMEDIATE_ROTATIONS" 1 "1..5" "$CONFIG_EFFECT" 1
     config_effect_for MAX_ROTATIONS_PER_HOUR
     _csp_row MAX_ROTATIONS_PER_HOUR "$MAX_ROTATIONS_PER_HOUR" 6 "0..100" "$CONFIG_EFFECT" 1
     config_effect_for LOG_MAX_KB
@@ -4460,6 +4487,12 @@ config_validate_setting() {
             uint_in_range "$_cvs_val" 1 128 || { CONFIG_VALIDATION_ERROR="SSH_CHANNEL_WINDOW must be an integer 1..128"; return 2; } ;;
         GOMEMLIMIT)
             valid_gomemlimit_value "$_cvs_val" || { CONFIG_VALIDATION_ERROR="GOMEMLIMIT must be a byte size like 64MiB or off"; return 2; } ;;
+        TURBO_MODE)
+            case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="TURBO_MODE must be 0 or 1"; return 2 ;; esac
+            if [ "$_cvs_val" = "1" ] && [ "$BULK_TEST_MB" = "0" ]; then
+                CONFIG_VALIDATION_ERROR="TURBO_MODE=1 requires BULK_TEST_MB >= 1"
+                return 2
+            fi ;;
         WATCHDOG_ENABLED|AUTOSTART_ENABLED|REGION_POOL_FALLBACK_AUTO|DISABLE_TACTICS|CHECK_YOUTUBE|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|CHECK_CUSTOM|CUSTOM_CHECK_ROTATE)
             case "$_cvs_val" in 0|1) ;; *) CONFIG_VALIDATION_ERROR="$_cvs_key must be 0 or 1"; return 2 ;; esac ;;
         CHECK_GEMINI|CHECK_AISTUDIO)
@@ -4527,27 +4560,33 @@ config_validate_setting() {
             if is_canonical_uint "$LOG_KEEP_KB" && [ "$_cvs_val" -lt "$LOG_KEEP_KB" ] 2>/dev/null; then
                 CONFIG_VALIDATION_ERROR="LOG_MAX_KB must be >= LOG_KEEP_KB"; return 2
             fi ;;
-        CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|YOUTUBE_CHECK_INTERVAL_SEC|GEMINI_CHECK_INTERVAL_SEC|AISTUDIO_CHECK_INTERVAL_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_EXPECT_CODE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_ROTATIONS_PER_HOUR)
+        CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|FAIL_THRESHOLD|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|YOUTUBE_CHECK_INTERVAL_SEC|GEMINI_CHECK_INTERVAL_SEC|AISTUDIO_CHECK_INTERVAL_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_EXPECT_CODE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR)
             _cvs_min=0
             _cvs_max=0
             case "$_cvs_key" in
                 CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC) _cvs_min=1; _cvs_max=86400 ;;
+                STABLE_CHECK_INTERVAL_SEC) _cvs_min=0; _cvs_max=86400 ;;
                 STARTUP_GRACE_SEC) _cvs_min=1; _cvs_max=3600 ;;
                 FAIL_THRESHOLD) _cvs_min=1; _cvs_max=10 ;;
                 BULK_TEST_MB) _cvs_min=0; _cvs_max=32 ;;
-                MIN_THROUGHPUT_KBPS) _cvs_min=1; _cvs_max=1000000 ;;
+                MIN_THROUGHPUT_KBPS) _cvs_min=0; _cvs_max=1000000 ;;
                 GOOGLE_CHECK_INTERVAL_SEC|YOUTUBE_CHECK_INTERVAL_SEC|GEMINI_CHECK_INTERVAL_SEC|AISTUDIO_CHECK_INTERVAL_SEC|CUSTOM_CHECK_INTERVAL_SEC) _cvs_min=0; _cvs_max=86400 ;;
                 CUSTOM_CHECK_TIMEOUT_SEC) _cvs_min=1; _cvs_max=60 ;;
                 CUSTOM_CHECK_EXPECT_CODE) _cvs_min=100; _cvs_max=599 ;;
                 ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC) _cvs_min=1; _cvs_max=300 ;;
                 POST_ROTATE_POLL_SEC) _cvs_min=1; _cvs_max=30 ;;
+                MAX_IMMEDIATE_ROTATIONS) _cvs_min=1; _cvs_max=5 ;;
                 MAX_ROTATIONS_PER_HOUR) _cvs_min=0; _cvs_max=100 ;;
             esac
             if ! is_canonical_uint "$_cvs_val"; then
                 CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"
                 return 2
             fi
-            uint_in_range "$_cvs_val" "$_cvs_min" "$_cvs_max" || { CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2; } ;;
+            uint_in_range "$_cvs_val" "$_cvs_min" "$_cvs_max" || { CONFIG_VALIDATION_ERROR="$_cvs_key must be an integer $_cvs_min..$_cvs_max"; return 2; }
+            if [ "$_cvs_key" = "BULK_TEST_MB" ] && [ "$_cvs_val" = "0" ] && [ "$TURBO_MODE" = "1" ]; then
+                CONFIG_VALIDATION_ERROR="BULK_TEST_MB=0 conflicts with TURBO_MODE=1 (disable TURBO_MODE first)"
+                return 2
+            fi ;;
         EGRESS_REGION|DEVICE_REGION)
             CONFIG_VALIDATION_ERROR="$_cvs_key is not editable here; use 'psiphon region <CC|auto>'"; return 2 ;;
         *)
@@ -4758,73 +4797,50 @@ do_export() {
     return 0
 }
 
-# Parses the last AvailableEgressRegions notice from core logs.
-# Output: first line epoch, second line space-separated validated region codes.
+CLI_NOTICES_LOADED=0
+
+cli_load_notices() {
+    [ "$CLI_NOTICES_LOADED" = 1 ] && return 0
+    cli_resolve_self
+    _cln_dir=""
+    if [ -n "${PSIPHON_LIB_DIR:-}" ] && [ -r "$PSIPHON_LIB_DIR/notices.sh" ]; then
+        _cln_dir=$PSIPHON_LIB_DIR
+    elif [ -r "$CLI_SELF_DIR/../lib/notices.sh" ]; then
+        _cln_dir=$(CDPATH='' cd -- "$CLI_SELF_DIR/../lib" 2>/dev/null && pwd) || _cln_dir=""
+    elif [ -n "$ROOT" ] && [ -r "$ROOT/lib/notices.sh" ]; then
+        _cln_dir="$ROOT/lib"
+    elif [ -r "$PREFIX/lib/psiphon/lib/notices.sh" ]; then
+        _cln_dir="$PREFIX/lib/psiphon/lib"
+    elif [ -r "$CURRENT_FILE" ]; then
+        _cln_ver=""
+        IFS= read -r _cln_ver < "$CURRENT_FILE" || [ -n "$_cln_ver" ] || _cln_ver=""
+        _cln_ver=${_cln_ver%"$CR"}
+        case "$_cln_ver" in
+            ''|*[!0-9A-Za-z._-]*) ;;
+            *)
+                if [ -r "$LIB_DIR/$_cln_ver/lib/notices.sh" ]; then
+                    _cln_dir="$LIB_DIR/$_cln_ver/lib"
+                fi
+                ;;
+        esac
+    fi
+    if [ -n "$_cln_dir" ] && [ -r "$_cln_dir/notices.sh" ]; then
+        CLI_LIB_DIR=$_cln_dir
+        # shellcheck disable=SC1091  # trusted internal notices parser
+        . "$CLI_LIB_DIR/notices.sh"
+        CLI_NOTICES_LOADED=1
+        return 0
+    fi
+    return 1
+}
+
+# Parses the last AvailableEgressRegions notice from core logs via lib/notices.sh.
+# Output: REGIONS_EPOCH and REGIONS_LIST.
 regions_parse_notice() {
-    _rpn_out=$(LC_ALL=C awk '
-        BEGIN {
-            best_epoch = -1
-            best_regions = ""
-        }
-        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
-            if (m <= 2) y = y - 1
-            era = int((y >= 0 ? y : y - 399) / 400)
-            yoe = y - era * 400
-            if (m > 2) m = m - 3
-            else m = m + 9
-            doy = int((153 * m + 2) / 5) + d - 1
-            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
-            return era * 146097 + doe - 719468
-        }
-        function iso_epoch(ts,    y, mo, d, h, mi, se) {
-            if (length(ts) < 19) return -1
-            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
-            y = substr(ts, 1, 4) + 0
-            mo = substr(ts, 6, 2) + 0
-            d = substr(ts, 9, 2) + 0
-            h = substr(ts, 12, 2) + 0
-            mi = substr(ts, 15, 2) + 0
-            se = substr(ts, 18, 2) + 0
-            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
-            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
-        }
-        {
-            if (index($0, "\"noticeType\":\"AvailableEgressRegions\"") == 0) next
-            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
-            ts = substr($0, RSTART + 13, RLENGTH - 13)
-            ep = iso_epoch(ts)
-            if (ep < 0) next
-            p = index($0, "\"regions\":[")
-            if (p == 0) next
-            rest = substr($0, p + 11)
-            q = index(rest, "]")
-            if (q == 0) next
-            arr = substr(rest, 1, q - 1)
-            codes = ""
-            count = 0
-            while (match(arr, /"[A-Z][A-Z]"/)) {
-                code = substr(arr, RSTART + 1, 2)
-                if (count < 64) {
-                    codes = (codes == "" ? code : codes " " code)
-                    count++
-                }
-                arr = substr(arr, RSTART + RLENGTH)
-            }
-            if (count == 0) next
-            if (ep >= best_epoch) {
-                best_epoch = ep
-                best_regions = codes
-            }
-        }
-        END {
-            if (best_epoch < 0) exit 1
-            printf "%d\n%s\n", best_epoch, best_regions
-        }
-    ' "$@" 2>/dev/null) || return 1
-    REGIONS_EPOCH=$(printf '%s\n' "$_rpn_out" | sed -n '1p')
-    REGIONS_LIST=$(printf '%s\n' "$_rpn_out" | sed -n '2p')
-    case "$REGIONS_EPOCH" in ''|*[!0-9]*) return 1 ;; esac
-    [ -n "$REGIONS_LIST" ] || return 1
+    cli_load_notices || return 1
+    notices_parse_available_regions -1 -1 "$@" || return 1
+    REGIONS_EPOCH=$NOTICE_REGIONS_EPOCH
+    REGIONS_LIST=$NOTICE_REGIONS_LIST
     return 0
 }
 
@@ -4862,10 +4878,8 @@ do_regions() {
     return 0
 }
 
-# Parses fresh NoticeConnectedServerRegion and NoticeTunnels from client logs,
-# bound to client_started ($1) and current wall time ($2). Notices preceding
-# the latest psiphon-run start marker or outside [client_started-2, now+300]
-# are ignored. A subsequent Tunnels count=0 clears server_region.
+# Parses fresh NoticeConnectedServerRegion and NoticeTunnels from client logs
+# via shared lib/notices.sh.
 notices_parse_connection() {
     NOTICE_SERVER_REGION=""
     NOTICE_ACTIVE_TUNNELS=""
@@ -4879,94 +4893,9 @@ notices_parse_connection() {
         if [ -n "$_npc_files" ]; then _npc_files="$_npc_files $CLIENT_LOG"; else _npc_files="$CLIENT_LOG"; fi
     fi
     [ -n "$_npc_files" ] || return 1
+    cli_load_notices || return 1
     # shellcheck disable=SC2086  # fixed list of local log paths
-    _npc_out=$(LC_ALL=C awk -v min_ep="$((_npc_started - 2))" -v max_ep="$((_npc_now + 300))" '
-        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
-            if (m <= 2) y = y - 1
-            era = int((y >= 0 ? y : y - 399) / 400)
-            yoe = y - era * 400
-            if (m > 2) m = m - 3
-            else m = m + 9
-            doy = int((153 * m + 2) / 5) + d - 1
-            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
-            return era * 146097 + doe - 719468
-        }
-        function iso_epoch(ts,    y, mo, d, h, mi, se) {
-            if (length(ts) < 19) return -1
-            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
-            y = substr(ts, 1, 4) + 0
-            mo = substr(ts, 6, 2) + 0
-            d = substr(ts, 9, 2) + 0
-            h = substr(ts, 12, 2) + 0
-            mi = substr(ts, 15, 2) + 0
-            se = substr(ts, 18, 2) + 0
-            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
-            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
-        }
-        BEGIN {
-            sr = ""; sr_ep = -1; sr_seq = 0
-            tn = ""; tn_ep = -1; tn_seq = 0
-            seq = 0
-        }
-        {
-            seq++
-            if (index($0, "psiphon-run: starting ") > 0) {
-                sr = ""; sr_ep = -1; sr_seq = 0
-                tn = ""; tn_ep = -1; tn_seq = 0
-                next
-            }
-            is_sr = (index($0, "\"noticeType\":\"ConnectedServerRegion\"") > 0)
-            is_tn = (index($0, "\"noticeType\":\"Tunnels\"") > 0)
-            if (!is_sr && !is_tn) next
-            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
-            ts = substr($0, RSTART + 13, RLENGTH - 13)
-            ep = iso_epoch(ts)
-            if (ep < min_ep || ep > max_ep) next
-            if (is_sr) {
-                if (match($0, /"serverRegion":"[A-Z][A-Z]"/)) {
-                    val = substr($0, RSTART + 16, 2)
-                    if (ep >= sr_ep) {
-                        sr = val
-                        sr_ep = ep
-                        sr_seq = seq
-                    }
-                }
-            } else if (is_tn) {
-                if (match($0, /"count":[0-9]+/)) {
-                    val = substr($0, RSTART + 8, RLENGTH - 8)
-                    if (ep >= tn_ep) {
-                        tn = val
-                        tn_ep = ep
-                        tn_seq = seq
-                    }
-                    if (val == "0" && (ep > sr_ep || (ep == sr_ep && seq > sr_seq))) {
-                        sr = ""
-                        sr_ep = -1
-                        sr_seq = 0
-                    }
-                }
-            }
-        }
-        END {
-            if (tn == "0" && (tn_ep > sr_ep || (tn_ep == sr_ep && tn_seq > sr_seq))) {
-                sr = ""
-            }
-            if (sr == "" && tn == "") exit 1
-            printf "%s\n%s\n", sr, tn
-        }
-    ' $_npc_files 2>/dev/null) || return 1
-    _npc_sr=$(printf '%s\n' "$_npc_out" | sed -n '1p')
-    _npc_tn=$(printf '%s\n' "$_npc_out" | sed -n '2p')
-    case "$_npc_sr" in
-        [A-Z][A-Z]) NOTICE_SERVER_REGION=$_npc_sr ;;
-        *) NOTICE_SERVER_REGION="" ;;
-    esac
-    if is_canonical_uint "$_npc_tn"; then
-        NOTICE_ACTIVE_TUNNELS=$_npc_tn
-    else
-        NOTICE_ACTIVE_TUNNELS=""
-    fi
-    return 0
+    notices_parse_connection_logs "$((_npc_started - 2))" "$((_npc_now + 300))" $_npc_files
 }
 
 do_report() {

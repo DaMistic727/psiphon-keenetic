@@ -57,6 +57,7 @@ WATCHDOG_ENABLED="1"
 WATCHDOG_MODE="daemon"
 WATCHDOG_PROFILE="lite"
 CHECK_INTERVAL_SEC="300"
+STABLE_CHECK_INTERVAL_SEC="0"
 RETRY_INTERVAL_SEC="60"
 STARTUP_GRACE_SEC="90"
 DENY_REGIONS="RU BY IR SY CU KP CN VE"
@@ -80,11 +81,16 @@ DS_NEXT_RUN=0
 DS_LAST_DELAY_SEC=0
 DS_LAST_CORE_EXIT=0
 DS_LAST_ROTATION_PERFORMED=0
+DS_UPSTREAM_STREAK=0
+DS_OK_STREAK=0
+DS_OK_GEN=0
 DS_UPDATED=0
 
 CORE_STATE_NAME=""
 CORE_ROTATION_PERFORMED=0
+CORE_ROTATION_COUNT=0
 CORE_ROTATION_SUPPRESSED=0
+CORE_GENERATION=""
 
 usage() {
     echo "usage: psiphon-watchdogd [--once]" >&2
@@ -119,6 +125,7 @@ load_settings() {
     WATCHDOG_MODE="daemon"
     WATCHDOG_PROFILE="lite"
     CHECK_INTERVAL_SEC="300"
+    STABLE_CHECK_INTERVAL_SEC="0"
     RETRY_INTERVAL_SEC="60"
     STARTUP_GRACE_SEC="90"
     DENY_REGIONS="RU BY IR SY CU KP CN VE"
@@ -159,6 +166,7 @@ load_settings() {
             WATCHDOG_MODE) WATCHDOG_MODE="$_ls_val" ;;
             WATCHDOG_PROFILE) WATCHDOG_PROFILE="$_ls_val" ;;
             CHECK_INTERVAL_SEC) CHECK_INTERVAL_SEC="$_ls_val" ;;
+            STABLE_CHECK_INTERVAL_SEC) STABLE_CHECK_INTERVAL_SEC="$_ls_val" ;;
             RETRY_INTERVAL_SEC) RETRY_INTERVAL_SEC="$_ls_val" ;;
             STARTUP_GRACE_SEC) STARTUP_GRACE_SEC="$_ls_val" ;;
             DENY_REGIONS) DENY_REGIONS="$_ls_val" ;;
@@ -180,6 +188,7 @@ load_settings() {
 
 normalize_settings() {
     valid_positive "$CHECK_INTERVAL_SEC" || CHECK_INTERVAL_SEC="300"
+    valid_range "$STABLE_CHECK_INTERVAL_SEC" 0 86400 || STABLE_CHECK_INTERVAL_SEC="0"
     valid_positive "$RETRY_INTERVAL_SEC" || RETRY_INTERVAL_SEC="60"
     valid_range "$STARTUP_GRACE_SEC" 1 3600 || STARTUP_GRACE_SEC="90"
     valid_range "$MAX_ROTATIONS_PER_HOUR" 0 100 || MAX_ROTATIONS_PER_HOUR="6"
@@ -357,6 +366,9 @@ load_daemon_state() {
     DS_LAST_DELAY_SEC=0
     DS_LAST_CORE_EXIT=0
     DS_LAST_ROTATION_PERFORMED=0
+    DS_UPSTREAM_STREAK=0
+    DS_OK_STREAK=0
+    DS_OK_GEN=0
     DS_UPDATED=0
     [ -r "$DAEMON_STATE" ] || return 0
     _lds_line=""
@@ -379,6 +391,9 @@ load_daemon_state() {
             last_delay_sec) DS_LAST_DELAY_SEC=$_lds_val ;;
             last_core_exit) DS_LAST_CORE_EXIT=$_lds_val ;;
             last_rotation_performed) DS_LAST_ROTATION_PERFORMED=$_lds_val ;;
+            upstream_streak) DS_UPSTREAM_STREAK=$_lds_val ;;
+            ok_streak) DS_OK_STREAK=$_lds_val ;;
+            ok_gen) DS_OK_GEN=$_lds_val ;;
             updated) DS_UPDATED=$_lds_val ;;
             *) ;;
         esac
@@ -401,6 +416,9 @@ write_daemon_state() {
         printf 'last_delay_sec=%s\n' "$DS_LAST_DELAY_SEC"
         printf 'last_core_exit=%s\n' "$DS_LAST_CORE_EXIT"
         printf 'last_rotation_performed=%s\n' "$DS_LAST_ROTATION_PERFORMED"
+        printf 'upstream_streak=%s\n' "$DS_UPSTREAM_STREAK"
+        printf 'ok_streak=%s\n' "$DS_OK_STREAK"
+        printf 'ok_gen=%s\n' "$DS_OK_GEN"
         printf 'updated=%s\n' "$DS_UPDATED"
     } > "$_wst_tmp" 2>/dev/null || {
         rm -f "$_wst_tmp"
@@ -416,7 +434,9 @@ write_daemon_state() {
 load_core_state() {
     CORE_STATE_NAME=""
     CORE_ROTATION_PERFORMED=0
+    CORE_ROTATION_COUNT=0
     CORE_ROTATION_SUPPRESSED=0
+    CORE_GENERATION=""
     [ -r "$CORE_STATE" ] || return 0
     _lcs_line=""
     while IFS= read -r _lcs_line || [ -n "$_lcs_line" ]; do
@@ -438,11 +458,21 @@ load_core_state() {
         esac
         case "$_lcs_key" in
             state) CORE_STATE_NAME="$_lcs_val" ;;
+            generation)
+                if valid_uint "$_lcs_val"; then
+                    CORE_GENERATION="$_lcs_val"
+                fi
+                ;;
             rotation_performed)
                 if [ "$_lcs_val" = "1" ]; then
                     CORE_ROTATION_PERFORMED=1
                 else
                     CORE_ROTATION_PERFORMED=0
+                fi
+                ;;
+            rotation_count)
+                if valid_uint "$_lcs_val"; then
+                    CORE_ROTATION_COUNT="$_lcs_val"
                 fi
                 ;;
             rotation_suppressed)
@@ -455,6 +485,9 @@ load_core_state() {
             *) ;;
         esac
     done < "$CORE_STATE"
+    if [ "$CORE_ROTATION_PERFORMED" = 1 ] && [ "$CORE_ROTATION_COUNT" -lt 1 ] 2>/dev/null; then
+        CORE_ROTATION_COUNT=1
+    fi
     return 0
 }
 
@@ -587,7 +620,9 @@ run_core() {
         return 1
     fi
     if [ "$POLICY_ALLOWED" = 1 ]; then
-        "$WATCHDOG" &
+        _rc_budget=$((MAX_ROTATIONS_PER_HOUR - DS_HOUR_ROTATIONS))
+        [ "$_rc_budget" -ge 0 ] 2>/dev/null || _rc_budget=0
+        PSIPHON_ROTATION_BUDGET="$_rc_budget" "$WATCHDOG" &
     else
         "$WATCHDOG" --no-rotate &
     fi
@@ -632,6 +667,9 @@ normalize_schedule_clock() {
         DS_NEXT_RUN=0
         DS_HOUR_START=0
         DS_HOUR_ROTATIONS=0
+        DS_UPSTREAM_STREAK=0
+        DS_OK_STREAK=0
+        DS_OK_GEN=0
     fi
     return 0
 }
@@ -677,6 +715,9 @@ run_iteration() {
         DS_NEXT_RUN=0
         DS_HOUR_START=0
         DS_HOUR_ROTATIONS=0
+        DS_UPSTREAM_STREAK=0
+        DS_OK_STREAK=0
+        DS_OK_GEN=0
     fi
     if [ "$CORE_RC" -eq 75 ] || [ "$CORE_RC" -lt 0 ] || [ "$CORE_RC" -gt 4 ]; then
         # Lock busy / signal / killed: never post-process stale core state.
@@ -691,16 +732,32 @@ run_iteration() {
         load_core_state
         _ri_rot=$CORE_ROTATION_PERFORMED
         if [ "$_ri_rot" = 1 ]; then
-            DS_HOUR_ROTATIONS=$((DS_HOUR_ROTATIONS + 1))
+            DS_HOUR_ROTATIONS=$((DS_HOUR_ROTATIONS + CORE_ROTATION_COUNT))
         fi
 
         case "$CORE_STATE_NAME" in
             OK)
                 DS_BACKOFF_STAGE=0
                 DS_BACKOFF_UNTIL=0
-                _ri_delay=$CHECK_INTERVAL_SEC
+                DS_UPSTREAM_STREAK=0
+                _ri_gen=${CORE_GENERATION:-0}
+                if [ "$_ri_rot" = 0 ] && [ "$_ri_gen" = "$DS_OK_GEN" ] && [ "$DS_OK_STREAK" -gt 0 ]; then
+                    DS_OK_STREAK=$((DS_OK_STREAK + 1))
+                else
+                    DS_OK_GEN=$_ri_gen
+                    DS_OK_STREAK=1
+                fi
+                if [ "$STABLE_CHECK_INTERVAL_SEC" -gt "$CHECK_INTERVAL_SEC" ] && \
+                   [ "$DS_OK_STREAK" -ge 6 ]; then
+                    _ri_delay=$STABLE_CHECK_INTERVAL_SEC
+                else
+                    _ri_delay=$CHECK_INTERVAL_SEC
+                fi
                 ;;
             BACKOFF)
+                DS_UPSTREAM_STREAK=0
+                DS_OK_STREAK=0
+                DS_OK_GEN=0
                 if [ "$_ri_rot" = 1 ]; then
                     DS_BACKOFF_STAGE=$((DS_BACKOFF_STAGE + 1))
                     if [ "$DS_BACKOFF_STAGE" -gt 5 ]; then
@@ -731,10 +788,35 @@ run_iteration() {
                     fi
                 fi
                 ;;
-            UPSTREAM_DOWN|LOCAL_ERROR|STARTING)
+            UPSTREAM_DOWN)
+                DS_OK_STREAK=0
+                DS_OK_GEN=0
+                DS_UPSTREAM_STREAK=$((DS_UPSTREAM_STREAK + 1))
+                case "$DS_UPSTREAM_STREAK" in
+                    1)
+                        _ri_delay=$RETRY_INTERVAL_SEC
+                        ;;
+                    2)
+                        _ri_delay=$((RETRY_INTERVAL_SEC * 2))
+                        if [ "$_ri_delay" -gt "$CHECK_INTERVAL_SEC" ]; then
+                            _ri_delay=$CHECK_INTERVAL_SEC
+                        fi
+                        ;;
+                    *)
+                        _ri_delay=$CHECK_INTERVAL_SEC
+                        ;;
+                esac
+                ;;
+            LOCAL_ERROR|STARTING)
+                DS_UPSTREAM_STREAK=0
+                DS_OK_STREAK=0
+                DS_OK_GEN=0
                 _ri_delay=$RETRY_INTERVAL_SEC
                 ;;
             *)
+                DS_UPSTREAM_STREAK=0
+                DS_OK_STREAK=0
+                DS_OK_GEN=0
                 _ri_delay=$RETRY_INTERVAL_SEC
                 ;;
         esac

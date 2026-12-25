@@ -20,6 +20,7 @@ SEEK_GL_RU="0"
 CHECK_CAPTCHA="0"
 CHECK_COMMENTS="0"
 COMMENTS_ROTATE="0"
+STALLED_CHECK="1"
 TIMEOUT="20"
 
 while [ "$#" -gt 0 ]; do
@@ -45,6 +46,9 @@ while [ "$#" -gt 0 ]; do
         --comments-rotate)
             [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-comments-rotate\n'; exit 5; }
             COMMENTS_ROTATE=$2; shift 2 ;;
+        --stalled-check)
+            [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-stalled-check\n'; exit 5; }
+            STALLED_CHECK=$2; shift 2 ;;
         --timeout)
             [ "$#" -ge 2 ] || { printf 'verdict=local-error detail=missing-timeout\n'; exit 5; }
             TIMEOUT=$2; shift 2 ;;
@@ -121,6 +125,10 @@ if is_local_curl_rc "$YT_RC"; then
 fi
 
 if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
+    if [ "$STALLED_CHECK" != "1" ]; then
+        printf 'verdict=inconclusive detail=curl-rc-%s\n' "$YT_RC"
+        exit 2
+    fi
     # Distinguish stalled tunnel (live backup probe passes while YouTube drops
     # twice) from a dead tunnel or external outage.
     _bk_code="$(curl -q -sS --connect-timeout 5 --max-time 10 \
@@ -163,18 +171,18 @@ esac
 
 if [ "$SEEK_GL_RU" = "1" ]; then
     if [ "$YT_GL" != "RU" ]; then
-        printf 'verdict=not-gl-ru detail=gl-%s\n' "$YT_GL"
+        printf 'verdict=not-gl-ru detail=gl-%s gl=%s\n' "$YT_GL" "$YT_GL"
         exit 1
     fi
 else
     if in_deny "$YT_GL"; then
-        printf 'verdict=google-denied detail=gl-%s\n' "$YT_GL"
+        printf 'verdict=google-denied detail=denied-%s gl=%s\n' "$YT_GL" "$YT_GL"
         exit 4
     fi
     case "$SERVER_REGION" in
         [A-Z][A-Z])
             if [ "$YT_GL" != "$SERVER_REGION" ]; then
-                printf 'verdict=country-mismatch detail=sr-%s-gl-%s\n' "$SERVER_REGION" "$YT_GL"
+                printf 'verdict=country-mismatch detail=sr-%s-gl-%s gl=%s\n' "$SERVER_REGION" "$YT_GL" "$YT_GL"
                 exit 1
             fi ;;
     esac
@@ -258,11 +266,11 @@ if [ "$CHECK_COMMENTS" = "1" ]; then
                 printf 'verdict=youtube-comments-sorry detail=http-403\n'
                 exit 3
             fi
-            printf 'verdict=ok-comments-warn detail=gl-%s-comments-403\n' "$YT_GL"
+            printf 'verdict=ok-comments-warn detail=gl-%s-comments-403 gl=%s\n' "$YT_GL" "$YT_GL"
             exit 0
         fi
     fi
 fi
 
-printf 'verdict=ok detail=gl-%s\n' "$YT_GL"
+printf 'verdict=ok detail=gl-%s gl=%s\n' "$YT_GL" "$YT_GL"
 exit 0

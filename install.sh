@@ -4491,6 +4491,12 @@ _activate_failed() {
             _rb_ok=0
         fi
     fi
+    if [ "$_rb_ok" = 1 ] && [ -n "${WAS_RUNNING_INSTANCES:-}" ]; then
+        for _rb_inst in $WAS_RUNNING_INSTANCES; do
+            PSIPHON_INSTANCE="$_rb_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                "$INIT_DEST" start </dev/null >/dev/null 2>&1 || _rb_ok=0
+        done
+    fi
     if [ -n "$STAGE_DIR" ]; then
         rm -rf "$STAGE_DIR" 2>/dev/null || true
         STAGE_DIR=""
@@ -4514,11 +4520,25 @@ _activate_failed() {
     exit 1
 }
 
+WAS_RUNNING_INSTANCES=""
 if [ -x "$INIT_DEST" ] && pid_record_read "$SUP_PID_FILE" && \
    cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
     WAS_RUNNING=1
 else
     WAS_RUNNING=0
+fi
+if [ -d "$ROOT/tmp/psiphon/instances" ]; then
+    for _wri_dir in "$ROOT/tmp/psiphon/instances"/*; do
+        [ -d "$_wri_dir" ] || continue
+        _wri_name=${_wri_dir##*/}
+        case "$_wri_name" in
+            default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) continue ;;
+        esac
+        if pid_record_read "$_wri_dir/run/supervisor.pid" && \
+           cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+            WAS_RUNNING_INSTANCES="$WAS_RUNNING_INSTANCES $_wri_name"
+        fi
+    done
 fi
 
 if [ -n "$OLD_VER" ]; then
@@ -4734,7 +4754,7 @@ fi
 if [ ! -x "$INIT_DEST" ]; then
     _activate_failed "installed init script is missing or not executable: $INIT_DEST"
 fi
-if ! PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
+if ! PSIPHON_INSTANCE=default PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
     _activate_failed "service failed to start with psiphon-keenetic $TARGET_VERSION"
 fi
 if ! verify_service; then
@@ -4743,7 +4763,7 @@ fi
 if [ "$SHOULD_START" != 1 ]; then
     # The service was stopped before the update. It was started briefly only
     # to verify the new version; return it to the original stopped state.
-    "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+    PSIPHON_INSTANCE=default "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
     if pid_record_read "$SUP_PID_FILE" && \
        cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
         stop_tracked_pid_minimal "$SUP_PID_FILE" "psiphon-supervisor" ""
@@ -4752,6 +4772,12 @@ if [ "$SHOULD_START" != 1 ]; then
         stop_tracked_pid_minimal "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
     fi
 fi
+for _act_inst in $WAS_RUNNING_INSTANCES; do
+    if ! PSIPHON_INSTANCE="$_act_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+         "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
+        _activate_failed "instance $_act_inst failed to restart with psiphon-keenetic $TARGET_VERSION"
+    fi
+done
 
 TXN_PHASE="committed"
 write_transaction || _activate_failed "cannot commit update transaction"

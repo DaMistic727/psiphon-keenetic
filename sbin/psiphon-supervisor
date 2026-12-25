@@ -16,11 +16,34 @@ ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 CR="$(printf '\r')"
 
-SETTINGS="$PREFIX/etc/psiphon/settings.conf"
-RUN_DIR="$ROOT/tmp/psiphon/run"
-LOG_DIR="$ROOT/tmp/psiphon/log"
+INSTANCE="${PSIPHON_INSTANCE:-default}"
+[ -n "$INSTANCE" ] || INSTANCE="default"
+case "$INSTANCE" in
+    default) ;;
+    all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*)
+        printf 'psiphon-supervisor: invalid PSIPHON_INSTANCE: %s\n' "$INSTANCE" >&2
+        exit 2 ;;
+    *)
+        [ "${#INSTANCE}" -le 24 ] || {
+            printf 'psiphon-supervisor: invalid PSIPHON_INSTANCE (too long): %s\n' "$INSTANCE" >&2
+            exit 2
+        } ;;
+esac
+PSIPHON_INSTANCE="$INSTANCE"
+export PSIPHON_INSTANCE
+
 RUN_CMD="$PREFIX/sbin/psiphon-run"
-DATA_DIR="$PREFIX/var/lib/psiphon/data"
+if [ "$INSTANCE" = "default" ]; then
+    SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    RUN_DIR="$ROOT/tmp/psiphon/run"
+    LOG_DIR="$ROOT/tmp/psiphon/log"
+    DATA_DIR="$PREFIX/var/lib/psiphon/data"
+else
+    SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    RUN_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/run"
+    LOG_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/log"
+    DATA_DIR="$PREFIX/var/lib/psiphon/instances/$INSTANCE/data"
+fi
 SUPERVISOR_SELF_PID="$$"
 
 REAL_PREFIX="$PREFIX"

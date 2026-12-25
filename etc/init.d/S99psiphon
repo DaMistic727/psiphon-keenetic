@@ -22,13 +22,50 @@ export PATH
 
 CR="$(printf '\r')"
 
+INIT_ALL_INSTANCES=0
+if [ -z "${PSIPHON_INSTANCE:-}" ]; then
+    INSTANCE="default"
+    INIT_ALL_INSTANCES=1
+else
+    INSTANCE="$PSIPHON_INSTANCE"
+fi
+case "$INSTANCE" in
+    default) ;;
+    all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*)
+        echo "psiphon: invalid PSIPHON_INSTANCE: $INSTANCE" >&2
+        exit 2 ;;
+    *)
+        [ "${#INSTANCE}" -le 24 ] || {
+            echo "psiphon: invalid PSIPHON_INSTANCE (too long): $INSTANCE" >&2
+            exit 2
+        } ;;
+esac
+PSIPHON_INSTANCE="$INSTANCE"
+export PSIPHON_INSTANCE
+
 REAL_PREFIX="$PREFIX"
 if [ -d "$PREFIX" ]; then
     _init_real="$(CDPATH='' cd -P "$PREFIX" 2>/dev/null && pwd)" || _init_real=""
     [ -n "$_init_real" ] && REAL_PREFIX="$_init_real"
 fi
 
-OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+if [ "$INSTANCE" = "default" ]; then
+    INST_TMP="$ROOT/tmp/psiphon"
+    OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+    SETTINGS_DIR="$PREFIX/etc/psiphon"
+    SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
+    DATA_DIR="$PREFIX/var/lib/psiphon/data"
+else
+    INST_TMP="$ROOT/tmp/psiphon/instances/$INSTANCE"
+    mkdir -p "$INST_TMP" 2>/dev/null || true
+    chmod 700 "$INST_TMP" 2>/dev/null || true
+    OPS_LOCK="$INST_TMP/ops.lock"
+    SETTINGS_DIR="$PREFIX/etc/psiphon/instances/$INSTANCE"
+    SETTINGS="$SETTINGS_DIR/settings.conf"
+    CONFIG_FILE="$SETTINGS_DIR/psiphon.config"
+    DATA_DIR="$PREFIX/var/lib/psiphon/instances/$INSTANCE/data"
+fi
 OPS_LOCK_OWNED=0
 OPS_LOCK_TOKEN=""
 PSIPHON_LOCK_LABEL="${PSIPHON_LOCK_LABEL:-psiphon}"
@@ -39,8 +76,8 @@ if [ -n "${PSIPHON_LOCK_HELD:-}" ] && [ "${PSIPHON_LOCK_HELD:-0}" != "0" ] && \
     INIT_LOCK_PREHELD=1
 fi
 
-RUN_DIR="$ROOT/tmp/psiphon/run"
-LOG_DIR="$ROOT/tmp/psiphon/log"
+RUN_DIR="$INST_TMP/run"
+LOG_DIR="$INST_TMP/log"
 LIB_DIR="$PREFIX/lib/psiphon"
 CURRENT_FILE="$LIB_DIR/current"
 TRANSACTION_FILE="$LIB_DIR/.transaction"
@@ -49,14 +86,10 @@ BIN_DIR="$PREFIX/bin"
 SBIN_DIR="$PREFIX/sbin"
 INIT_DEST="$PREFIX/etc/init.d/S99psiphon"
 TEMPLATE_LINK="$PREFIX/etc/psiphon/psiphon.config.in"
-SETTINGS_DIR="$PREFIX/etc/psiphon"
-CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
-DATA_DIR="$PREFIX/var/lib/psiphon/data"
 SUPERVISOR_BIN="$PREFIX/sbin/psiphon-supervisor"
 WATCHDOGD_BIN="$PREFIX/sbin/psiphon-watchdogd"
 RUN_CMD="$PREFIX/sbin/psiphon-run"
 CLIENT_BIN="$PREFIX/sbin/psiphon-tunnel-core"
-SETTINGS="$PREFIX/etc/psiphon/settings.conf"
 TEMPLATE="$PREFIX/etc/psiphon/psiphon.config.in"
 
 SUP_PID_FILE="$RUN_DIR/supervisor.pid"
@@ -863,14 +896,44 @@ function is_shell(t) {
     done | sort -u
 }
 
+collect_other_instance_pids() {
+    _coi_pids=""
+    if [ "$INSTANCE" != "default" ]; then
+        for _coi_pf in "$ROOT/tmp/psiphon/run/supervisor.pid" \
+                       "$ROOT/tmp/psiphon/run/client.pid" \
+                       "$ROOT/tmp/psiphon/run/watchdogd.pid"; do
+            if pid_record_read "$_coi_pf"; then
+                _coi_pids="$_coi_pids $REC_PID"
+            fi
+        done
+    fi
+    if [ -d "$ROOT/tmp/psiphon/instances" ]; then
+        for _coi_dir in "$ROOT/tmp/psiphon/instances"/*; do
+            [ -d "$_coi_dir" ] || continue
+            _coi_name=${_coi_dir##*/}
+            [ "$_coi_name" = "$INSTANCE" ] && continue
+            for _coi_pf in "$_coi_dir/run/supervisor.pid" \
+                           "$_coi_dir/run/client.pid" \
+                           "$_coi_dir/run/watchdogd.pid"; do
+                if pid_record_read "$_coi_pf"; then
+                    _coi_pids="$_coi_pids $REC_PID"
+                fi
+            done
+        done
+    fi
+    printf '%s\n' "$_coi_pids"
+}
+
 stop_orphans() {
     _so_exclude=""
     if watchdogd_live_pid; then
         _so_exclude=$WD_PID
     fi
+    _so_other=" $(collect_other_instance_pids) "
     _so_pids=""
     for _so_pid in $(collect_project_pids); do
         [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
+        case "$_so_other" in *" $_so_pid "*) continue ;; esac
         _so_pids="$_so_pids $_so_pid"
     done
     [ -n "$_so_pids" ] || return 0
@@ -883,9 +946,11 @@ stop_orphans() {
         sleep 1 &
         wait $! 2>/dev/null || true
         _so_i=$((_so_i + 1))
+        _so_other=" $(collect_other_instance_pids) "
         _so_pids=""
         for _so_pid in $(collect_project_pids); do
             [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
+            case "$_so_other" in *" $_so_pid "*) continue ;; esac
             _so_pids="$_so_pids $_so_pid"
         done
         [ -n "$_so_pids" ] || return 0
@@ -1402,7 +1467,7 @@ init_restore_backup_for_target() {
 }
 
 init_recover_transaction() {
-    if [ "$INIT_LOCK_PREHELD" = "1" ]; then
+    if [ "$INIT_LOCK_PREHELD" = "1" ] || [ "$INSTANCE" != "default" ] || [ "${PSIPHON_SKIP_RECOVERY:-0}" = "1" ]; then
         return 0
     fi
     if [ ! -f "$TRANSACTION_FILE" ]; then
@@ -1554,12 +1619,57 @@ case "${1:-}" in
         ;;
 esac
 
+init_start_named_instances() {
+    [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
+    [ -d "$PREFIX/etc/psiphon/instances" ] || return 0
+    for _isni_dir in "$PREFIX/etc/psiphon/instances"/*; do
+        [ -d "$_isni_dir" ] && [ -r "$_isni_dir/settings.conf" ] || continue
+        _isni_name=${_isni_dir##*/}
+        case "$_isni_name" in
+            default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) continue ;;
+        esac
+        if [ "${PSIPHON_MANUAL_START:-0}" != "1" ] && [ "${0##*/}" = "rc.unslung" ]; then
+            _isni_auto=$(SETTINGS="$_isni_dir/settings.conf" init_autostart_enabled)
+            [ "$_isni_auto" = "0" ] && continue
+        fi
+        PSIPHON_INSTANCE="$_isni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" start || true
+    done
+    return 0
+}
+
+init_stop_named_instances() {
+    [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
+    _istni_seen=""
+    for _istni_base in "$PREFIX/etc/psiphon/instances" "$ROOT/tmp/psiphon/instances"; do
+        [ -d "$_istni_base" ] || continue
+        for _istni_dir in "$_istni_base"/*; do
+            [ -d "$_istni_dir" ] || continue
+            _istni_name=${_istni_dir##*/}
+            case "$_istni_name" in
+                default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) continue ;;
+            esac
+            case " $_istni_seen " in *" $_istni_name "*) continue ;; esac
+            _istni_seen="$_istni_seen $_istni_name"
+            PSIPHON_INSTANCE="$_istni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" stop || true
+        done
+    done
+    return 0
+}
+
 case "${1:-}" in
-    start) do_start ;;
-    stop) do_stop ;;
-    restart)
+    start)
+        do_start || exit $?
+        init_start_named_instances
+        ;;
+    stop)
+        init_stop_named_instances
         do_stop
-        do_start
+        ;;
+    restart)
+        init_stop_named_instances
+        do_stop
+        do_start || exit $?
+        init_start_named_instances
         ;;
     status) do_status ;;
     watchdog-start) do_watchdog_start ;;

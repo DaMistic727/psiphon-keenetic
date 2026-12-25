@@ -30,37 +30,64 @@ RELEASE_BASE_URL="${RELEASE_BASE_URL%/}"
 CR="$(printf '\r')"
 
 INIT_SCRIPT="$PREFIX/etc/init.d/S99psiphon"
-SETTINGS="$PREFIX/etc/psiphon/settings.conf"
 TEMPLATE_LINK="$PREFIX/etc/psiphon/psiphon.config.in"
-CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
 LIB_DIR="$PREFIX/lib/psiphon"
 CURRENT_FILE="$LIB_DIR/current"
-DATA_DIR="$PREFIX/var/lib/psiphon/data"
 SUPERVISOR_SELF="$PREFIX/sbin/psiphon-supervisor"
 WATCHDOG_CORE="$PREFIX/sbin/psiphon-watchdog"
 WATCHDOGD_BIN="$PREFIX/sbin/psiphon-watchdogd"
 CLIENT_BINARY="$PREFIX/sbin/psiphon-tunnel-core"
 RUN_CMD="$PREFIX/sbin/psiphon-run"
-
-RUN_DIR="$ROOT/tmp/psiphon/run"
-STATE_DIR="$ROOT/tmp/psiphon/state"
-LOG_DIR="$ROOT/tmp/psiphon/log"
-SUP_PID_FILE="$RUN_DIR/supervisor.pid"
-CLIENT_PID_FILE="$RUN_DIR/client.pid"
-GEN_FILE="$RUN_DIR/generation"
-STATE_FILE="$RUN_DIR/supervisor.state"
-ROTATE_REQ="$RUN_DIR/rotate.request"
-WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
-WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
 WATCHDOGD_PATTERN="$PREFIX/sbin/psiphon-watchdogd"
-CORE_STATE_FILE="$STATE_DIR/watchdog.state"
-WD_STATE_FILE="$STATE_DIR/watchdogd.state"
-REGION_STATE_FILE="$STATE_DIR/region.state"
-CLIENT_LOG="$LOG_DIR/client.log"
-SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
-WATCHDOG_LOG="$LOG_DIR/watchdog.log"
 NET_TCP_FILE="${PSIPHON_NET_TCP_FILE:-/proc/net/tcp}"
 NET_TCP6_FILE="${PSIPHON_NET_TCP6_FILE:-/proc/net/tcp6}"
+
+INSTANCE="default"
+cli_valid_instance_name() {
+    case "${1:-}" in
+        default) return 0 ;;
+        ''|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) return 1 ;;
+    esac
+    [ "${#1}" -le 24 ]
+}
+
+cli_apply_instance_paths() {
+    INSTANCE=${1:-default}
+    [ -n "$INSTANCE" ] || INSTANCE="default"
+    PSIPHON_INSTANCE="$INSTANCE"
+    export PSIPHON_INSTANCE
+    if [ "$INSTANCE" = "default" ]; then
+        SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+        CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
+        DATA_DIR="$PREFIX/var/lib/psiphon/data"
+        INST_TMP="$ROOT/tmp/psiphon"
+        OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+    else
+        SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+        CONFIG_FILE="$PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config"
+        DATA_DIR="$PREFIX/var/lib/psiphon/instances/$INSTANCE/data"
+        INST_TMP="$ROOT/tmp/psiphon/instances/$INSTANCE"
+        OPS_LOCK="$INST_TMP/ops.lock"
+    fi
+    RUN_DIR="$INST_TMP/run"
+    STATE_DIR="$INST_TMP/state"
+    LOG_DIR="$INST_TMP/log"
+    SUP_PID_FILE="$RUN_DIR/supervisor.pid"
+    CLIENT_PID_FILE="$RUN_DIR/client.pid"
+    GEN_FILE="$RUN_DIR/generation"
+    STATE_FILE="$RUN_DIR/supervisor.state"
+    ROTATE_REQ="$RUN_DIR/rotate.request"
+    WATCHDOGD_PID_FILE="$RUN_DIR/watchdogd.pid"
+    WATCHDOGD_LOCK_DIR="$RUN_DIR/watchdog.lock"
+    CORE_STATE_FILE="$STATE_DIR/watchdog.state"
+    WD_STATE_FILE="$STATE_DIR/watchdogd.state"
+    REGION_STATE_FILE="$STATE_DIR/region.state"
+    CLIENT_LOG="$LOG_DIR/client.log"
+    SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
+    WATCHDOG_LOG="$LOG_DIR/watchdog.log"
+}
+
+cli_apply_instance_paths "${PSIPHON_INSTANCE:-default}"
 
 CLI_INSTALLED_VER=""
 DOC_FAIL=0
@@ -129,7 +156,6 @@ if [ -d "$PREFIX" ]; then
     [ -n "$_cli_real" ] && REAL_PREFIX="$_cli_real"
 fi
 
-OPS_LOCK="$TMPBASE/psiphon.ops.lock"
 OPS_LOCK_OWNED=0
 OPS_LOCK_TOKEN=""
 PSIPHON_LOCK_LABEL="${PSIPHON_LOCK_LABEL:-psiphon}"
@@ -144,7 +170,7 @@ WATCHDOG_CORE_ROT_SUPPRESSED="0"
 WATCHDOG_CORE_ROT_AT="0"
 
 usage() {
-    echo "usage: psiphon {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate] [--service generic|youtube|gemini|aistudio|custom|all]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|pool [show|<CC...>|clear]|doctor|config|autostart|export|regions|report|speedtest [--size 1..32] [--parallel 1..4] [--json]|menu}"
+    echo "usage: psiphon [-i|--instance NAME] {start|stop|restart|status [--json|--kv] [--strict]|rotate|logs [n]|check [--rotate] [--service generic|youtube|gemini|aistudio|custom|all]|watchdog [status|on|off|once]|version|wait [--timeout SEC] [--interval SEC] [SECONDS]|rollback|update [--check] [--force] [--version X]|uninstall|remove [--yes] [--keep-config]|region <CC|auto>|pool [show|<CC...>|clear]|instance <list|status|create|delete>|doctor|config|autostart|export|regions|report|speedtest [--size 1..32] [--parallel 1..4] [--json]|menu}"
 }
 
 read_pid() {
@@ -1570,6 +1596,7 @@ print_status_kv() {
     _pskv_bool() { if [ "$1" = 1 ]; then printf '1'; else printf '0'; fi; }
     _pskv_port=""
     if valid_port_value "$SOCKS_PORT"; then _pskv_port=$SOCKS_PORT; fi
+    kv_emit instance "$INSTANCE"
     kv_emit state "$STATUS_STATE"
     kv_emit strict_ok "$([ "$STATUS_STATE" = CONNECTED ] && printf 1 || printf 0)"
     kv_emit service.running "$(_pskv_bool "$STATUS_SERVICE_RUNNING")"
@@ -1660,6 +1687,7 @@ print_status_json() {
 
     printf '{\n'
     printf '  "schema_version": 1,\n'
+    printf '  "instance": '; json_string "$INSTANCE"; printf ',\n'
     printf '  "state": '; json_string "$STATUS_STATE"; printf ',\n'
     printf '  "strict_ok": %s,\n' "$([ "$STATUS_STATE" = "CONNECTED" ] && printf true || printf false)"
     printf '  "service": {"running": %s, "pid": %s, "state": %s, "uptime_sec": %s, "restarts": %s, "last_exit": %s, "backoff_sec": %s},\n' \
@@ -4338,6 +4366,19 @@ do_rollback() {
        cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
         _rb_was_running=1
     fi
+    _rb_running_insts=""
+    if [ -d "$ROOT/tmp/psiphon/instances" ]; then
+        for _rbi_dir in "$ROOT/tmp/psiphon/instances"/*; do
+            [ -d "$_rbi_dir" ] || continue
+            _rbi_name=${_rbi_dir##*/}
+            cli_valid_instance_name "$_rbi_name" || continue
+            [ "$_rbi_name" = "default" ] && continue
+            if pid_record_read "$_rbi_dir/run/supervisor.pid" && \
+               cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+                _rb_running_insts="$_rb_running_insts $_rbi_name"
+            fi
+        done
+    fi
     CLI_TXN_OP="rollback"
     CLI_TXN_PHASE="prepared"
     CLI_TXN_FROM="$_rb_from"
@@ -4352,6 +4393,11 @@ do_rollback() {
         echo "psiphon: cannot write rollback transaction in $LIB_DIR" >&2
         return 1
     }
+    for _rbi_name in $_rb_running_insts; do
+        if [ -x "$INIT_SCRIPT" ]; then
+            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+        fi
+    done
     cli_stop_service
     CLI_TXN_PHASE="activating"
     cli_write_transaction || {
@@ -4365,6 +4411,12 @@ do_rollback() {
     fi
     if [ "$_rb_ok" = 1 ] && [ "$_rb_was_running" = 1 ]; then
         cli_start_and_verify || _rb_ok=0
+    fi
+    if [ "$_rb_ok" = 1 ] && [ -n "$_rb_running_insts" ]; then
+        for _rbi_name in $_rb_running_insts; do
+            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || _rb_ok=0
+        done
     fi
     if [ "$_rb_ok" = 1 ]; then
         CLI_TXN_PHASE="committed"
@@ -4383,6 +4435,11 @@ do_rollback() {
         fi
         return 0
     fi
+    for _rbi_name in $_rb_running_insts; do
+        if [ -x "$INIT_SCRIPT" ]; then
+            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+        fi
+    done
     cli_stop_service
     _rb_restored=1
     cli_write_current "$_rb_from" || _rb_restored=0
@@ -4391,6 +4448,12 @@ do_rollback() {
     fi
     if [ "$_rb_restored" = 1 ] && [ "$_rb_was_running" = 1 ]; then
         cli_start_and_verify || _rb_restored=0
+    fi
+    if [ "$_rb_restored" = 1 ] && [ -n "$_rb_running_insts" ]; then
+        for _rbi_name in $_rb_running_insts; do
+            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || _rb_restored=0
+        done
     fi
     if [ "$_rb_restored" = 1 ]; then
         if ! cli_remove_transaction_file; then
@@ -5088,10 +5151,361 @@ do_speedtest() {
     return $?
 }
 
+cli_list_instances() {
+    printf 'default\n'
+    if [ -d "$PREFIX/etc/psiphon/instances" ]; then
+        for _cli_id in "$PREFIX/etc/psiphon/instances"/*; do
+            [ -d "$_cli_id" ] && [ -r "$_cli_id/settings.conf" ] || continue
+            _cli_in=${_cli_id##*/}
+            cli_valid_instance_name "$_cli_in" || continue
+            [ "$_cli_in" = "default" ] && continue
+            printf '%s\n' "$_cli_in"
+        done | sort
+    fi
+}
+
+cli_instance_settings_path() {
+    if [ "$1" = "default" ]; then
+        printf '%s\n' "$PREFIX/etc/psiphon/settings.conf"
+    else
+        printf '%s\n' "$PREFIX/etc/psiphon/instances/$1/settings.conf"
+    fi
+}
+
+cli_instance_setting_read() {
+    _cisr_f=$1
+    _cisr_k=$2
+    _cisr_def=${3:-}
+    [ -r "$_cisr_f" ] || { printf '%s\n' "$_cisr_def"; return 0; }
+    _cisr_val=$_cisr_def
+    while IFS= read -r _cisr_line || [ -n "$_cisr_line" ]; do
+        _cisr_line=${_cisr_line%"$CR"}
+        case "$_cisr_line" in
+            "$_cisr_k"=*)
+                _cisr_val=${_cisr_line#*=}
+                case "$_cisr_val" in
+                    \"*\") _cisr_val=${_cisr_val#\"}; _cisr_val=${_cisr_val%\"} ;;
+                    \'*\') _cisr_val=${_cisr_val#\'}; _cisr_val=${_cisr_val%\'} ;;
+                esac
+                ;;
+        esac
+    done < "$_cisr_f"
+    printf '%s\n' "$_cisr_val"
+}
+
+cli_port_used_by_instances() {
+    _cpui_port=$1
+    _cpui_skip=${2:-}
+    for _cpui_n in $(cli_list_instances); do
+        [ "$_cpui_n" = "$_cpui_skip" ] && continue
+        _cpui_sf=$(cli_instance_settings_path "$_cpui_n")
+        _cpui_sp=$(cli_instance_setting_read "$_cpui_sf" SOCKS_PORT 10810)
+        if [ "$_cpui_sp" = "$_cpui_port" ]; then
+            printf '%s:SOCKS_PORT\n' "$_cpui_n"
+            return 0
+        fi
+        _cpui_he=$(cli_instance_setting_read "$_cpui_sf" HTTP_ENABLED 0)
+        _cpui_hp=$(cli_instance_setting_read "$_cpui_sf" HTTP_PORT 8080)
+        if [ "$_cpui_he" = "1" ] && [ "$_cpui_hp" = "$_cpui_port" ]; then
+            printf '%s:HTTP_PORT\n' "$_cpui_n"
+            return 0
+        fi
+    done
+    return 1
+}
+
+do_instance() {
+    _di_sub=${1:-list}
+    [ "$#" -gt 0 ] && shift
+    case "$_di_sub" in
+        list|status)
+            _di_json=0
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --json) _di_json=1; shift ;;
+                    *) echo "psiphon: unknown instance $_di_sub option: $1" >&2; return 2 ;;
+                esac
+            done
+            if [ "$_di_json" = 1 ]; then
+                printf '{"instances":['
+                _di_first=1
+                for _di_n in $(cli_list_instances); do
+                    _di_sf=$(cli_instance_settings_path "$_di_n")
+                    _di_sp=$(cli_instance_setting_read "$_di_sf" SOCKS_PORT 10810)
+                    _di_he=$(cli_instance_setting_read "$_di_sf" HTTP_ENABLED 0)
+                    _di_hp=$(cli_instance_setting_read "$_di_sf" HTTP_PORT 8080)
+                    _di_pr=$(cli_instance_setting_read "$_di_sf" WATCHDOG_PROFILE lite)
+                    _di_rg=$(cli_instance_setting_read "$_di_sf" EGRESS_REGION "")
+                    _di_pl=$(cli_instance_setting_read "$_di_sf" REGION_POOL "")
+                    _di_gm=$(cli_instance_setting_read "$_di_sf" GOMEMLIMIT 64MiB)
+                    if [ "$_di_n" = "default" ]; then
+                        _di_run_dir="$ROOT/tmp/psiphon/run"
+                    else
+                        _di_run_dir="$ROOT/tmp/psiphon/instances/$_di_n/run"
+                    fi
+                    _di_running=false
+                    _di_pid="null"
+                    if pid_record_read "$_di_run_dir/supervisor.pid" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+                        _di_running=true
+                        _di_pid=$REC_PID
+                    fi
+                    [ "$_di_first" = 1 ] || printf ','
+                    _di_first=0
+                    printf '{"name":%s,"running":%s,"supervisor_pid":%s,"socks_port":%s,"http_enabled":%s,"http_port":%s,"profile":%s,"region":%s,"region_pool":%s,"gomemlimit":%s}' \
+                        "$(json_string "$_di_n")" "$_di_running" "$_di_pid" \
+                        "$(json_uint_or_null "$_di_sp")" \
+                        "$([ "$_di_he" = 1 ] && printf true || printf false)" \
+                        "$(json_uint_or_null "$_di_hp")" \
+                        "$(json_string "$_di_pr")" \
+                        "$(json_string "$_di_rg")" \
+                        "$(json_string "$_di_pl")" \
+                        "$(json_string "$_di_gm")"
+                done
+                printf ']}\n'
+                return 0
+            fi
+            printf '%-16s %-8s %-7s %-7s %-10s %s\n' "INSTANCE" "STATE" "SOCKS" "HTTP" "PROFILE" "REGION/POOL"
+            for _di_n in $(cli_list_instances); do
+                _di_sf=$(cli_instance_settings_path "$_di_n")
+                _di_sp=$(cli_instance_setting_read "$_di_sf" SOCKS_PORT 10810)
+                _di_he=$(cli_instance_setting_read "$_di_sf" HTTP_ENABLED 0)
+                _di_hp=$(cli_instance_setting_read "$_di_sf" HTTP_PORT 8080)
+                _di_pr=$(cli_instance_setting_read "$_di_sf" WATCHDOG_PROFILE lite)
+                _di_rg=$(cli_instance_setting_read "$_di_sf" EGRESS_REGION "")
+                _di_pl=$(cli_instance_setting_read "$_di_sf" REGION_POOL "")
+                if [ "$_di_n" = "default" ]; then
+                    _di_run_dir="$ROOT/tmp/psiphon/run"
+                else
+                    _di_run_dir="$ROOT/tmp/psiphon/instances/$_di_n/run"
+                fi
+                _di_st="stopped"
+                if pid_record_read "$_di_run_dir/supervisor.pid" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+                    _di_st="running"
+                fi
+                _di_hcol="-"
+                [ "$_di_he" = "1" ] && _di_hcol="$_di_hp"
+                _di_rcol="${_di_pl:-${_di_rg:-auto}}"
+                printf '%-16s %-8s %-7s %-7s %-10s %s\n' "$_di_n" "$_di_st" "$_di_sp" "$_di_hcol" "$_di_pr" "$_di_rcol"
+            done
+            return 0
+            ;;
+        create)
+            [ "$#" -ge 1 ] || { echo "usage: psiphon instance create <name> --socks-port <N> [--http-port <M>] [--region <CC|pool>] [--profile <P>] [--gomemlimit <X>] [--autostart 0|1]" >&2; return 2; }
+            _dic_name=$1
+            shift
+            if [ "$_dic_name" = "default" ] || ! cli_valid_instance_name "$_dic_name"; then
+                echo "psiphon: invalid instance name '$_dic_name' (must match ^[a-z0-9][a-z0-9_-]{0,23}\$ and not be reserved)" >&2
+                return 2
+            fi
+            _dic_socks=""
+            _dic_http=""
+            _dic_region=""
+            _dic_pool=""
+            _dic_profile="lite"
+            _dic_mem="64MiB"
+            _dic_auto="1"
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --socks-port) [ "$#" -ge 2 ] || return 2; _dic_socks=$2; shift 2 ;;
+                    --http-port) [ "$#" -ge 2 ] || return 2; _dic_http=$2; shift 2 ;;
+                    --region)
+                        [ "$#" -ge 2 ] || return 2
+                        _dic_rin=$2
+                        case "$_dic_rin" in
+                            ''|auto) _dic_region=""; _dic_pool="" ;;
+                            [A-Za-z][A-Za-z])
+                                _dic_region=$(printf '%s' "$_dic_rin" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+                                _dic_pool="" ;;
+                            *)
+                                if normalize_region_pool "$_dic_rin"; then
+                                    _dic_region=""
+                                    _dic_pool=$NORMALIZED_POOL
+                                else
+                                    echo "psiphon: invalid --region value '$_dic_rin'" >&2
+                                    return 2
+                                fi ;;
+                        esac
+                        shift 2 ;;
+                    --profile)
+                        [ "$#" -ge 2 ] || return 2
+                        case "$2" in
+                            lite|generic|google|youtube|gemini|aistudio|ai|custom) _dic_profile=$2 ;;
+                            *) echo "psiphon: invalid --profile '$2'" >&2; return 2 ;;
+                        esac
+                        shift 2 ;;
+                    --gomemlimit)
+                        [ "$#" -ge 2 ] || return 2
+                        valid_gomemlimit_value "$2" || { echo "psiphon: invalid --gomemlimit '$2'" >&2; return 2; }
+                        _dic_mem=$2
+                        shift 2 ;;
+                    --autostart)
+                        [ "$#" -ge 2 ] || return 2
+                        case "$2" in 0|1) _dic_auto=$2 ;; *) echo "psiphon: --autostart must be 0 or 1" >&2; return 2 ;; esac
+                        shift 2 ;;
+                    *)
+                        echo "psiphon: unknown instance create option: $1" >&2
+                        return 2 ;;
+                esac
+            done
+            valid_port_value "$_dic_socks" || { echo "psiphon: --socks-port <1..65535> is required" >&2; return 2; }
+            if [ -n "$_dic_http" ]; then
+                valid_port_value "$_dic_http" || { echo "psiphon: invalid --http-port '$_dic_http'" >&2; return 2; }
+                if [ "$_dic_http" = "$_dic_socks" ]; then
+                    echo "psiphon: SOCKS_PORT and HTTP_PORT must differ" >&2
+                    return 2
+                fi
+            fi
+            require_root || return 1
+            OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+            ops_lock_acquire "instance-create" || return 1
+            _dic_dir="$PREFIX/etc/psiphon/instances/$_dic_name"
+            if [ -e "$_dic_dir/settings.conf" ]; then
+                echo "psiphon: instance '$_dic_name' already exists" >&2
+                return 1
+            fi
+            _dic_hit="$(cli_port_used_by_instances "$_dic_socks" "$_dic_name" || true)"
+            if [ -n "$_dic_hit" ]; then
+                echo "psiphon: SOCKS port $_dic_socks conflicts with existing instance ($_dic_hit)" >&2
+                return 1
+            fi
+            if [ "$(doctor_port_state "$_dic_socks")" = "conflict" ]; then
+                echo "psiphon: SOCKS port $_dic_socks is already in use by another process" >&2
+                return 1
+            fi
+            if [ -n "$_dic_http" ]; then
+                _dic_hit="$(cli_port_used_by_instances "$_dic_http" "$_dic_name" || true)"
+                if [ -n "$_dic_hit" ]; then
+                    echo "psiphon: HTTP port $_dic_http conflicts with existing instance ($_dic_hit)" >&2
+                    return 1
+                fi
+                if [ "$(doctor_port_state "$_dic_http")" = "conflict" ]; then
+                    echo "psiphon: HTTP port $_dic_http is already in use by another process" >&2
+                    return 1
+                fi
+            fi
+            if [ -r /proc/meminfo ]; then
+                _dic_mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+                _dic_inst_cnt=1
+                for _dic_en in $(cli_list_instances); do
+                    [ -n "$_dic_en" ] && _dic_inst_cnt=$((_dic_inst_cnt + 1))
+                done
+                if is_canonical_uint "${_dic_mem_kb:-}" && [ "$_dic_mem_kb" -gt 0 ] 2>/dev/null; then
+                    _dic_est_kb=$((_dic_inst_cnt * 65536))
+                    if [ "$((_dic_est_kb * 4))" -gt "$((_dic_mem_kb * 3))" ] 2>/dev/null; then
+                        echo "psiphon: warning: $_dic_inst_cnt instances may approach router RAM (${_dic_mem_kb} KiB total); tune GOMEMLIMIT carefully" >&2
+                    fi
+                fi
+            fi
+            _dic_src="$PREFIX/etc/psiphon/settings.conf"
+            if [ -r "$CURRENT_FILE" ]; then
+                _dic_ver=$(tr -d '\r\n' < "$CURRENT_FILE" 2>/dev/null || true)
+                if [ -r "$LIB_DIR/$_dic_ver/etc/psiphon/settings.conf" ]; then
+                    _dic_src="$LIB_DIR/$_dic_ver/etc/psiphon/settings.conf"
+                fi
+            fi
+            mkdir -p "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" || {
+                echo "psiphon: cannot create directories for instance '$_dic_name'" >&2
+                return 1
+            }
+            chmod 700 "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" 2>/dev/null || true
+            if [ -r "$_dic_src" ]; then
+                cp "$_dic_src" "$_dic_dir/settings.conf" || return 1
+            else
+                : > "$_dic_dir/settings.conf" || return 1
+            fi
+            chmod 600 "$_dic_dir/settings.conf" 2>/dev/null || true
+            _dic_saved_settings=$SETTINGS
+            SETTINGS="$_dic_dir/settings.conf"
+            set_setting SOCKS_PORT "$_dic_socks" || { SETTINGS=$_dic_saved_settings; return 1; }
+            if [ -n "$_dic_http" ]; then
+                set_setting HTTP_ENABLED 1 || { SETTINGS=$_dic_saved_settings; return 1; }
+                set_setting HTTP_PORT "$_dic_http" || { SETTINGS=$_dic_saved_settings; return 1; }
+            else
+                set_setting HTTP_ENABLED 0 || { SETTINGS=$_dic_saved_settings; return 1; }
+            fi
+            set_setting EGRESS_REGION "\"$_dic_region\"" || { SETTINGS=$_dic_saved_settings; return 1; }
+            set_setting REGION_POOL "\"$_dic_pool\"" || { SETTINGS=$_dic_saved_settings; return 1; }
+            set_setting WATCHDOG_PROFILE "$_dic_profile" || { SETTINGS=$_dic_saved_settings; return 1; }
+            set_setting GOMEMLIMIT "\"$_dic_mem\"" || { SETTINGS=$_dic_saved_settings; return 1; }
+            set_setting AUTOSTART_ENABLED "$_dic_auto" || { SETTINGS=$_dic_saved_settings; return 1; }
+            SETTINGS=$_dic_saved_settings
+            echo "psiphon: created instance '$_dic_name' (SOCKS 127.0.0.1:$_dic_socks, profile=$_dic_profile, GOMEMLIMIT=$_dic_mem)"
+            echo "psiphon: start it with: psiphon -i $_dic_name start"
+            return 0
+            ;;
+        delete|remove)
+            [ "$#" -ge 1 ] || { echo "usage: psiphon instance delete <name> [--yes] [--keep-config]" >&2; return 2; }
+            _did_name=$1
+            shift
+            if [ "$_did_name" = "default" ] || ! cli_valid_instance_name "$_did_name"; then
+                echo "psiphon: cannot delete instance '$_did_name' (use 'psiphon uninstall' for default)" >&2
+                return 2
+            fi
+            _did_yes=0
+            _did_keep=0
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --yes) _did_yes=1; shift ;;
+                    --keep-config) _did_keep=1; shift ;;
+                    *) echo "psiphon: unknown instance delete option: $1" >&2; return 2 ;;
+                esac
+            done
+            if [ "$_did_yes" != 1 ]; then
+                echo "psiphon: pass --yes to confirm deleting instance '$_did_name'" >&2
+                return 2
+            fi
+            require_root || return 1
+            OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+            ops_lock_acquire "instance-delete" || return 1
+            if [ -x "$INIT_SCRIPT" ]; then
+                PSIPHON_INSTANCE="$_did_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+            fi
+            rm -rf "$ROOT/tmp/psiphon/instances/$_did_name" 2>/dev/null || true
+            if [ "$_did_keep" != 1 ]; then
+                rm -rf "$PREFIX/etc/psiphon/instances/$_did_name" \
+                       "$PREFIX/var/lib/psiphon/instances/$_did_name" 2>/dev/null || true
+            else
+                rm -f "$PREFIX/etc/psiphon/instances/$_did_name/psiphon.config" 2>/dev/null || true
+            fi
+            echo "psiphon: deleted instance '$_did_name'"
+            return 0
+            ;;
+        *)
+            echo "usage: psiphon instance {list [--json]|status|create <name> --socks-port <N> ...|delete <name> --yes [--keep-config]}" >&2
+            return 2
+            ;;
+    esac
+}
+
 trap 'cleanup_cli' 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -i|--instance)
+            [ "$#" -ge 2 ] || { echo "psiphon: option $1 requires an instance name" >&2; exit 2; }
+            cli_valid_instance_name "$2" || { echo "psiphon: invalid instance name: $2" >&2; exit 2; }
+            cli_apply_instance_paths "$2"
+            shift 2
+            ;;
+        --instance=*)
+            _inst_arg=${1#--instance=}
+            cli_valid_instance_name "$_inst_arg" || { echo "psiphon: invalid instance name: $_inst_arg" >&2; exit 2; }
+            cli_apply_instance_paths "$_inst_arg"
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$INSTANCE" != "default" ]; then
+    mkdir -p "$INST_TMP" 2>/dev/null || true
+    chmod 700 "$INST_TMP" 2>/dev/null || true
+fi
 
 if [ "$#" -eq 0 ]; then
     if [ -t 0 ] && [ -t 1 ] && ( : < /dev/tty > /dev/tty ) 2>/dev/null; then
@@ -5100,6 +5514,11 @@ if [ "$#" -eq 0 ]; then
 fi
 
 case "${1:-status}" in
+    instance)
+        shift
+        do_instance "$@"
+        exit $?
+        ;;
     config)
         shift
         do_config "$@"

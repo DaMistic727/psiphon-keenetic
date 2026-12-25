@@ -14,12 +14,35 @@ PREFIX="$ROOT/opt"
 
 CR="$(printf '\r')"
 
-SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+INSTANCE="${PSIPHON_INSTANCE:-default}"
+[ -n "$INSTANCE" ] || INSTANCE="default"
+case "$INSTANCE" in
+    default) ;;
+    all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*)
+        printf 'psiphon-run: invalid PSIPHON_INSTANCE: %s\n' "$INSTANCE" >&2
+        exit 2 ;;
+    *)
+        [ "${#INSTANCE}" -le 24 ] || {
+            printf 'psiphon-run: invalid PSIPHON_INSTANCE (too long): %s\n' "$INSTANCE" >&2
+            exit 2
+        } ;;
+esac
+PSIPHON_INSTANCE="$INSTANCE"
+export PSIPHON_INSTANCE
+
 TEMPLATE="$PREFIX/etc/psiphon/psiphon.config.in"
-CONFIG="$PREFIX/etc/psiphon/psiphon.config"
-DATA_DIR="$PREFIX/var/lib/psiphon/data"
 BINARY="$PREFIX/sbin/psiphon-tunnel-core"
-REGION_STATE_FILE="$ROOT/tmp/psiphon/state/region.state"
+if [ "$INSTANCE" = "default" ]; then
+    SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    CONFIG="$PREFIX/etc/psiphon/psiphon.config"
+    DATA_DIR="$PREFIX/var/lib/psiphon/data"
+    REGION_STATE_FILE="$ROOT/tmp/psiphon/state/region.state"
+else
+    SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    CONFIG="$PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config"
+    DATA_DIR="$PREFIX/var/lib/psiphon/instances/$INSTANCE/data"
+    REGION_STATE_FILE="$ROOT/tmp/psiphon/instances/$INSTANCE/state/region.state"
+fi
 
 die() {
     printf 'psiphon-run: %s\n' "$*" >&2
@@ -204,7 +227,7 @@ umask 077
 mkdir -p "$DATA_DIR" || die "cannot create data directory: $DATA_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
-TMP_CFG="$PREFIX/etc/psiphon/.psiphon.config.$$"
+TMP_CFG="${CONFIG%/*}/.psiphon.config.$$"
 trap 'rm -f "$TMP_CFG"' 0 1 2 15
 
 PSIPHON_DATA_ROOT="$DATA_DIR" \

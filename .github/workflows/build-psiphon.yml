@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: "psiphon-tunnel-core git tag (empty = latest upstream release)"
+        description: "psiphon-tunnel-core tag (empty = pinned default, matching pinned commit required)"
         required: false
         default: ""
         type: string
@@ -300,16 +300,20 @@ jobs:
           rc=$?
           set -e
           cat "$report"
-          if [ "$rc" -eq 0 ] && grep -Fq "No vulnerabilities found" "$report"; then
-            echo "govulncheck: no known vulnerabilities in reachable symbols"
-            exit 0
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 3 ]; then
+              echo "::error::govulncheck reported reachable vulnerabilities after the downstream patch" >&2
+            else
+              echo "::error::govulncheck failed to run correctly (rc=$rc)" >&2
+            fi
+            exit "$rc"
           fi
-          if [ "$rc" -eq 3 ]; then
-            echo "::error::govulncheck reported reachable vulnerabilities after the downstream patch" >&2
-            exit 3
+          if ! grep -Fq "No vulnerabilities found" "$report"; then
+            echo "::error::govulncheck exited 0 without 'No vulnerabilities found' confirmation" >&2
+            exit 1
           fi
-          echo "::error::govulncheck failed to run correctly (rc=$rc)" >&2
-          exit "$rc"
+          echo "govulncheck: no known vulnerabilities in reachable symbols"
+          exit 0
 
       - name: Run govulncheck on optional psiphon-probe
         run: |
@@ -322,16 +326,20 @@ jobs:
           rc=$?
           set -e
           cat "$report"
-          if [ "$rc" -eq 0 ] && grep -Fq "No vulnerabilities found" "$report"; then
-            echo "govulncheck (psiphon-probe): no known vulnerabilities in reachable symbols"
-            exit 0
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 3 ]; then
+              echo "::error::govulncheck reported reachable vulnerabilities in psiphon-probe" >&2
+            else
+              echo "::error::govulncheck failed on psiphon-probe (rc=$rc)" >&2
+            fi
+            exit "$rc"
           fi
-          if [ "$rc" -eq 3 ]; then
-            echo "::error::govulncheck reported reachable vulnerabilities in psiphon-probe" >&2
-            exit 3
+          if ! grep -Fq "No vulnerabilities found" "$report"; then
+            echo "::error::govulncheck (psiphon-probe) exited 0 without 'No vulnerabilities found' confirmation" >&2
+            exit 1
           fi
-          echo "::error::govulncheck failed on psiphon-probe (rc=$rc)" >&2
-          exit "$rc"
+          echo "govulncheck (psiphon-probe): no known vulnerabilities in reachable symbols"
+          exit 0
 
   build:
     name: Build linux/${{ matrix.arch }}
@@ -442,14 +450,16 @@ jobs:
 
           set -- -trimpath -tags netgo -buildvcs=false -ldflags "$ldflags"
           repro="${out}.repro"
+          repro_cache="$(mktemp -d "${RUNNER_TEMP}/gocache-core-repro.XXXXXX")"
+          trap 'rm -rf "$repro_cache"' EXIT
           if [ -d ../vendor ]; then
             go build -mod=vendor "$@" -o "$out" .
-            go build -mod=vendor "$@" -o "$repro" .
+            GOCACHE="$repro_cache" go build -a -mod=vendor "$@" -o "$repro" .
           else
             echo "Upstream tag has no vendor directory; using module cache" >&2
             go mod download
             go build "$@" -o "$out" .
-            go build "$@" -o "$repro" .
+            GOCACHE="$repro_cache" go build -a "$@" -o "$repro" .
           fi
           if ! cmp -s "$out" "$repro"; then
             echo "::error::Non-reproducible binary build for ${ARCH}" >&2
@@ -496,8 +506,10 @@ jobs:
           cd project/cmd/psiphon-probe
           go mod download
           set -- -trimpath -buildvcs=false -ldflags "-s -w -X main.version=${PACKAGE_VERSION}"
+          repro_cache="$(mktemp -d "${RUNNER_TEMP}/gocache-probe-repro.XXXXXX")"
+          trap 'rm -rf "$repro_cache"' EXIT
           go build "$@" -o "$out" .
-          go build "$@" -o "$repro" .
+          GOCACHE="$repro_cache" go build -a "$@" -o "$repro" .
           if ! cmp -s "$out" "$repro"; then
             echo "::error::Non-reproducible psiphon-probe binary build for ${ARCH}" >&2
             exit 1
@@ -656,14 +668,25 @@ jobs:
           mkdir -p build dist
 
           for arch in aarch64 armv7 mipsel mips; do
+            (
+              set -eu
+              cd binaries
+              actual_sum="$(mktemp "${RUNNER_TEMP}/actual-sum.XXXXXX")"
+              trap 'rm -f "$actual_sum"' EXIT
+              for component in psiphon-tunnel-core psiphon-probe; do
+                asset="${component}-linux-${arch}"
+                if [ ! -s "$asset" ] || [ ! -s "${asset}.sha256" ]; then
+                  echo "::error::Missing or empty binary/checksum for ${asset}" >&2
+                  exit 1
+                fi
+                sha256sum "$asset" > "$actual_sum"
+                if ! cmp -s "$actual_sum" "${asset}.sha256"; then
+                  echo "::error::Checksum mismatch or malformed .sha256 for ${asset}" >&2
+                  exit 1
+                fi
+              done
+            )
             bin="binaries/psiphon-tunnel-core-linux-${arch}"
-            if [ ! -f "$bin" ]; then
-              echo "::error::Missing built binary for ${arch}: $bin" >&2
-              exit 1
-            fi
-            if [ -f "binaries/psiphon-tunnel-core-linux-${arch}.sha256" ]; then
-              (cd binaries && sha256sum -c "psiphon-tunnel-core-linux-${arch}.sha256")
-            fi
 
             name="psiphon-keenetic-${PACKAGE_VERSION}-${arch}"
             root="build/${name}"
@@ -741,13 +764,6 @@ jobs:
             done
 
             probe_bin="binaries/psiphon-probe-linux-${arch}"
-            if [ ! -f "$probe_bin" ]; then
-              echo "::error::Missing built psiphon-probe binary for ${arch}: $probe_bin" >&2
-              exit 1
-            fi
-            if [ -f "binaries/psiphon-probe-linux-${arch}.sha256" ]; then
-              (cd binaries && sha256sum -c "psiphon-probe-linux-${arch}.sha256")
-            fi
             probe_name="psiphon-probe-${PACKAGE_VERSION}-${arch}"
             probe_root="build/${probe_name}"
             mkdir -p "$probe_root"
@@ -777,7 +793,7 @@ jobs:
               "psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz" \
               "psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz" \
               "psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz" \
-              install.sh uninstall.sh > SHA256SUMS
+              install.sh uninstall.sh VERSION > SHA256SUMS
           )
           chmod 644 dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
@@ -1016,14 +1032,23 @@ jobs:
             "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
             "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-aarch64.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz" \
+            "psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz" \
             install.sh \
-            uninstall.sh
+            uninstall.sh \
+            VERSION
           do
-            if ! awk -v f="$f" '$2 == f { found = 1 } END { exit(found ? 0 : 1) }' SHA256SUMS; then
-              echo "::error::SHA256SUMS does not list ${f}" >&2
+            if ! awk -v f="$f" '$2 == f { count++ } END { exit(count == 1 ? 0 : 1) }' SHA256SUMS; then
+              echo "::error::SHA256SUMS must list ${f} exactly once" >&2
               exit 1
             fi
           done
+          if [ "$(wc -l < SHA256SUMS | tr -d ' \t\r\n')" -ne 11 ]; then
+            echo "::error::SHA256SUMS has unexpected entry count (expected 11)" >&2
+            exit 1
+          fi
           sha256sum -c SHA256SUMS
 
       - name: Create immutable GitHub release

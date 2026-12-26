@@ -769,8 +769,14 @@ validate_settings() {
     if [ "$LOG_KEEP_KB" -gt "$LOG_MAX_KB" ]; then
         LOG_KEEP_KB=$LOG_MAX_KB
     fi
-    DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | tr '[:lower:]' '[:upper:]')"
-    REGION_POOL="$(printf '%s' "$REGION_POOL" | tr '[:lower:],' '[:upper:] ')"
+    DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$DENY_REGIONS" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) DENY_REGIONS="RU BY IR SY CU KP CN VE" ;;
+    esac
+    REGION_POOL="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$REGION_POOL" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) REGION_POOL="" ;;
+    esac
     case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) REGION_POOL_FALLBACK_AUTO=0 ;; esac
     case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) PROTOCOL_POLICY="dpi-auto" ;; esac
     case "$DISABLE_TACTICS" in 0|1) ;; *) DISABLE_TACTICS=0 ;; esac

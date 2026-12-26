@@ -147,10 +147,16 @@ region_in_list() {
 
 # Resolve effective EGRESS_REGION using REGION_POOL + runtime region.state
 # (stored in tmpfs so automatic pool rotation never rewrites settings.conf).
-DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+case "$DENY_REGIONS" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) die "DENY_REGIONS contains invalid characters" ;;
+esac
 _eff_pool=""
 if [ -n "$REGION_POOL" ]; then
-    _rp_norm="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _rp_norm="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_rp_norm" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) die "REGION_POOL contains invalid characters" ;;
+    esac
     for _rp_tok in $_rp_norm; do
         valid_region "$_rp_tok" || die "REGION_POOL contains invalid country code: $_rp_tok"
         if ! region_in_list "$_rp_tok" "$DENY_REGIONS" && ! region_in_list "$_rp_tok" "$_eff_pool"; then

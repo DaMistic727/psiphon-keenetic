@@ -1448,7 +1448,14 @@ settings_validation_check() {
     if [ "$SEEK_GL_RU" = "1" ]; then
         if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
             _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
-        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+        else
+            case "$WATCHDOG_PROFILE" in
+                gemini|aistudio|ai)
+                    _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                    ;;
+            esac
+        fi
+        if [ "$_svc_bad" = 0 ] && region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
             _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
         fi
     fi
@@ -2375,8 +2382,8 @@ set_setting() {
         return 1
     }
     if [ -r "$SETTINGS" ]; then
-        if ! awk -v k="$_ss_key" -v v="$_ss_val" '
-            BEGIN { done = 0 }
+        if ! PSIPHON_SET_VAL="$_ss_val" awk -v k="$_ss_key" '
+            BEGIN { done = 0; v = ENVIRON["PSIPHON_SET_VAL"] }
             {
                 if (index($0, k "=") == 1) {
                     if (!done) {
@@ -3026,7 +3033,10 @@ region_word_in_list() {
 normalize_region_pool() {
     NORMALIZED_POOL=""
     _nrp_raw=${1:-}
-    _nrp_clean="$(printf '%s' "$_nrp_raw" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_clean="$(printf '%s' "$_nrp_raw" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_nrp_clean" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) return 2 ;;
+    esac
     _nrp_count=0
     for _nrp_tok in $_nrp_clean; do
         case "$_nrp_tok" in
@@ -3601,7 +3611,14 @@ doctor_validate_settings() {
     if [ "$SEEK_GL_RU" = "1" ]; then
         if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
             [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
-        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+        else
+            case "$WATCHDOG_PROFILE" in
+                gemini|aistudio|ai)
+                    [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                    ;;
+            esac
+        fi
+        if region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
             [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
         fi
     fi
@@ -5000,6 +5017,11 @@ config_validate_setting() {
                     CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
                     return 2
                 fi
+                case "$WATCHDOG_PROFILE" in
+                    gemini|aistudio|ai)
+                        CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                        return 2 ;;
+                esac
                 if region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
                     CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
                     return 2
@@ -5028,7 +5050,14 @@ config_validate_setting() {
         WATCHDOG_MODE)
             case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
         WATCHDOG_PROFILE)
-            case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac ;;
+            case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac
+            if [ "$SEEK_GL_RU" = "1" ]; then
+                case "$_cvs_val" in
+                    gemini|aistudio|ai)
+                        CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE=$_cvs_val conflicts with SEEK_GL_RU=1"
+                        return 2 ;;
+                esac
+            fi ;;
         PROBE_ENGINE)
             case "$_cvs_val" in curl|utls) ;; *) CONFIG_VALIDATION_ERROR="PROBE_ENGINE must be curl or utls"; return 2 ;; esac ;;
         PROBE_TLS_PROFILE)

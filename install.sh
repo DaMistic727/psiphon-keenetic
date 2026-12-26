@@ -3335,7 +3335,10 @@ normalize_region() {
 
 normalize_region_pool() {
     REGION_POOL_OUT=""
-    _nrp_raw="$(printf '%s' "$1" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_raw="$(printf '%s' "$1" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_nrp_raw" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) return 1 ;;
+    esac
     _nrp_cnt=0
     for _nrp_c in $_nrp_raw; do
         case "$_nrp_c" in
@@ -3470,11 +3473,15 @@ if [ "$UPDATE" = 1 ]; then
     fi
 fi
 
-# Data-only reader for the handful of port keys used before any modification.
+# Data-only reader for the handful of keys used before any modification.
 read_existing_ports() {
     EX_SOCKS_PORT=""
     EX_HTTP_ENABLED=""
     EX_HTTP_PORT=""
+    EX_WATCHDOG_PROFILE=""
+    EX_SEEK_GL_RU=""
+    EX_CHECK_GEMINI=""
+    EX_CHECK_AISTUDIO=""
     [ -r "$SETTINGS" ] || return 1
     _rep_line=""
     while IFS= read -r _rep_line || [ -n "$_rep_line" ]; do
@@ -3494,6 +3501,10 @@ read_existing_ports() {
             SOCKS_PORT) EX_SOCKS_PORT="$_rep_val" ;;
             HTTP_ENABLED) EX_HTTP_ENABLED="$_rep_val" ;;
             HTTP_PORT) EX_HTTP_PORT="$_rep_val" ;;
+            WATCHDOG_PROFILE) EX_WATCHDOG_PROFILE="$_rep_val" ;;
+            SEEK_GL_RU) EX_SEEK_GL_RU="$_rep_val" ;;
+            CHECK_GEMINI) EX_CHECK_GEMINI="$_rep_val" ;;
+            CHECK_AISTUDIO) EX_CHECK_AISTUDIO="$_rep_val" ;;
             *) ;;
         esac
     done < "$SETTINGS"
@@ -3504,6 +3515,23 @@ if [ -e "$SETTINGS" ]; then
     HAS_EXISTING_SETTINGS=1
 fi
 read_existing_ports 2>/dev/null || true
+
+if [ "$UPDATE" != 1 ] && [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
+    _eff_seek="$EX_SEEK_GL_RU"
+    [ "$HAVE_SEEK_GL_RU" = 1 ] && _eff_seek="$SEEK_GL_RU_FLAG"
+    _eff_prof="$EX_WATCHDOG_PROFILE"
+    [ "$HAVE_PROFILE" = 1 ] && _eff_prof="$PROFILE_FLAG"
+    if [ "$_eff_seek" = 1 ]; then
+        case "$_eff_prof" in
+            gemini|aistudio|ai)
+                usage_error "SEEK_GL_RU=1 cannot be combined with WATCHDOG_PROFILE=$_eff_prof"
+                ;;
+        esac
+        if [ "$HAVE_SEEK_GL_RU" = 1 ] && { [ "$EX_CHECK_GEMINI" = 1 ] || [ "$EX_CHECK_AISTUDIO" = 1 ]; }; then
+            usage_error "--seek-gl-ru cannot be combined with existing CHECK_GEMINI=1 or CHECK_AISTUDIO=1"
+        fi
+    fi
+fi
 
 # SOCKS and HTTP ports must differ when HTTP is enabled (flags and preserved
 # existing settings considered).
@@ -4640,10 +4668,10 @@ set_setting() {
         printf 'install.sh: cannot create settings directory %s\n' "$_ss_dir" >&2
         return 1
     }
-    _ss_tmp="$SETTINGS.tmp.$$"
+    _ss_tmp=$(umask 077; mktemp "${SETTINGS}.tmp.XXXXXX" 2>/dev/null) || _ss_tmp="$SETTINGS.tmp.$$"
     if [ -r "$SETTINGS" ]; then
-        if ! awk -v k="$_ss_key" -v v="$_ss_val" '
-            BEGIN { done = 0 }
+        if ! PSIPHON_SET_VAL="$_ss_val" awk -v k="$_ss_key" '
+            BEGIN { done = 0; v = ENVIRON["PSIPHON_SET_VAL"] }
             {
                 if (index($0, k "=") == 1) {
                     if (!done) {
@@ -4680,6 +4708,35 @@ set_setting() {
     return 0
 }
 
+strip_ru_from_deny_regions() {
+    _srdr_file=$1
+    LC_ALL=C awk '
+        BEGIN { s = "RU BY IR SY CU KP CN VE"; seen = 0 }
+        /^DENY_REGIONS=/ {
+            if (++seen > 1) exit 2
+            s = substr($0, index($0, "=") + 1)
+            sub(/\r$/, "", s)
+            if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"" && length(s) >= 2) ||
+                (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047" && length(s) >= 2)) {
+                s = substr(s, 2, length(s) - 2)
+            }
+        }
+        END {
+            n = split(s, a, /[ \t,]+/)
+            sep = ""
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "") continue
+                tok = toupper(a[i])
+                if (tok !~ /^[A-Z][A-Z]$/) exit 2
+                if (tok == "RU" || (tok in seen_tok)) continue
+                seen_tok[tok] = 1
+                printf "%s%s", sep, tok
+                sep = " "
+            }
+        }
+    ' "$_srdr_file"
+}
+
 mkdir -p "$SETTINGS_DIR" 2>/dev/null || _activate_failed "cannot create $SETTINGS_DIR"
 
 if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
@@ -4697,8 +4754,9 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
         set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
     fi
     if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        _new_deny=$(strip_ru_from_deny_regions "$SETTINGS") || _activate_failed "invalid DENY_REGIONS in $SETTINGS"
         set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
-        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+        set_setting DENY_REGIONS "\"$_new_deny\"" || _activate_failed "cannot write DENY_REGIONS"
     fi
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
@@ -4710,9 +4768,10 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
 elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
     if [ "$HAVE_REGION" = 1 ]; then
         set_setting EGRESS_REGION "\"$REGION_FLAG\"" || _activate_failed "cannot write EGRESS_REGION"
-        if [ "$HAVE_POOL" = 1 ]; then
-            set_setting REGION_POOL "\"$REGION_POOL_FLAG\"" || _activate_failed "cannot write REGION_POOL"
-        fi
+        _pool_out=""
+        [ "$HAVE_POOL" = 1 ] && _pool_out="$REGION_POOL_FLAG"
+        set_setting REGION_POOL "\"$_pool_out\"" || _activate_failed "cannot write REGION_POOL"
+        rm -f "$ROOT/tmp/psiphon/state/region.state" 2>/dev/null || true
     fi
     if [ "$HAVE_PROFILE" = 1 ]; then
         set_setting WATCHDOG_PROFILE "$PROFILE_FLAG" || _activate_failed "cannot write WATCHDOG_PROFILE"
@@ -4722,8 +4781,9 @@ elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
         set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
     fi
     if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        _new_deny=$(strip_ru_from_deny_regions "$SETTINGS") || _activate_failed "invalid DENY_REGIONS in $SETTINGS"
         set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
-        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+        set_setting DENY_REGIONS "\"$_new_deny\"" || _activate_failed "cannot write DENY_REGIONS"
     fi
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"

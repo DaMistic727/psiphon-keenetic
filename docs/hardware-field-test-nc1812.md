@@ -80,14 +80,15 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
   ```sh
   # Проверить наличие curl, CA и opkg
   ls -la /opt/bin/opkg /opt/bin/curl /opt/etc/ssl/certs/ca-certificates.crt
-  # Безопасная загрузка и проверка install.sh (как в README.md — без curl | sh)
+  # Безопасная загрузка и проверка install.sh (как в README.md — с независимо
+  # проверенным SHA-256 со страницы релиза GitHub, без curl | sh)
+  VER="0.4.0" # или целевая версия релиза
+  INSTALL_SHA256="<вставьте SHA-256 для install.sh из SHA256SUMS релиза v${VER}>"
   D=$(mktemp -d /tmp/psiphon-install.XXXXXX)
   curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/install.sh" \
-      https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/install.sh
-  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/SHA256SUMS" \
-      https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/SHA256SUMS
-  (cd "$D" && grep '  install.sh$' SHA256SUMS | sha256sum -c -)
-  sh "$D/install.sh" --yes
+      "https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${VER}/install.sh"
+  printf '%s  %s\n' "$INSTALL_SHA256" "$D/install.sh" | sha256sum -c -
+  sh "$D/install.sh" --non-interactive --version "$VER"
   rm -rf "$D"
   psiphon doctor
   ```
@@ -103,17 +104,20 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
 - **Команды:**
   ```sh
   # Проверить, что испорченная сумма останавливает установку до распаковки
+  VER=$(cat /opt/lib/psiphon/current)
+  ASSET="psiphon-probe-${VER}-aarch64.tar.gz"
+  BASE="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${VER}"
   D=$(mktemp -d /tmp/psiphon-probe-bad.XXXXXX)
-  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/SHA256SUMS" \
-      https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/SHA256SUMS
-  printf '0000000000000000000000000000000000000000000000000000000000000000  psiphon-probe-aarch64.tar.gz\n' > "$D/BADSUM"
-  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/psiphon-probe-aarch64.tar.gz" \
-      https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/psiphon-probe-aarch64.tar.gz
+  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/SHA256SUMS" "${BASE}/SHA256SUMS"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$ASSET" > "$D/BADSUM"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$D/$ASSET" "${BASE}/${ASSET}"
   (cd "$D" && sha256sum -c BADSUM) ; echo "bad_rc=$?"
-  # Проверить реальную сумму и установить psiphon-probe
-  (cd "$D" && grep '  psiphon-probe-aarch64.tar.gz$' SHA256SUMS | sha256sum -c -)
-  tar -xzf "$D/psiphon-probe-aarch64.tar.gz" -C "$D"
-  install -m 755 "$D/psiphon-probe" /opt/sbin/psiphon-probe
+  # Проверить реальную сумму и установить psiphon-probe (совместимо со stock BusyBox tar)
+  (cd "$D" && grep "  ${ASSET}\$" SHA256SUMS | sha256sum -c -)
+  gzip -dc "$D/$ASSET" | tar -xf - -C "$D"
+  cp "$D/psiphon-probe-${VER}-aarch64/psiphon-probe" /opt/sbin/psiphon-probe.tmp
+  chmod 755 /opt/sbin/psiphon-probe.tmp
+  mv -f /opt/sbin/psiphon-probe.tmp /opt/sbin/psiphon-probe
   rm -rf "$D"
   /opt/sbin/psiphon-probe --version
   psiphon probe status
@@ -130,14 +134,20 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
 - **Команды:**
   ```sh
   CUR=$(cat /opt/lib/psiphon/current)
-  # Имитировать незавершённую транзакцию в состоянии activating на ту же версию
+  # Имитировать незавершённую транзакцию (реальная схема v2: op/phase/from/to/...)
   cat > /opt/lib/psiphon/.transaction <<EOF
   version=2
-  state=activating
-  old_version=$CUR
-  new_version=$CUR
+  op=update
+  phase=activating
+  from=$CUR
+  to=$CUR
+  backup=
   was_running=1
-  running_instances=default
+  running_instances=
+  fresh=0
+  settings_existed=1
+  data_existed=1
+  settings_snapshot=0
   EOF
   rm -f /opt/sbin/psiphon-ndm
   psiphon update --check ; echo "check_rc=$?"
@@ -149,11 +159,11 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
 - **Ожидаемый результат:** `update --check` предупреждает о незавершённой транзакции и **не** удаляет `.transaction`; `S99psiphon start` восстанавливает недостающую ссылку `/opt/sbin/psiphon-ndm` и удаляет `.transaction`.
 - **Критерии успешности:** `recovered_ok`, все ссылки в `/opt/bin` и `/opt/sbin` указывают на `/opt/lib/psiphon/$CUR/...`, `psiphon doctor` чист.
 - **Признаки неисправности:** `update --check` молча удалил `.transaction`, ссылка `psiphon-ndm` не восстановлена, настройки `default` повреждены.
-- **Восстановление:** удалить тестовый `.transaction` и выполнить `sh install.sh --force --yes` с эталонной версией.
+- **Восстановление:** удалить тестовый `.transaction` и выполнить `sh "$D/install.sh" --non-interactive --force --version "$CUR"` с проверенным `install.sh`.
 
 ### T-04 · Многопрофильное обновление и откат (`A-02`, `A-06`, `A-08`, `A-09`, `A-36`)
 - **Локально проверено:** `tests/test_audit_transactions.sh`, `tests/test_audit_upgrade_readiness.sh`, `tests/test_p2_multi_instance.sh`.
-- **На роутере проверить:** реальный рестарт `default` + запущенного `test1` и сохранение остановленного `stopped1` при `psiphon update --force --yes`, плюс проверку реального loopback SOCKS LISTEN каждого профиля.
+- **На роутере проверить:** реальный рестарт `default` + запущенного `test1` и сохранение остановленного `stopped1` при `psiphon update --force`, плюс проверку реального loopback SOCKS LISTEN каждого профиля.
 - **Предварительные условия:** выполнен `T-01`, `default` запущен на `10810`.
 - **Команды:**
   ```sh
@@ -164,7 +174,7 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
   # Зафиксировать PID до обновления
   P_DEF=$(cat /tmp/psiphon/run/supervisor.pid)
   P_T1=$(cat /tmp/psiphon/instances/test1/run/supervisor.pid)
-  psiphon update --force --yes
+  psiphon update --force
   psiphon instance list
   echo "default: old=$P_DEF new=$(cat /tmp/psiphon/run/supervisor.pid)"
   echo "test1: old=$P_T1 new=$(cat /tmp/psiphon/instances/test1/run/supervisor.pid)"
@@ -208,13 +218,13 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
   test -d /opt/etc/psiphon/instances/tmpdel && echo "tmpdel_intact"
   psiphon instance delete tmpdel --yes --keep-config
   test ! -d /opt/etc/psiphon/instances/tmpdel && echo "removed_from_registry"
-  ls -la /opt/etc/psiphon/archived-instances/tmpdel.settings.conf
+  ls -la /opt/etc/psiphon/.saved-instances/tmpdel/settings.conf
   psiphon instance list
   ```
-- **Ожидаемый результат:** `psiphon -i tmpdel uninstall` отказывает (нельзя глобально удалить пакет при `-i <name>`); `instance delete tmpdel --yes --keep-config` переносит настройки в `archived-instances/` и убирает `tmpdel` из `instance list` и автозапуска; `default` продолжает работать.
+- **Ожидаемый результат:** `psiphon -i tmpdel uninstall` отказывает (нельзя глобально удалить пакет при `-i <name>`); `instance delete tmpdel --yes --keep-config` переносит настройки в `.saved-instances/tmpdel/` и убирает `tmpdel` из `instance list` и автозапуска; `default` продолжает работать.
 - **Критерии успешности:** `scoped_uninstall_rc=2`, `tmpdel_intact`, `removed_from_registry`, `default` PID не изменился.
 - **Признаки неисправности:** удаление `default`, оставление `tmpdel` в `instance list`, изменение процессов `awg-manager`/`FIRC`.
-- **Восстановление:** `rm -rf /opt/etc/psiphon/archived-instances/tmpdel.settings.conf`.
+- **Восстановление:** `rm -rf /opt/etc/psiphon/.saved-instances/tmpdel /opt/var/lib/psiphon/.saved-instances/tmpdel`.
 
 ---
 
@@ -232,7 +242,8 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
   psiphon instance create boot1 --socks-port 10824 --autostart 1
   psiphon config set AUTOSTART_ENABLED 0
   /opt/etc/init.d/S99psiphon stop
-  /opt/etc/init.d/S99psiphon start rc.unslung
+  # Имитировать вызов Entware rc.unslung ($0=rc.unslung, sourcing S99psiphon)
+  sh -c 'set -- start; . /opt/etc/init.d/S99psiphon' rc.unslung
   psiphon instance list
   # 3. Опционально: реальная перезагрузка роутера и повторная проверка psiphon instance list
   ```
@@ -285,7 +296,7 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
   # 3. Остановка и проверка отсутствия остатков/зомби
   psiphon stop
   ps w | grep -E 'psiphon-(supervisor|tunnel-core|watchdog|run|check-)' | grep -v grep || echo "clean_procs"
-  awk '$2 == "Z"' /proc/[0-9]*/stat 2>/dev/null | wc -l
+  sed 's/^.*) //' /proc/[0-9]*/stat 2>/dev/null | awk '$1 == "Z"' | wc -l
   ```
 - **Ожидаемый результат:** `G2 = G1 + 1`, прерванный `watchdogd --once` возвращает ненулевой код сигнала (не `0`), после `psiphon stop` — `clean_procs` и нет новых зомби.
 - **Критерии успешности:** `G2 > G1`, `clean_procs`, отсутствие зомби от `psiphon-*`.
@@ -630,7 +641,7 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
           rss=$(awk '/^VmRSS:/ {print $2}' "/proc/${cpid:-0}/status" 2>/dev/null || echo 0)
           hwm=$(awk '/^VmHWM:/ {print $2}' "/proc/${cpid:-0}/status" 2>/dev/null || echo 0)
           fds=$(ls "/proc/${cpid:-0}/fd" 2>/dev/null | wc -l)
-          z=$(awk '$3 == "Z"' /proc/[0-9]*/stat 2>/dev/null | wc -l)
+          z=$(sed 's/^.*) //' /proc/[0-9]*/stat 2>/dev/null | awk '$1 == "Z"' | wc -l)
           memavail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
           cfg=$(stat -c '%i:%Y' /opt/etc/psiphon/psiphon.config 2>/dev/null || echo "-")
           lsz=$(du -sk /tmp/psiphon/log 2>/dev/null | awk '{print $1}')

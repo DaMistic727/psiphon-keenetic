@@ -73,8 +73,10 @@ p3_make_release 0.1.0 working
 p3_set_latest 0.1.0
 p3_run_install --version 0.1.0
 assert_rc "flag inspection install exits 0" 0 "$WD_RC"
+assert_file_contains "install curl disables ~/.curlrc and enforces https redirects" "$P3_MOCKCONF/curl.log" \
+    "args=-q -fsSL --proto =https --proto-redir =https"
 assert_file_contains "install curl uses connect-timeout" "$P3_MOCKCONF/curl.log" \
-    "args=-fsSL --connect-timeout 15 --max-time 300"
+    "--connect-timeout 15 --max-time 300"
 assert_file_contains "install curl uses bounded retry" "$P3_MOCKCONF/curl.log" \
     "--retry 3 --retry-delay 2 --retry-connrefused"
 assert_file_not_contains "install curl does not disable TLS verification" \

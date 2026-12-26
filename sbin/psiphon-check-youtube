@@ -18,19 +18,27 @@ ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 if [ -z "${PSIPHON_ROOT:-}" ]; then
     case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
         *":/opt/sbin:"*) ;;
-        *) PATH="/opt/sbin:/opt/bin${PATH:+:$PATH}" ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
     esac
 else
     case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
         *":$PREFIX/sbin:"*) ;;
-        *) PATH="${PATH:+$PATH:}$PREFIX/sbin:$PREFIX/bin" ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
     esac
 fi
-case ":$PATH:" in
-    *":/sbin:"*) ;;
-    *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
-esac
 export PATH
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
 

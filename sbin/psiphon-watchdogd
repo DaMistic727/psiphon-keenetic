@@ -643,19 +643,42 @@ release_arbiter() {
 }
 
 watchdog_lock_gate_enter() {
+    _wlg_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _wlg_val="$$:$_wlg_self"
     _wlg_try=0
     while [ "$_wlg_try" -lt 10 ]; do
         _wlg_try=$((_wlg_try + 1))
-        if mkdir "$LOCK_GATE" 2>/dev/null; then
-            printf '%s\n' "$$" > "$LOCK_GATE/pid" 2>/dev/null || true
+        if ln -s "$_wlg_val" "$LOCK_GATE" 2>/dev/null; then
             return 0
         fi
-        if [ -d "$LOCK_GATE" ]; then
-            if read_pid "$LOCK_GATE/pid"; then
-                if ! pid_alive "$_rp"; then
-                    rm -rf "$LOCK_GATE" 2>/dev/null || true
-                    continue
-                fi
+        if [ -L "$LOCK_GATE" ]; then
+            _wlg_cur="$(readlink "$LOCK_GATE" 2>/dev/null || true)"
+            _wlg_pid=${_wlg_cur%%:*}
+            _wlg_tok=${_wlg_cur#*:}
+            [ "$_wlg_tok" = "$_wlg_cur" ] && _wlg_tok=""
+            _wlg_live=0
+            case "$_wlg_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if pid_alive "$_wlg_pid"; then
+                        if [ -n "$_wlg_tok" ] && [ "$_wlg_tok" != "alive" ]; then
+                            _wlg_id="$(proc_identity "$_wlg_pid" 2>/dev/null || true)"
+                            [ -n "$_wlg_id" ] && [ "$_wlg_id" = "$_wlg_tok" ] && _wlg_live=1
+                        else
+                            _wlg_live=1
+                        fi
+                    fi ;;
+            esac
+            if [ "$_wlg_live" = 0 ] && [ "$(readlink "$LOCK_GATE" 2>/dev/null || true)" = "$_wlg_cur" ]; then
+                rm -f "$LOCK_GATE" 2>/dev/null || true
+                continue
+            fi
+        elif [ -d "$LOCK_GATE" ]; then
+            if read_pid "$LOCK_GATE/pid" && pid_alive "$_rp"; then
+                :
+            else
+                rm -rf "$LOCK_GATE" 2>/dev/null || true
+                continue
             fi
         fi
         interruptible_sleep 1
@@ -664,7 +687,14 @@ watchdog_lock_gate_enter() {
 }
 
 watchdog_lock_gate_leave() {
-    rm -rf "$LOCK_GATE" 2>/dev/null || true
+    if [ -L "$LOCK_GATE" ]; then
+        _wlgl_cur="$(readlink "$LOCK_GATE" 2>/dev/null || true)"
+        case "$_wlgl_cur" in
+            "$$:"*) rm -f "$LOCK_GATE" 2>/dev/null || true ;;
+        esac
+    else
+        rm -rf "$LOCK_GATE" 2>/dev/null || true
+    fi
 }
 
 acquire_daemon_lock() {
@@ -893,10 +923,12 @@ run_iteration() {
     fi
 
     if [ "$STOP" = 1 ]; then
+        [ "$CORE_RC" -ne 0 ] || CORE_RC=${STOP_RC:-143}
         return 1
     fi
     run_core
     if [ "$STOP" = 1 ]; then
+        [ "$CORE_RC" -ne 0 ] || CORE_RC=${STOP_RC:-143}
         return 1
     fi
 
@@ -1085,6 +1117,9 @@ if [ "$ONCE" = 1 ]; then
         exit 1
     fi
     run_iteration || true
+    if [ "$STOP" = 1 ] && [ "$CORE_RC" -eq 0 ]; then
+        CORE_RC=${STOP_RC:-143}
+    fi
     exit "$CORE_RC"
 fi
 

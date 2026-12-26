@@ -379,7 +379,7 @@ rotate_lock_acquire() {
     _rla_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
     _rla_val="$$:$_rla_self"
     ROTATE_LOCK_VAL=""
-    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 2
     _rla_try=0
     while [ "$_rla_try" -lt 2 ]; do
         _rla_try=$((_rla_try + 1))
@@ -387,7 +387,11 @@ rotate_lock_acquire() {
             ROTATE_LOCK_VAL="$_rla_val"
             return 0
         fi
-        [ -L "$_rla_lock" ] || return 1
+        if [ ! -e "$_rla_lock" ] && [ ! -L "$_rla_lock" ]; then
+            # Filesystem/ENOSPC error creating lock: caller should emergency-truncate.
+            return 2
+        fi
+        [ -L "$_rla_lock" ] || return 2
         _rla_cur="$(readlink "$_rla_lock" 2>/dev/null || true)"
         _rla_pid=${_rla_cur%%:*}
         _rla_tok=${_rla_cur#*:}
@@ -410,7 +414,7 @@ rotate_lock_acquire() {
             return 1
         fi
         if [ -L "$_rla_lock" ] && [ "$(readlink "$_rla_lock" 2>/dev/null || true)" = "$_rla_cur" ]; then
-            rm -f "$_rla_lock" 2>/dev/null || return 1
+            rm -f "$_rla_lock" 2>/dev/null || return 2
         fi
     done
     return 1
@@ -426,9 +430,22 @@ rotate_lock_release() {
 }
 
 rotate_logs() {
-    rotate_lock_acquire || return 0
     _rl_max=$((LOG_MAX_KB * 1024))
     _rl_keep=$((LOG_KEEP_KB * 1024))
+    _rl_lrc=0
+    rotate_lock_acquire || _rl_lrc=$?
+    if [ "$_rl_lrc" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$_rl_lrc" -eq 2 ]; then
+        # Tmpfs full / lock creation error: still truncate oversized active logs in place.
+        for _rl_file in "$CLIENT_LOG" "$SUPERVISOR_LOG" "$WATCHDOG_LOG"; do
+            [ -f "$_rl_file" ] || continue
+            _rl_sz="$(wc -c < "$_rl_file" 2>/dev/null | tr -d ' \t\r\n')"
+            is_uint_str "$_rl_sz" && [ "$_rl_sz" -gt "$_rl_max" ] && : > "$_rl_file" 2>/dev/null || true
+        done
+        return 0
+    fi
     for _rl_file in "$CLIENT_LOG" "$SUPERVISOR_LOG" "$WATCHDOG_LOG"; do
         rotate_one_log "$_rl_file" "$_rl_max" "$_rl_keep"
     done
@@ -437,6 +454,11 @@ rotate_logs() {
 }
 
 schedule_log_timer() {
+    if [ -n "$TIMER_PID" ]; then
+        kill "$TIMER_PID" 2>/dev/null || true
+        wait "$TIMER_PID" 2>/dev/null || true
+        TIMER_PID=""
+    fi
     (
         _ts_pid=""
         trap 'if [ -n "$_ts_pid" ]; then kill "$_ts_pid" 2>/dev/null || true; fi; exit 0' TERM INT
@@ -508,26 +530,49 @@ on_log_tick() {
     return 0
 }
 
+MONO_MODE=""
+MONO_LAST=0
+if [ -r "${PSIPHON_UPTIME_FILE:-/proc/uptime}" ]; then
+    MONO_MODE="uptime"
+else
+    MONO_MODE="wall"
+fi
+
 mono_now() {
     _mn_file="${PSIPHON_UPTIME_FILE:-/proc/uptime}"
-    if [ -r "$_mn_file" ]; then
-        _mn_up="$(awk '{print $1; exit}' "$_mn_file" 2>/dev/null | cut -d. -f1)"
-        case "$_mn_up" in
-            ''|*[!0-9]*) ;;
-            *) printf '%s\n' "$_mn_up"; return 0 ;;
-        esac
+    if [ "$MONO_MODE" = "uptime" ]; then
+        _mn_up=""
+        if IFS='. ' read -r _mn_up _ < "$_mn_file" 2>/dev/null; then
+            case "$_mn_up" in
+                0) MONO_LAST=0; printf '0\n'; return 0 ;;
+                [1-9]*)
+                    case "$_mn_up" in
+                        *[!0-9]*) ;;
+                        *) MONO_LAST=$_mn_up; printf '%s\n' "$_mn_up"; return 0 ;;
+                    esac ;;
+            esac
+        fi
+        printf '%s\n' "$MONO_LAST"
+        return 0
     fi
     date +%s
 }
 
 interruptible_sleep() {
-    _is_deadline=$(( $(mono_now) + $1 ))
+    _is_dur=$1
+    _is_start="$(mono_now)"
+    _is_deadline=$((_is_start + _is_dur))
     while [ "$STOP" = 0 ] && [ "$ROTATE" = 0 ] && [ ! -f "$ROTATE_REQ" ]; do
         service_log_tick
         _is_now="$(mono_now)"
+        if [ "$_is_now" -lt "$_is_start" ]; then
+            _is_start=$_is_now
+            _is_deadline=$((_is_now + _is_dur))
+        fi
         [ "$_is_now" -lt "$_is_deadline" ] || break
         _is_rem=$((_is_deadline - _is_now))
         [ "$_is_rem" -ge 1 ] || _is_rem=1
+        [ "$_is_rem" -le "$_is_dur" ] || _is_rem=$_is_dur
         sleep "$_is_rem" &
         SLEEP_PID=$!
         # A trapped signal may have arrived between fork and assignment above.
@@ -535,6 +580,10 @@ interruptible_sleep() {
             kill "$SLEEP_PID" 2>/dev/null || true
         fi
         wait "$SLEEP_PID" 2>/dev/null || true
+        if [ -n "$SLEEP_PID" ]; then
+            kill "$SLEEP_PID" 2>/dev/null || true
+            wait "$SLEEP_PID" 2>/dev/null || true
+        fi
         SLEEP_PID=""
     done
 }
@@ -628,6 +677,10 @@ terminate_child() {
         sleep 1 &
         SLEEP_PID=$!
         wait "$SLEEP_PID" 2>/dev/null || true
+        if [ -n "$SLEEP_PID" ]; then
+            kill "$SLEEP_PID" 2>/dev/null || true
+            wait "$SLEEP_PID" 2>/dev/null || true
+        fi
         SLEEP_PID=""
     done
 
@@ -692,15 +745,40 @@ wait_for_child() {
 }
 
 sup_lock_gate_enter() {
+    _slg_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _slg_val="$$:$_slg_self"
     _slg_try=0
     while [ "$_slg_try" -lt 10 ]; do
         _slg_try=$((_slg_try + 1))
-        if mkdir "$SUP_LOCK_GATE" 2>/dev/null; then
-            printf '%s\n' "$$" > "$SUP_LOCK_GATE/pid" 2>/dev/null || true
+        if ln -s "$_slg_val" "$SUP_LOCK_GATE" 2>/dev/null; then
             return 0
         fi
-        if [ -d "$SUP_LOCK_GATE" ] && read_pid "$SUP_LOCK_GATE/pid"; then
-            if ! pid_alive "$_rp"; then
+        if [ -L "$SUP_LOCK_GATE" ]; then
+            _slg_cur="$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)"
+            _slg_pid=${_slg_cur%%:*}
+            _slg_tok=${_slg_cur#*:}
+            [ "$_slg_tok" = "$_slg_cur" ] && _slg_tok=""
+            _slg_live=0
+            case "$_slg_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if pid_alive "$_slg_pid"; then
+                        if [ -n "$_slg_tok" ] && [ "$_slg_tok" != "alive" ]; then
+                            _slg_id="$(proc_identity "$_slg_pid" 2>/dev/null || true)"
+                            [ -n "$_slg_id" ] && [ "$_slg_id" = "$_slg_tok" ] && _slg_live=1
+                        else
+                            _slg_live=1
+                        fi
+                    fi ;;
+            esac
+            if [ "$_slg_live" = 0 ] && [ "$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)" = "$_slg_cur" ]; then
+                rm -f "$SUP_LOCK_GATE" 2>/dev/null || true
+                continue
+            fi
+        elif [ -d "$SUP_LOCK_GATE" ]; then
+            if read_pid "$SUP_LOCK_GATE/pid" && pid_alive "$_rp"; then
+                :
+            else
                 rm -rf "$SUP_LOCK_GATE" 2>/dev/null || true
                 continue
             fi
@@ -713,7 +791,14 @@ sup_lock_gate_enter() {
 }
 
 sup_lock_gate_leave() {
-    rm -rf "$SUP_LOCK_GATE" 2>/dev/null || true
+    if [ -L "$SUP_LOCK_GATE" ]; then
+        _slgl_cur="$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)"
+        case "$_slgl_cur" in
+            "$$:"*) rm -f "$SUP_LOCK_GATE" 2>/dev/null || true ;;
+        esac
+    else
+        rm -rf "$SUP_LOCK_GATE" 2>/dev/null || true
+    fi
 }
 
 release_supervisor_lock() {
@@ -796,7 +881,8 @@ cleanup() {
         wait "$CHILD_PID" 2>/dev/null || true
     fi
     CHILD_PID=""
-    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ"
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ" \
+          "$CLIENT_LOG.1.tmp.$$" "$SUPERVISOR_LOG.1.tmp.$$" "$WATCHDOG_LOG.1.tmp.$$" 2>/dev/null || true
     if [ "$_cl_rc" = 0 ]; then
         STATE="stopped"
     else

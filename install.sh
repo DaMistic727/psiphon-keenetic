@@ -2986,7 +2986,7 @@ stop_service_minimal() {
 
 start_service_minimal() {
     [ -x "$INIT_DEST" ] || return 1
-    if ! PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
+    if ! PSIPHON_INSTANCE=default PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
         return 1
     fi
     _ssm_i=0
@@ -3647,11 +3647,11 @@ if [ "$UPDATE" != 1 ] && [ "$HAVE_POOL" = 1 ]; then
                 v = s
                 seen = 1
             }
-            END { if (seen) print v }
+            END { if (seen) print "1:" v }
         ' "$SETTINGS" 2>/dev/null || true)"
-        if [ -n "$_chk_deny_file" ]; then
-            _chk_deny="$_chk_deny_file"
-        fi
+        case "$_chk_deny_file" in
+            1:*) _chk_deny="${_chk_deny_file#1:}" ;;
+        esac
     fi
     _chk_deny="$(printf '%s' "$_chk_deny" | LC_ALL=C tr ',\011' '  ' | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
     _chk_allowed=0

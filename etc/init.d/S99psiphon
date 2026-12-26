@@ -907,13 +907,17 @@ collect_other_instance_pids() {
     _coi_pids=""
     _coi_add_link_pid() {
         _calp_path=$1
-        [ -L "$_calp_path" ] || return 0
-        _calp_val="$(readlink "$_calp_path" 2>/dev/null || true)"
-        _calp_pid=${_calp_val%%:*}
-        case "$_calp_pid" in
-            ''|*[!0-9]*) ;;
-            *) _coi_pids="$_coi_pids $_calp_pid" ;;
-        esac
+        if [ -L "$_calp_path" ]; then
+            _calp_val="$(readlink "$_calp_path" 2>/dev/null || true)"
+            _calp_pid=${_calp_val%%|*}
+            _calp_pid=${_calp_pid%%:*}
+            case "$_calp_pid" in
+                ''|*[!0-9]*) ;;
+                *) _coi_pids="$_coi_pids $_calp_pid" ;;
+            esac
+        elif [ -d "$_calp_path" ] && read_pid "$_calp_path/pid"; then
+            _coi_pids="$_coi_pids $_rp"
+        fi
     }
     if [ "$INSTANCE" != "default" ]; then
         for _coi_pf in "$ROOT/tmp/psiphon/run/supervisor.pid" \
@@ -926,7 +930,7 @@ collect_other_instance_pids() {
         if read_pid "$ROOT/tmp/psiphon/run/watchdog.lock/pid"; then
             _coi_pids="$_coi_pids $_rp"
         fi
-        _coi_add_link_pid "$ROOT/tmp/psiphon/state/watchdog.lock"
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/watchdog.check.lock"
         _coi_add_link_pid "$ROOT/tmp/psiphon/run/watchdog.lock.arbiter"
         _coi_add_link_pid "$ROOT/tmp/psiphon/run/supervisor.lock"
     fi
@@ -945,7 +949,7 @@ collect_other_instance_pids() {
             if read_pid "$_coi_dir/run/watchdog.lock/pid"; then
                 _coi_pids="$_coi_pids $_rp"
             fi
-            _coi_add_link_pid "$_coi_dir/state/watchdog.lock"
+            _coi_add_link_pid "$_coi_dir/run/watchdog.check.lock"
             _coi_add_link_pid "$_coi_dir/run/watchdog.lock.arbiter"
             _coi_add_link_pid "$_coi_dir/run/supervisor.lock"
         done
@@ -1016,9 +1020,11 @@ pid_belongs_to_instance() {
     # 3. Fallback without /proc/<pid>/environ (e.g. macOS): never blindly kill
     # another instance's one-shot psiphon-watchdog during single-instance ops.
     if cmd_matches_name "$_pbi_pid" "psiphon-watchdog"; then
-        if [ -L "$STATE_DIR/watchdog.lock" ]; then
-            _pbi_wl="$(readlink "$STATE_DIR/watchdog.lock" 2>/dev/null || true)"
-            [ "${_pbi_wl%%:*}" = "$_pbi_pid" ] && return 0
+        if [ -L "$RUN_DIR/watchdog.check.lock" ]; then
+            _pbi_wl="$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
+            [ "${_pbi_wl%%|*}" = "$_pbi_pid" ] && return 0
+        elif [ -d "$RUN_DIR/watchdog.check.lock" ] && read_pid "$RUN_DIR/watchdog.check.lock/pid"; then
+            [ "$_rp" = "$_pbi_pid" ] && return 0
         fi
         if [ "$INIT_ALL_INSTANCES" != "1" ]; then
             if [ "$INSTANCE" != "default" ] || [ -d "$PREFIX/etc/psiphon/instances" ]; then
@@ -1104,11 +1110,14 @@ stop_process() {
 
     for _sp_sig in TERM KILL; do
         pid_alive "$_sp_pid" || break
-        if [ "$(proc_identity "$_sp_pid" 2>/dev/null || true)" != "$_sp_init" ]; then
+        _sp_cur="$(proc_identity "$_sp_pid" 2>/dev/null || true)"
+        if [ "$_sp_cur" != "$_sp_init" ]; then
+            pid_alive "$_sp_pid" || break
             echo "psiphon: $_sp_label (PID $_sp_pid) identity changed; refusing SIG$_sp_sig" >&2
             return 1
         fi
         if ! cmd_matches_name "$_sp_pid" "$_sp_name"; then
+            pid_alive "$_sp_pid" || break
             echo "psiphon: $_sp_label (PID $_sp_pid) argv changed; refusing SIG$_sp_sig" >&2
             return 1
         fi
@@ -1287,15 +1296,19 @@ do_start() {
         # a valid client.pid. Stop that orphan before starting a fresh supervisor.
         if pid_record_read "$CLIENT_PID_FILE"; then
             _cli=$REC_PID
-            if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
-               cmd_matches_name "$_cli" "psiphon-run"; then
+            if cmd_matches_name "$_cli" "psiphon-tunnel-core"; then
                 echo "psiphon: found orphan client (PID $_cli); stopping it"
-                stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
+                stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client" || return 1
+            elif cmd_matches_name "$_cli" "psiphon-run"; then
+                echo "psiphon: found orphan client (PID $_cli); stopping it"
+                stop_process "$CLIENT_PID_FILE" "psiphon-run" 10 "client" || return 1
             else
                 rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
             fi
+        else
+            rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
         fi
-        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ"
+        rm -f "$ROTATE_REQ"
         stop_orphans
 
         [ -x "$SUPERVISOR_BIN" ] || {
@@ -1736,6 +1749,21 @@ init_recover_transaction() {
         return 0
     fi
     if [ -n "$_irt_from" ]; then
+        for _irt_sb in "$PREFIX/etc/psiphon/instances" "$ROOT/tmp/psiphon/instances"; do
+            [ -d "$_irt_sb" ] || continue
+            for _irt_sd in "$_irt_sb"/*; do
+                [ -d "$_irt_sd" ] || continue
+                _irt_sn=${_irt_sd##*/}
+                case "$_irt_sn" in
+                    default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) continue ;;
+                esac
+                if [ -x "$INIT_DEST" ]; then
+                    PSIPHON_INSTANCE="$_irt_sn" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 \
+                        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+                fi
+            done
+        done
+        do_stop >/dev/null 2>&1 || true
         if [ -n "$(collect_project_pids)" ]; then
             stop_orphans >/dev/null 2>&1 || true
         fi
@@ -1838,7 +1866,7 @@ trap 'exit 143' TERM
 
 case "${1:-}" in
     start|stop|restart|watchdog-start|watchdog-stop|watchdog-restart)
-        ops_lock_acquire "$1" || exit 1
+        ops_lock_acquire "$1" || { return 1 2>/dev/null || exit 1; }
         ;;
 esac
 
@@ -1889,29 +1917,34 @@ case "${1:-}" in
            [ "$(init_autostart_enabled)" = "1" ]; then
             do_start || _start_all_rc=1
         else
-            init_recover_transaction || { return 1 2>/dev/null || exit 1; }
+            init_recover_transaction || { ops_lock_release; return 1 2>/dev/null || exit 1; }
         fi
         init_start_named_instances || _start_all_rc=1
+        ops_lock_release
         return "$_start_all_rc" 2>/dev/null || exit "$_start_all_rc"
         ;;
     stop)
         _stop_all_rc=0
         init_stop_named_instances || _stop_all_rc=1
         do_stop || _stop_all_rc=1
+        ops_lock_release
         return "$_stop_all_rc" 2>/dev/null || exit "$_stop_all_rc"
         ;;
     restart)
-        init_stop_named_instances || { return 1 2>/dev/null || exit 1; }
-        do_stop || { return 1 2>/dev/null || exit 1; }
+        if ! init_stop_named_instances || ! do_stop; then
+            ops_lock_release
+            return 1 2>/dev/null || exit 1
+        fi
         _restart_all_rc=0
         do_start || _restart_all_rc=1
         init_start_named_instances || _restart_all_rc=1
+        ops_lock_release
         return "$_restart_all_rc" 2>/dev/null || exit "$_restart_all_rc"
         ;;
     status) do_status ;;
-    watchdog-start) do_watchdog_start ;;
-    watchdog-stop) do_watchdog_stop ;;
-    watchdog-restart) do_watchdog_restart ;;
+    watchdog-start) _wd_rc=0; do_watchdog_start || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
+    watchdog-stop) _wd_rc=0; do_watchdog_stop || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
+    watchdog-restart) _wd_rc=0; do_watchdog_restart || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
     *)
         echo "usage: $0 {start|stop|restart|status|watchdog-start|watchdog-stop|watchdog-restart}" >&2
         exit 1

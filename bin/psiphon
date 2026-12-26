@@ -1701,7 +1701,7 @@ compute_status_extras() {
             is_canonical_uint "$_csf_ts" && [ "$_csf_ts" -gt 0 ] 2>/dev/null || return 0
             # Reject timestamps more than 60s in the future (clock skew / forged).
             [ "$_cse_now" -ge $((_csf_ts - 60)) ] 2>/dev/null || return 0
-            case "$_csf_int" in ''|*[!0-9]*) _csf_int=1800 ;; esac
+            is_canonical_uint "$_csf_int" || _csf_int=1800
             if [ "$_csf_int" -eq 0 ] 2>/dev/null; then
                 [ "$STATUS_LAST_CHECK" -gt 0 ] 2>/dev/null || return 0
                 [ "$_csf_ts" -ge $((STATUS_LAST_CHECK - 5)) ] 2>/dev/null || return 0
@@ -4394,7 +4394,7 @@ cli_start_and_verify() {
 
 cli_stop_service() {
     if [ -x "$INIT_SCRIPT" ]; then
-        "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+        (unset PSIPHON_INSTANCE; "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1) || true
     fi
     kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" ""
     kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
@@ -4610,10 +4610,28 @@ cli_recover_transaction() {
             return 1
         fi
     fi
-    rm -f "$CURRENT_FILE" "$PREFIX/bin/psiphon" "$PREFIX/sbin/psiphon-run" \
-        "$PREFIX/sbin/psiphon-supervisor" "$PREFIX/sbin/psiphon-watchdog" \
-        "$PREFIX/sbin/psiphon-watchdogd" "$PREFIX/sbin/psiphon-tunnel-core" \
-        "$INIT_SCRIPT" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
+    for _crt_lnk in \
+        "$PREFIX/bin/psiphon" \
+        "$PREFIX/sbin/psiphon-run" \
+        "$PREFIX/sbin/psiphon-supervisor" \
+        "$PREFIX/sbin/psiphon-watchdog" \
+        "$PREFIX/sbin/psiphon-watchdogd" \
+        "$PREFIX/sbin/psiphon-tunnel-core" \
+        "$PREFIX/sbin/psiphon-check-youtube" \
+        "$PREFIX/sbin/psiphon-check-gemini" \
+        "$PREFIX/sbin/psiphon-check-custom" \
+        "$PREFIX/sbin/psiphon-ndm" \
+        "$INIT_SCRIPT" \
+        "$TEMPLATE_LINK"
+    do
+        if [ -L "$_crt_lnk" ]; then
+            _crt_tgt="$(readlink "$_crt_lnk" 2>/dev/null || true)"
+            case "$_crt_tgt" in
+                "$LIB_DIR"/*) rm -f "$_crt_lnk" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CURRENT_FILE" "$CONFIG_FILE" 2>/dev/null || true
     if [ "$CLI_TXN_SETTINGS_EXISTED" = "0" ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
         rmdir "$PREFIX/etc/psiphon" 2>/dev/null || true
@@ -6151,17 +6169,10 @@ ${_dic_egm}"
                 echo "psiphon: instance '$_did_name' watchdogd (PID $REC_PID) is still running; refusing to delete" >&2
                 return 1
             fi
-            if [ -L "$_did_tmp/ops.lock" ]; then
-                _did_lk="$(readlink "$_did_tmp/ops.lock" 2>/dev/null || true)"
-                _did_lk_pid=${_did_lk%%:*}
-                case "$_did_lk_pid" in
-                    ''|*[!0-9]*) ;;
-                    *)
-                        if pid_alive "$_did_lk_pid"; then
-                            echo "psiphon: instance '$_did_name' has an active lock (PID $_did_lk_pid); refusing to delete" >&2
-                            return 1
-                        fi ;;
-                esac
+            ops_lock_snapshot_at "$_did_tmp/ops.lock"
+            if [ "$SNAP_TYPE" != "missing" ] && ops_lock_snapshot_live; then
+                echo "psiphon: instance '$_did_name' has an active lock (PID $SNAP_PID, ${SNAP_OP:-operation}); refusing to delete" >&2
+                return 1
             fi
             if [ -e "$_did_tmp" ] || [ -L "$_did_tmp" ]; then
                 rm -rf "$_did_tmp" || {

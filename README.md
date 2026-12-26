@@ -87,7 +87,7 @@ psiphon update --check      # проверить наличие обновлен
 psiphon update              # обновиться до последнего релиза
 psiphon rollback            # вернуться к предыдущей рабочей версии
 psiphon remove              # полностью удалить сервис и все его следы (алиас uninstall)
-psiphon uninstall           # то же самое; --keep-config сохранит настройки и data
+psiphon uninstall           # то же самое; --keep-config сохранит настройки и data профиля default (откажется при наличии именованных профилей)
 ```
 
 *Если команда `psiphon` не найдена, используйте полный путь `/opt/bin/psiphon` или добавьте `/opt/bin` в `PATH`.*

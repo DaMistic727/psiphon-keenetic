@@ -2833,7 +2833,42 @@ un_remove_temp_leftovers() {
     done
 }
 
+un_can_keep_all_configs() {
+    for _uck_base in \
+        "$PREFIX/etc/psiphon/instances" \
+        "$PREFIX/var/lib/psiphon/instances" \
+        "$PREFIX/etc/psiphon/.saved-instances" \
+        "$PREFIX/var/lib/psiphon/.saved-instances"; do
+        [ ! -L "$_uck_base" ] || {
+            echo "psiphon: cannot preserve named instances with --keep-config (unexpected symlink $_uck_base); uninstall cancelled" >&2
+            return 1
+        }
+        if [ ! -d "$_uck_base" ]; then
+            if [ -e "$_uck_base" ]; then
+                echo "psiphon: cannot preserve named instances with --keep-config (unexpected path $_uck_base); uninstall cancelled" >&2
+                return 1
+            fi
+            continue
+        fi
+        if [ ! -r "$_uck_base" ] || [ ! -x "$_uck_base" ]; then
+            echo "psiphon: cannot inspect $_uck_base for --keep-config; uninstall cancelled" >&2
+            return 1
+        fi
+        for _uck_item in "$_uck_base"/* "$_uck_base"/.[!.]* "$_uck_base"/..?*; do
+            if [ -e "$_uck_item" ] || [ -L "$_uck_item" ]; then
+                echo "psiphon: cannot preserve named/archived instances with package --keep-config (found $_uck_item); delete them explicitly or run full uninstall without --keep-config" >&2
+                return 1
+            fi
+        done
+    done
+    return 0
+}
+
 do_uninstall() {
+    if [ "$INSTANCE" != "default" ]; then
+        echo "psiphon: uninstall is a package-wide operation and requires default context (use 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
+        return 2
+    fi
     _un_yes=0
     _un_keep=0
     while [ "$#" -gt 0 ]; do
@@ -2848,6 +2883,9 @@ do_uninstall() {
         esac
     done
     require_root || return 1
+    if [ "$_un_keep" = 1 ]; then
+        un_can_keep_all_configs || return 2
+    fi
     if [ "$_un_yes" != 1 ]; then
         if ! ( : < /dev/tty > /dev/tty ) 2>/dev/null; then
             echo "psiphon: uninstall needs confirmation; no usable /dev/tty (re-run with --yes)" >&2
@@ -2866,9 +2904,13 @@ do_uninstall() {
         fi
     fi
 
+    OPS_LOCK="$TMPBASE/psiphon.ops.lock"
     ops_lock_acquire "uninstall" || return 1
+    if [ "$_un_keep" = 1 ]; then
+        un_can_keep_all_configs || return 2
+    fi
     if [ -x "$INIT_SCRIPT" ]; then
-        "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+        (unset PSIPHON_INSTANCE; "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1) || true
     fi
     kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" ""
     kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
@@ -5688,20 +5730,106 @@ do_instance() {
                 echo "psiphon: pass --yes to confirm deleting instance '$_did_name'" >&2
                 return 2
             fi
+            _did_etc="$PREFIX/etc/psiphon/instances/$_did_name"
+            _did_var="$PREFIX/var/lib/psiphon/instances/$_did_name"
+            _did_tmp="$ROOT/tmp/psiphon/instances/$_did_name"
+            if [ ! -d "$_did_etc" ] || [ -L "$_did_etc" ] || [ ! -f "$_did_etc/settings.conf" ] || [ -L "$_did_etc/settings.conf" ]; then
+                echo "psiphon: instance '$_did_name' does not exist" >&2
+                return 2
+            fi
             require_root || return 1
             OPS_LOCK="$TMPBASE/psiphon.ops.lock"
             ops_lock_acquire "instance-delete" || return 1
+            if [ ! -d "$_did_etc" ] || [ -L "$_did_etc" ] || [ ! -f "$_did_etc/settings.conf" ] || [ -L "$_did_etc/settings.conf" ]; then
+                echo "psiphon: instance '$_did_name' does not exist" >&2
+                return 2
+            fi
+            _did_etc_arch_dir="$PREFIX/etc/psiphon/.saved-instances"
+            _did_var_arch_dir="$PREFIX/var/lib/psiphon/.saved-instances"
+            _did_etc_arch="$_did_etc_arch_dir/$_did_name"
+            _did_var_arch="$_did_var_arch_dir/$_did_name"
+            if [ "$_did_keep" = 1 ]; then
+                if [ -e "$_did_etc_arch" ] || [ -L "$_did_etc_arch" ] || [ -e "$_did_var_arch" ] || [ -L "$_did_var_arch" ]; then
+                    echo "psiphon: archived backup already exists for '$_did_name' ($_did_etc_arch / $_did_var_arch); remove or rename it first" >&2
+                    return 1
+                fi
+            fi
             if [ -x "$INIT_SCRIPT" ]; then
-                PSIPHON_INSTANCE="$_did_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+                if ! PSIPHON_INSTANCE="$_did_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1; then
+                    echo "psiphon: failed to stop instance '$_did_name'; refusing to delete" >&2
+                    return 1
+                fi
             fi
-            rm -rf "$ROOT/tmp/psiphon/instances/$_did_name" 2>/dev/null || true
+            # Verify no tracked process of this instance survived stop before deleting state.
+            if pid_record_read "$_did_tmp/run/supervisor.pid" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+                echo "psiphon: instance '$_did_name' supervisor (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            if pid_record_read "$_did_tmp/run/client.pid" && \
+               { cmd_matches_name "$REC_PID" "psiphon-tunnel-core" || cmd_matches_name "$REC_PID" "psiphon-run"; }; then
+                echo "psiphon: instance '$_did_name' client (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            if pid_record_read "$_did_tmp/run/watchdogd.pid" && cmd_matches_name "$REC_PID" "psiphon-watchdogd"; then
+                echo "psiphon: instance '$_did_name' watchdogd (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            if [ -L "$_did_tmp/ops.lock" ]; then
+                _did_lk="$(readlink "$_did_tmp/ops.lock" 2>/dev/null || true)"
+                _did_lk_pid=${_did_lk%%:*}
+                case "$_did_lk_pid" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if pid_alive "$_did_lk_pid"; then
+                            echo "psiphon: instance '$_did_name' has an active lock (PID $_did_lk_pid); refusing to delete" >&2
+                            return 1
+                        fi ;;
+                esac
+            fi
+            if [ -e "$_did_tmp" ] || [ -L "$_did_tmp" ]; then
+                rm -rf "$_did_tmp" || {
+                    echo "psiphon: failed to remove runtime directory $_did_tmp" >&2
+                    return 1
+                }
+            fi
             if [ "$_did_keep" != 1 ]; then
-                rm -rf "$PREFIX/etc/psiphon/instances/$_did_name" \
-                       "$PREFIX/var/lib/psiphon/instances/$_did_name" 2>/dev/null || true
+                rm -rf "$_did_etc" "$_did_var" || {
+                    echo "psiphon: failed to remove instance files for '$_did_name'" >&2
+                    return 1
+                }
+                echo "psiphon: deleted instance '$_did_name'"
             else
-                rm -f "$PREFIX/etc/psiphon/instances/$_did_name/psiphon.config" 2>/dev/null || true
+                (umask 077; mkdir -p "$_did_etc_arch_dir") || {
+                    echo "psiphon: failed to create archive directory $_did_etc_arch_dir" >&2
+                    return 1
+                }
+                if [ -L "$_did_etc_arch_dir" ] || [ ! -d "$_did_etc_arch_dir" ]; then
+                    echo "psiphon: invalid archive directory $_did_etc_arch_dir" >&2
+                    return 1
+                fi
+                rm -f "$_did_etc/psiphon.config" || {
+                    echo "psiphon: failed to remove generated config for '$_did_name'" >&2
+                    return 1
+                }
+                mv "$_did_etc" "$_did_etc_arch" || {
+                    echo "psiphon: failed to archive settings for '$_did_name'" >&2
+                    return 1
+                }
+                _did_var_archived=0
+                if [ -d "$_did_var" ] && [ ! -L "$_did_var" ]; then
+                    if ! (umask 077; mkdir -p "$_did_var_arch_dir") || [ -L "$_did_var_arch_dir" ] || [ ! -d "$_did_var_arch_dir" ] || ! mv "$_did_var" "$_did_var_arch"; then
+                        mv "$_did_etc_arch" "$_did_etc" 2>/dev/null || true
+                        echo "psiphon: failed to archive datastore for '$_did_name'" >&2
+                        return 1
+                    fi
+                    _did_var_archived=1
+                fi
+                if [ "$_did_var_archived" = 1 ]; then
+                    echo "psiphon: deleted instance '$_did_name' (archived config in $_did_etc_arch and data in $_did_var_arch)"
+                else
+                    echo "psiphon: deleted instance '$_did_name' (archived config in $_did_etc_arch)"
+                fi
             fi
-            echo "psiphon: deleted instance '$_did_name'"
             return 0
             ;;
         *)
@@ -5746,6 +5874,14 @@ if [ "$#" -eq 0 ]; then
         set -- menu
     fi
 fi
+
+case "$INSTANCE:${1:-status}" in
+    default:*) ;;
+    *:uninstall|*:remove|*:update|*:rollback)
+        echo "psiphon: '${1}' is a package-wide operation and cannot be run with -i $INSTANCE (use default context, or 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
+        exit 2
+        ;;
+esac
 
 case "${1:-status}" in
     instance)
@@ -5976,7 +6112,15 @@ case "${1:-status}" in
         ;;
     ndm)
         shift
-        case "${1:-status}" in
+        case "$INSTANCE:${1:-status}" in
+    default:*) ;;
+    *:uninstall|*:remove|*:update|*:rollback)
+        echo "psiphon: '${1}' is a package-wide operation and cannot be run with -i $INSTANCE (use default context, or 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
+        exit 2
+        ;;
+esac
+
+case "${1:-status}" in
             setup|remove) require_root || exit 1 ;;
         esac
         do_ndm "$@"

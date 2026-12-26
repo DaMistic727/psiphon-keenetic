@@ -2712,6 +2712,41 @@ remove_temp_leftovers() {
     done
 }
 
+can_keep_all_configs() {
+    for _cka_base in \
+        "$SETTINGS_DIR/instances" \
+        "$VAR_DIR/instances" \
+        "$SETTINGS_DIR/.saved-instances" \
+        "$VAR_DIR/.saved-instances"; do
+        [ ! -L "$_cka_base" ] || {
+            printf 'uninstall.sh: cannot preserve named instances with --keep-config (unexpected symlink %s); uninstall cancelled\n' "$_cka_base" >&2
+            return 1
+        }
+        if [ ! -d "$_cka_base" ]; then
+            if [ -e "$_cka_base" ]; then
+                printf 'uninstall.sh: cannot preserve named instances with --keep-config (unexpected path %s); uninstall cancelled\n' "$_cka_base" >&2
+                return 1
+            fi
+            continue
+        fi
+        if [ ! -r "$_cka_base" ] || [ ! -x "$_cka_base" ]; then
+            printf 'uninstall.sh: cannot inspect %s for --keep-config; uninstall cancelled\n' "$_cka_base" >&2
+            return 1
+        fi
+        for _cka_item in "$_cka_base"/* "$_cka_base"/.[!.]* "$_cka_base"/..?*; do
+            if [ -e "$_cka_item" ] || [ -L "$_cka_item" ]; then
+                printf 'uninstall.sh: cannot preserve named/archived instances with --keep-config (found %s); delete them explicitly or run full uninstall without --keep-config\n' "$_cka_item" >&2
+                return 1
+            fi
+        done
+    done
+    return 0
+}
+
+if [ "$KEEP_CONFIG" = 1 ]; then
+    can_keep_all_configs || exit 2
+fi
+
 confirm_uninstall || exit 1
 
 trap 'ops_lock_release' 0
@@ -2720,10 +2755,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 ops_lock_acquire "uninstall" || exit 1
 
+if [ "$KEEP_CONFIG" = 1 ]; then
+    can_keep_all_configs || exit 2
+fi
+
 # 1. Stop the service through the installed init script if it still exists,
 #    then sweep any remaining project process (including untracked orphans).
 if [ -x "$INIT_DEST" ]; then
-    "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+    (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
 fi
 kill_all_project_processes || true
 

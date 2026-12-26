@@ -82,18 +82,43 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psiphon-cust.XXXXXX" 2>/dev/null)" || {
     printf 'verdict=local-error detail=mktemp-failed\n'
     exit 5
 }
+ACTIVE_CURL_PID=""
+CURL_OUT=""
+CURL_RC=0
 cleanup() {
+    if [ -n "$ACTIVE_CURL_PID" ]; then
+        kill -TERM "$ACTIVE_CURL_PID" 2>/dev/null || true
+        wait "$ACTIVE_CURL_PID" 2>/dev/null || true
+        ACTIVE_CURL_PID=""
+    fi
     rm -rf "$WORK_DIR" 2>/dev/null || true
 }
-trap cleanup 0 1 2 15
+trap 'cleanup' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_curl() {
+    CURL_OUT=""
+    CURL_RC=0
+    _rc_f="$WORK_DIR/curl.out"
+    rm -f "$_rc_f" 2>/dev/null || true
+    curl "$@" > "$_rc_f" 2>/dev/null &
+    ACTIVE_CURL_PID=$!
+    wait "$ACTIVE_CURL_PID" 2>/dev/null || CURL_RC=$?
+    ACTIVE_CURL_PID=""
+    if [ -r "$_rc_f" ]; then
+        CURL_OUT="$(tr -d ' \t\r\n' < "$_rc_f" 2>/dev/null || true)"
+    fi
+}
 
 BODY="$WORK_DIR/body"
 
-_http="$(curl -q -sS --proto =https --connect-timeout 5 --max-time "$TIMEOUT" \
+run_curl -q -sS --proto =https --connect-timeout 5 --max-time "$TIMEOUT" \
     --max-filesize 262144 --socks5-hostname "$SOCKS" \
-    -o "$BODY" -w '%{http_code}' -- "$URL" 2>/dev/null)"
-_rc=$?
-_http="$(printf '%s' "$_http" | tr -d ' \t\r\n')"
+    -o "$BODY" -w '%{http_code}' -- "$URL"
+_rc=$CURL_RC
+_http=$CURL_OUT
 
 if is_local_curl_rc "$_rc"; then
     printf 'verdict=local-error detail=curl-rc-%s\n' "$_rc"

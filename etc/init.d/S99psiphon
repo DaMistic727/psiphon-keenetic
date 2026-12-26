@@ -1053,7 +1053,9 @@ stop_orphans() {
 }
 
 # Stop a process only if its PID file still names a live process whose start
-# token and exact argv token belong to this installation.
+# token and exact argv token belong to this installation. Re-verifies process
+# identity before SIGKILL and fails closed (preserving PID files) if the
+# process does not exit.
 stop_process() {
     _sp_pidfile=$1
     _sp_name=$2
@@ -1070,24 +1072,50 @@ stop_process() {
         return 0
     fi
 
-    kill -TERM "$_sp_pid" 2>/dev/null || true
-    _sp_i=0
-    while pid_alive "$_sp_pid" && [ "$_sp_i" -lt "$_sp_grace" ]; do
-        sleep 1
-        _sp_i=$((_sp_i + 1))
-    done
+    _sp_init="$(proc_identity "$_sp_pid" 2>/dev/null || true)"
+    if [ -z "$_sp_init" ]; then
+        if ! pid_alive "$_sp_pid"; then
+            rm -f "$_sp_pidfile" "$_sp_pidfile.start" 2>/dev/null || true
+            return 0
+        fi
+        echo "psiphon: cannot verify identity of $_sp_label (PID $_sp_pid); refusing signal" >&2
+        return 1
+    fi
 
-    if pid_alive "$_sp_pid"; then
-        echo "psiphon: $_sp_label (PID $_sp_pid) did not stop in ${_sp_grace}s; sending SIGKILL" >&2
-        kill -KILL "$_sp_pid" 2>/dev/null || true
+    for _sp_sig in TERM KILL; do
+        pid_alive "$_sp_pid" || break
+        if [ "$(proc_identity "$_sp_pid" 2>/dev/null || true)" != "$_sp_init" ]; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) identity changed; refusing SIG$_sp_sig" >&2
+            return 1
+        fi
+        if ! cmd_matches_name "$_sp_pid" "$_sp_name"; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) argv changed; refusing SIG$_sp_sig" >&2
+            return 1
+        fi
+        if [ "$_sp_sig" = "KILL" ]; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) did not stop in ${_sp_grace}s; sending SIGKILL" >&2
+        fi
+        if ! kill "-$_sp_sig" "$_sp_pid" 2>/dev/null; then
+            pid_alive "$_sp_pid" && return 1
+            break
+        fi
+        _sp_limit=$_sp_grace
+        [ "$_sp_sig" = "KILL" ] && _sp_limit=3
         _sp_i=0
-        while pid_alive "$_sp_pid" && [ "$_sp_i" -lt 3 ]; do
+        while pid_alive "$_sp_pid" && [ "$_sp_i" -lt "$_sp_limit" ]; do
             sleep 1
             _sp_i=$((_sp_i + 1))
         done
+    done
+
+    if pid_alive "$_sp_pid"; then
+        if [ "$(proc_identity "$_sp_pid" 2>/dev/null || true)" = "$_sp_init" ]; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) did not stop after SIGKILL" >&2
+            return 1
+        fi
     fi
 
-    rm -f "$_sp_pidfile" "$_sp_pidfile.start"
+    rm -f "$_sp_pidfile" "$_sp_pidfile.start" || return 1
     return 0
 }
 
@@ -1163,21 +1191,27 @@ do_watchdog_stop() {
     fi
 
     if [ -n "$WD_PID" ]; then
+        _wd_init="$(proc_identity "$WD_PID" 2>/dev/null || true)"
         echo "psiphon: stopping watchdogd (PID $WD_PID)"
-        kill -TERM "$WD_PID" 2>/dev/null || true
-        _wd_i=0
-        while pid_alive "$WD_PID" && [ "$_wd_i" -lt 15 ]; do
-            sleep 1
-            _wd_i=$((_wd_i + 1))
-        done
-        if pid_alive "$WD_PID"; then
-            echo "psiphon: watchdogd (PID $WD_PID) did not stop in 15s; sending SIGKILL" >&2
-            kill -KILL "$WD_PID" 2>/dev/null || true
+        if [ -n "$_wd_init" ]; then
+            kill -TERM "$WD_PID" 2>/dev/null || true
             _wd_i=0
-            while pid_alive "$WD_PID" && [ "$_wd_i" -lt 3 ]; do
+            while pid_alive "$WD_PID" && [ "$_wd_i" -lt 15 ]; do
                 sleep 1
                 _wd_i=$((_wd_i + 1))
             done
+            if pid_alive "$WD_PID"; then
+                if [ "$(proc_identity "$WD_PID" 2>/dev/null || true)" = "$_wd_init" ] && \
+                   cmd_matches_name "$WD_PID" "psiphon-watchdogd"; then
+                    echo "psiphon: watchdogd (PID $WD_PID) did not stop in 15s; sending SIGKILL" >&2
+                    kill -KILL "$WD_PID" 2>/dev/null || true
+                    _wd_i=0
+                    while pid_alive "$WD_PID" && [ "$_wd_i" -lt 3 ]; do
+                        sleep 1
+                        _wd_i=$((_wd_i + 1))
+                    done
+                fi
+            fi
         fi
     else
         echo "psiphon: watchdogd not running"
@@ -1369,7 +1403,7 @@ do_stop() {
         _sup=$REC_PID
         if cmd_matches_name "$_sup" "psiphon-supervisor"; then
             echo "psiphon: stopping (supervisor PID $_sup)"
-            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 15 "supervisor"
+            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 15 "supervisor" || _stop_rc=1
         else
             rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
         fi
@@ -1379,19 +1413,25 @@ do_stop() {
     # the case where the supervisor had already died or was killed on timeout.
     if pid_record_read "$CLIENT_PID_FILE"; then
         _cli=$REC_PID
-        if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
-           cmd_matches_name "$_cli" "psiphon-run"; then
+        if cmd_matches_name "$_cli" "psiphon-tunnel-core"; then
             echo "psiphon: stopping orphan client (PID $_cli)"
-            stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
+            stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client" || _stop_rc=1
+        elif cmd_matches_name "$_cli" "psiphon-run"; then
+            echo "psiphon: stopping orphan client wrapper (PID $_cli)"
+            stop_process "$CLIENT_PID_FILE" "psiphon-run" 10 "client" || _stop_rc=1
         else
             rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
         fi
     fi
 
-    stop_orphans
-    rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$SUP_PID_FILE.start" \
-        "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
-    echo "psiphon: stopped"
+    if [ "$_stop_rc" = 0 ]; then
+        stop_orphans
+        rm -f "$ROTATE_REQ"
+        echo "psiphon: stopped"
+    else
+        rm -f "$ROTATE_REQ"
+        echo "psiphon: failed to stop service cleanly" >&2
+    fi
     return "$_stop_rc"
 }
 
@@ -1752,6 +1792,7 @@ init_start_named_instances() {
 init_stop_named_instances() {
     [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
     _istni_seen=""
+    _istni_rc=0
     for _istni_base in "$PREFIX/etc/psiphon/instances" "$ROOT/tmp/psiphon/instances"; do
         [ -d "$_istni_base" ] || continue
         for _istni_dir in "$_istni_base"/*; do
@@ -1762,10 +1803,10 @@ init_stop_named_instances() {
             esac
             case " $_istni_seen " in *" $_istni_name "*) continue ;; esac
             _istni_seen="$_istni_seen $_istni_name"
-            PSIPHON_INSTANCE="$_istni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" stop || true
+            PSIPHON_INSTANCE="$_istni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" stop || _istni_rc=1
         done
     done
-    return 0
+    return "$_istni_rc"
 }
 
 case "${1:-}" in
@@ -1774,12 +1815,14 @@ case "${1:-}" in
         init_start_named_instances
         ;;
     stop)
-        init_stop_named_instances
-        do_stop
+        _stop_all_rc=0
+        init_stop_named_instances || _stop_all_rc=1
+        do_stop || _stop_all_rc=1
+        exit "$_stop_all_rc"
         ;;
     restart)
-        init_stop_named_instances
-        do_stop
+        init_stop_named_instances || exit 1
+        do_stop || exit 1
         do_start || exit $?
         init_start_named_instances
         ;;

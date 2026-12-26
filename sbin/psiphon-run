@@ -237,7 +237,19 @@ mkdir -p "$DATA_DIR" || die "cannot create data directory: $DATA_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
 TMP_CFG="${CONFIG%/*}/.psiphon.config.$$"
-trap 'rm -f "$TMP_CFG"' 0 1 2 15
+RENDER_PID=""
+cleanup_render() {
+    if [ -n "$RENDER_PID" ]; then
+        kill -TERM "$RENDER_PID" 2>/dev/null || true
+        wait "$RENDER_PID" 2>/dev/null || true
+        RENDER_PID=""
+    fi
+    rm -f "$TMP_CFG" 2>/dev/null || true
+}
+trap 'cleanup_render' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 PSIPHON_DATA_ROOT="$DATA_DIR" \
 PSIPHON_SOCKS_PORT="$SOCKS_PORT" \
@@ -278,10 +290,15 @@ awk '
         }
         print line
     }
-' "$TEMPLATE" > "$TMP_CFG" || {
+' "$TEMPLATE" > "$TMP_CFG" &
+RENDER_PID=$!
+_render_rc=0
+wait "$RENDER_PID" || _render_rc=$?
+RENDER_PID=""
+if [ "$_render_rc" -ne 0 ]; then
     rm -f "$TMP_CFG"
     die "failed to render config from $TEMPLATE"
-}
+fi
 
 [ -s "$TMP_CFG" ] || {
     rm -f "$TMP_CFG"
@@ -307,7 +324,7 @@ mv -f "$TMP_CFG" "$CONFIG" || {
     rm -f "$TMP_CFG"
     die "cannot install rendered config: $CONFIG"
 }
-trap - 0 1 2 15
+trap - 0
 
 # The Entware curl package and the Go client both need the Entware CA bundle.
 CERT_FILE="$PREFIX/etc/ssl/certs/ca-certificates.crt"

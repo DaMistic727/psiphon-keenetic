@@ -4713,9 +4713,11 @@ write_transaction || {
 
 # --- Stop existing service, prepare settings/data ---------------------------
 
-if [ "$WAS_RUNNING" = 1 ] || [ -x "$INIT_DEST" ]; then
+if [ "$WAS_RUNNING" = 1 ] || [ -n "$WAS_RUNNING_INSTANCES" ] || [ -x "$INIT_DEST" ]; then
     if [ -x "$INIT_DEST" ]; then
-        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+        if ! (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1); then
+            _activate_failed "failed to stop running service before activation"
+        fi
     else
         stop_service_minimal
     fi

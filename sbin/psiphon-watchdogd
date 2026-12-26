@@ -65,6 +65,7 @@ fi
 
 ONCE=0
 STOP=0
+STOP_RC=0
 SLEEP_PID=""
 CHECK_PID=""
 LOCK_OWNED=0
@@ -525,6 +526,7 @@ wake_sleep() {
 
 on_stop() {
     STOP=1
+    STOP_RC=${1:-143}
     wake_sleep
     if [ -n "$CHECK_PID" ]; then
         kill -TERM "$CHECK_PID" 2>/dev/null || true
@@ -776,8 +778,8 @@ run_core() {
     if [ "$STOP" = 1 ]; then
         kill -TERM "$CHECK_PID" 2>/dev/null || true
     fi
-    wait "$CHECK_PID" 2>/dev/null
-    CORE_RC=$?
+    CORE_RC=0
+    wait "$CHECK_PID" 2>/dev/null || CORE_RC=$?
     if [ "$STOP" = 1 ]; then
         _rc_i=0
         while pid_alive "$CHECK_PID" && [ "$_rc_i" -lt 5 ]; do
@@ -790,8 +792,13 @@ run_core() {
         if pid_alive "$CHECK_PID"; then
             kill -KILL "$CHECK_PID" 2>/dev/null || true
         fi
-        wait "$CHECK_PID" 2>/dev/null || true
-        CORE_RC=$?
+        _rc_wait2=0
+        wait "$CHECK_PID" 2>/dev/null || _rc_wait2=$?
+        if [ "$_rc_wait2" -ne 0 ] && [ "$_rc_wait2" -ne 127 ]; then
+            CORE_RC=$_rc_wait2
+        elif [ "$CORE_RC" -eq 0 ]; then
+            CORE_RC=${STOP_RC:-143}
+        fi
     fi
     CHECK_PID=""
     return 0
@@ -983,7 +990,8 @@ run_iteration() {
     return 0
 }
 
-trap 'on_stop' INT TERM
+trap 'on_stop 130' INT
+trap 'on_stop 143' TERM
 trap '' HUP
 trap 'cleanup' 0
 
@@ -1010,6 +1018,7 @@ fi
 umask 077
 
 if [ "$ONCE" = 1 ]; then
+    trap 'on_stop 129' HUP
     load_settings
     normalize_settings
     if [ "$WATCHDOG_ENABLED" != "1" ]; then

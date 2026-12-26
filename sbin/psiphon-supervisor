@@ -341,11 +341,15 @@ rotate_one_log() {
     [ "$_ro_size" -gt "$_ro_max" ] || return 0
     _ro_tmp="${_ro_file}.1.tmp.$$"
     if tail -c "$_ro_keep" "$_ro_file" > "$_ro_tmp" 2>/dev/null; then
-        if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
-            : > "$_ro_file" 2>/dev/null || true
+        if [ "$_ro_keep" -eq 0 ] || [ -s "$_ro_tmp" ]; then
+            if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
+                : > "$_ro_file" 2>/dev/null || true
+            else
+                : > "$_ro_file" 2>/dev/null || true
+                rm -f "${_ro_file}.1" 2>/dev/null || true
+            fi
         else
             : > "$_ro_file" 2>/dev/null || true
-            rm -f "${_ro_file}.1" 2>/dev/null || true
         fi
         rm -f "$_ro_tmp" 2>/dev/null || true
     else
@@ -355,12 +359,67 @@ rotate_one_log() {
     return 0
 }
 
+ROTATE_LOCK_VAL=""
+
+rotate_lock_acquire() {
+    _rla_lock="$LOG_DIR/.rotate.lock"
+    _rla_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _rla_val="$$:$_rla_self"
+    ROTATE_LOCK_VAL=""
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    _rla_try=0
+    while [ "$_rla_try" -lt 2 ]; do
+        _rla_try=$((_rla_try + 1))
+        if ln -s "$_rla_val" "$_rla_lock" 2>/dev/null; then
+            ROTATE_LOCK_VAL="$_rla_val"
+            return 0
+        fi
+        [ -L "$_rla_lock" ] || return 1
+        _rla_cur="$(readlink "$_rla_lock" 2>/dev/null || true)"
+        _rla_pid=${_rla_cur%%:*}
+        _rla_tok=${_rla_cur#*:}
+        [ "$_rla_tok" = "$_rla_cur" ] && _rla_tok=""
+        _rla_live=0
+        case "$_rla_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if pid_alive "$_rla_pid"; then
+                    if [ -n "$_rla_tok" ] && [ "$_rla_tok" != "alive" ]; then
+                        _rla_id="$(proc_identity "$_rla_pid" 2>/dev/null || true)"
+                        [ -n "$_rla_id" ] && [ "$_rla_id" = "$_rla_tok" ] && _rla_live=1
+                    else
+                        _rla_live=1
+                    fi
+                fi
+                ;;
+        esac
+        if [ "$_rla_live" = 1 ]; then
+            return 1
+        fi
+        if [ -L "$_rla_lock" ] && [ "$(readlink "$_rla_lock" 2>/dev/null || true)" = "$_rla_cur" ]; then
+            rm -f "$_rla_lock" 2>/dev/null || return 1
+        fi
+    done
+    return 1
+}
+
+rotate_lock_release() {
+    _rlr_lock="$LOG_DIR/.rotate.lock"
+    if [ -n "${ROTATE_LOCK_VAL:-}" ] && [ -L "$_rlr_lock" ] && \
+       [ "$(readlink "$_rlr_lock" 2>/dev/null || true)" = "$ROTATE_LOCK_VAL" ]; then
+        rm -f "$_rlr_lock" 2>/dev/null || true
+    fi
+    ROTATE_LOCK_VAL=""
+}
+
 rotate_logs() {
+    rotate_lock_acquire || return 0
     _rl_max=$((LOG_MAX_KB * 1024))
     _rl_keep=$((LOG_KEEP_KB * 1024))
     for _rl_file in "$CLIENT_LOG" "$SUPERVISOR_LOG" "$WATCHDOG_LOG"; do
         rotate_one_log "$_rl_file" "$_rl_max" "$_rl_keep"
     done
+    rotate_lock_release
     return 0
 }
 
@@ -633,7 +692,9 @@ sup_lock_gate_enter() {
                 continue
             fi
         fi
-        sleep 1
+        sleep 1 &
+        _slg_sp=$!
+        wait "$_slg_sp" 2>/dev/null || true
     done
     return 1
 }
@@ -736,6 +797,7 @@ cleanup() {
         fi
     fi
     release_supervisor_lock
+    rotate_lock_release 2>/dev/null || true
     log_msg "stopped (exit=$_cl_rc)"
     exit "$_cl_rc"
 }

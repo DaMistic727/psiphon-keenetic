@@ -6016,16 +6016,43 @@ do_instance() {
                 cli_check_port_free_for_assign "$_dic_http" "HTTP" 1 || return 1
             fi
             _dic_mem_kb="$(meminfo_total_kb)"
-            if [ -n "$_dic_mem_kb" ]; then
+            if [ -n "$_dic_mem_kb" ] && is_canonical_uint "$_dic_mem_kb" && [ "$_dic_mem_kb" -gt 0 ] 2>/dev/null; then
+                _dic_lims="$_dic_mem"
                 _dic_inst_cnt=1
                 for _dic_en in $(cli_list_instances); do
-                    [ -n "$_dic_en" ] && _dic_inst_cnt=$((_dic_inst_cnt + 1))
+                    [ -n "$_dic_en" ] || continue
+                    _dic_inst_cnt=$((_dic_inst_cnt + 1))
+                    _dic_esf="$(cli_instance_settings_path "$_dic_en")"
+                    _dic_egm="$(cli_instance_setting_read "$_dic_esf" GOMEMLIMIT 64MiB)"
+                    _dic_lims="${_dic_lims}
+${_dic_egm}"
                 done
-                if is_canonical_uint "${_dic_mem_kb:-}" && [ "$_dic_mem_kb" -gt 0 ] 2>/dev/null; then
-                    _dic_est_kb=$((_dic_inst_cnt * 65536))
-                    if [ "$((_dic_est_kb * 4))" -gt "$((_dic_mem_kb * 3))" ] 2>/dev/null; then
-                        echo "psiphon: warning: $_dic_inst_cnt instances may approach router RAM (${_dic_mem_kb} KiB total); tune GOMEMLIMIT carefully" >&2
-                    fi
+                _dic_mstats="$(printf '%s\n' "$_dic_lims" | LC_ALL=C awk '
+                    {
+                        v = $0
+                        if (v == "off") { off++; next }
+                        if (v ~ /^[0-9]+(B|KiB|MiB|GiB|TiB)?$/) {
+                            num = v; sub(/[A-Za-z]*$/, "", num)
+                            unit = v; sub(/^[0-9]+/, "", unit)
+                            if (unit == "" || unit == "B") kib = int((num + 1023) / 1024)
+                            else if (unit == "KiB") kib = num + 0
+                            else if (unit == "MiB") kib = num * 1024
+                            else if (unit == "GiB") kib = num * 1048576
+                            else if (unit == "TiB") kib = num * 1073741824
+                            sum += kib
+                        } else {
+                            bad++
+                        }
+                    }
+                    END { printf "%.0f %d %d\n", sum, off + 0, bad + 0 }
+                ')"
+                _dic_sum_kb=${_dic_mstats%% *}
+                _dic_mrest=${_dic_mstats#* }
+                _dic_off_cnt=${_dic_mrest%% *}
+                _dic_bad_cnt=${_dic_mrest#* }
+                if [ "$(LC_ALL=C awk -v s="$_dic_sum_kb" -v t="$_dic_mem_kb" 'BEGIN { print (s * 4 > t * 3) ? 1 : 0 }')" = "1" ] || \
+                   [ "${_dic_off_cnt:-0}" -gt 0 ] 2>/dev/null || [ "${_dic_bad_cnt:-0}" -gt 0 ] 2>/dev/null; then
+                    echo "psiphon: warning: $_dic_inst_cnt instances configured Go soft limits total ${_dic_sum_kb} KiB vs ${_dic_mem_kb} KiB router RAM (off=${_dic_off_cnt:-0}, unknown=${_dic_bad_cnt:-0}); GOMEMLIMIT is a soft limit, not actual RSS" >&2
                 fi
             fi
             _dic_src="$PREFIX/etc/psiphon/settings.conf"

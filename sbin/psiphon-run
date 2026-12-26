@@ -255,7 +255,16 @@ umask 077
 mkdir -p "$DATA_DIR" || die "cannot create data directory: $DATA_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
-TMP_CFG="${CONFIG%/*}/.psiphon.config.$$"
+if [ -L "$CONFIG" ] || [ -d "$CONFIG" ]; then
+    die "refusing non-regular config path: $CONFIG"
+fi
+
+mkdir -p "$ROOT/tmp" 2>/dev/null || die "cannot create temp root: $ROOT/tmp"
+TMP_RENDER_DIR="$(mktemp -d "$ROOT/tmp/psiphon-render.XXXXXX" 2>/dev/null)" || \
+    die "cannot create temp render dir under $ROOT/tmp"
+chmod 700 "$TMP_RENDER_DIR" 2>/dev/null || true
+TMP_CFG="$TMP_RENDER_DIR/psiphon.config"
+PUBLISH_TMP=""
 RENDER_PID=""
 cleanup_render() {
     if [ -n "$RENDER_PID" ]; then
@@ -263,7 +272,14 @@ cleanup_render() {
         wait "$RENDER_PID" 2>/dev/null || true
         RENDER_PID=""
     fi
-    rm -f "$TMP_CFG" 2>/dev/null || true
+    if [ -n "$PUBLISH_TMP" ]; then
+        rm -f "$PUBLISH_TMP" 2>/dev/null || true
+        PUBLISH_TMP=""
+    fi
+    if [ -n "$TMP_RENDER_DIR" ]; then
+        rm -rf "$TMP_RENDER_DIR" 2>/dev/null || true
+        TMP_RENDER_DIR=""
+    fi
 }
 trap 'cleanup_render' 0
 trap 'exit 129' HUP
@@ -315,18 +331,13 @@ _render_rc=0
 wait "$RENDER_PID" || _render_rc=$?
 RENDER_PID=""
 if [ "$_render_rc" -ne 0 ]; then
-    rm -f "$TMP_CFG"
     die "failed to render config from $TEMPLATE"
 fi
 
-[ -s "$TMP_CFG" ] || {
-    rm -f "$TMP_CFG"
-    die "rendered config is empty"
-}
+[ -s "$TMP_CFG" ] || die "rendered config is empty"
 
 for _token in DATA_ROOT SOCKS_PORT HTTP_PORT HTTP_DISABLED EGRESS_REGION DEVICE_REGION SSH_CHANNEL_WINDOW; do
     if grep -q "@${_token}@" "$TMP_CFG"; then
-        rm -f "$TMP_CFG"
         die "unresolved template placeholder: @${_token}@"
     fi
 done
@@ -334,16 +345,33 @@ done
 # Binding is loopback-only by virtue of omitting ListenInterface (the client
 # defaults to 127.0.0.1). A template that reintroduces it is rejected.
 if grep -q '"ListenInterface"' "$TMP_CFG"; then
-    rm -f "$TMP_CFG"
     die "refusing config with ListenInterface: omit it so the client binds 127.0.0.1"
 fi
 
-chmod 600 "$TMP_CFG" 2>/dev/null || true
-mv -f "$TMP_CFG" "$CONFIG" || {
-    rm -f "$TMP_CFG"
-    die "cannot install rendered config: $CONFIG"
-}
-trap - 0
+# Skip rewriting persistent /opt psiphon.config when content and mode 600 match (A-66).
+_need_publish=1
+if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] && cmp -s "$TMP_CFG" "$CONFIG" 2>/dev/null; then
+    _need_publish=0
+    _cfg_mode="$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || true)"
+    if [ "$_cfg_mode" != "600" ]; then
+        chmod 600 "$CONFIG" 2>/dev/null || true
+    fi
+fi
+if [ "$_need_publish" = 1 ]; then
+    if [ -L "$CONFIG" ] || [ -d "$CONFIG" ]; then
+        die "refusing non-regular config path: $CONFIG"
+    fi
+    _cfg_dir="${CONFIG%/*}"
+    [ "$_cfg_dir" = "$CONFIG" ] && _cfg_dir="."
+    mkdir -p "$_cfg_dir" || die "cannot create config directory: $_cfg_dir"
+    PUBLISH_TMP="${_cfg_dir}/.psiphon.config.$$"
+    cp "$TMP_CFG" "$PUBLISH_TMP" || die "cannot stage rendered config: $PUBLISH_TMP"
+    chmod 600 "$PUBLISH_TMP" 2>/dev/null || true
+    mv -f "$PUBLISH_TMP" "$CONFIG" || die "cannot install rendered config: $CONFIG"
+    PUBLISH_TMP=""
+fi
+cleanup_render
+trap - 0 HUP INT TERM
 
 # The Entware curl package and the Go client both need the Entware CA bundle.
 CERT_FILE="$PREFIX/etc/ssl/certs/ca-certificates.crt"

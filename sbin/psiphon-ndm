@@ -736,7 +736,8 @@ do_remove() {
     return 0
 }
 
-case "${1:-status}" in
+[ "$#" -gt 0 ] || set -- status
+case "$1" in
     status) shift; do_status "$@" ;;
     setup) shift; do_setup "$@" ;;
     remove) shift; do_remove "$@" ;;

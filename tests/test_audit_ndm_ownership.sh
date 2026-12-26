@@ -228,4 +228,22 @@ else
     fail "A-53: hung ndmc took too long (${_dt}s)"
 fi
 
+# ---------------------------------------------------------------------------
+# A-62: Bare psiphon-ndm defaults cleanly to status (no shift error)
+# ---------------------------------------------------------------------------
+printf '\n--- A-62: bare psiphon-ndm matches psiphon-ndm status ---\n'
+setup_case
+run_ndm_direct
+_a62_bare_rc=$WD_RC
+_a62_bare_out=$(cat "$ROOT/out")
+_a62_bare_err=$(cat "$ROOT/err")
+run_ndm_direct status
+_a62_st_rc=$WD_RC
+_a62_st_out=$(cat "$ROOT/out")
+assert_eq "A-62: bare psiphon-ndm exits same as status" "$_a62_st_rc" "$_a62_bare_rc"
+assert_eq "A-62: bare psiphon-ndm stdout matches status" "$_a62_st_out" "$_a62_bare_out"
+assert_eq "A-62: bare psiphon-ndm emits empty stderr (no shift error)" "" "$_a62_bare_err"
+run_ndm_direct bogus-subcmd
+assert_rc "A-62: unknown subcommand still exits 2" 2 "$WD_RC"
+
 finish_tests

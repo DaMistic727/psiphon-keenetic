@@ -9,7 +9,7 @@
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 
-PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom sbin/psiphon-ndm lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh tools/sync-ui.sh"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom sbin/psiphon-ndm lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh lib/proc.sh tools/sync-ui.sh tools/sync-proc.sh"
 
 SYNTAX_SH="$TEST_SHELL_BIN"
 pass "syntax check shell available ($SYNTAX_SH)"
@@ -203,5 +203,30 @@ if awk '/^rotate_one_log\(\)/,/^}/' "$REPO_DIR/sbin/psiphon-watchdog" > "$ROOT/r
 else
     fail "rotate_one_log must copy tail and truncate in place without mv/chmod"
 fi
+
+# ---------------------------------------------------------------------------
+# Process-identity & argv matcher synchronization across all 7 entrypoints (A-76)
+# ---------------------------------------------------------------------------
+printf '\n--- sync-proc.sh & proc helper equality audit ---\n'
+if "$TEST_SHELL_BIN" "$REPO_DIR/tools/sync-proc.sh" --check > "$ROOT/sync-proc.out" 2>&1; then
+    pass "tools/sync-proc.sh --check passes across all 7 entrypoints"
+else
+    fail "tools/sync-proc.sh --check failed: $(head -n 3 "$ROOT/sync-proc.out" | tr '\n' ' ')"
+fi
+for _fn in proc_identity cmd_matches_name; do
+    awk "/^${_fn}\(\) \{/,/^\}/" "$REPO_DIR/lib/proc.sh" > "$ROOT/ref_${_fn}.sh"
+    _eq_bad=""
+    for _pf in bin/psiphon etc/init.d/S99psiphon install.sh sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd uninstall.sh; do
+        awk "/^${_fn}\(\) \{/,/^\}/" "$REPO_DIR/$_pf" > "$ROOT/got_${_fn}.sh"
+        if ! cmp -s "$ROOT/ref_${_fn}.sh" "$ROOT/got_${_fn}.sh"; then
+            _eq_bad="$_eq_bad $_pf"
+        fi
+    done
+    if [ -z "$_eq_bad" ]; then
+        pass "$_fn matches canonical lib/proc.sh identically across all 7 entrypoints"
+    else
+        fail "$_fn diverged from lib/proc.sh in:$_eq_bad"
+    fi
+done
 
 finish_tests

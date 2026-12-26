@@ -2113,31 +2113,6 @@ if [ -d "$PREFIX" ]; then
     [ -n "$_inst_real" ] && REAL_PREFIX="$_inst_real"
 fi
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_pid() {
     _rp=""
     [ -r "$1" ] || return 1
@@ -2204,6 +2179,43 @@ pid_record_read() {
     return 0
 }
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -2268,6 +2280,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 cmd_matches_any_project() {
     _cmap_pid=$1

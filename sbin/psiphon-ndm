@@ -389,7 +389,7 @@ scan_proxy_interfaces() {
     esac
     [ "$_spi_bytes" -le 4194304 ] 2>/dev/null || return 1
     _spi_list="$(NDM_OWN_DESC="$OWN_DESC" awk '
-        function emit() {
+        function emit(    _x) {
             if (cur != "") {
                 print (desc == own ? "OWN:" : "FOREIGN:") cur
             }

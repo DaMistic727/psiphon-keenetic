@@ -52,8 +52,13 @@ cli_valid_instance_name() {
 }
 
 cli_apply_instance_paths() {
-    INSTANCE=${1:-default}
-    [ -n "$INSTANCE" ] || INSTANCE="default"
+    _caip_name=${1:-default}
+    [ -n "$_caip_name" ] || _caip_name="default"
+    if ! cli_valid_instance_name "$_caip_name"; then
+        echo "psiphon: invalid instance name: $_caip_name" >&2
+        exit 2
+    fi
+    INSTANCE="$_caip_name"
     PSIPHON_INSTANCE="$INSTANCE"
     export PSIPHON_INSTANCE
     if [ "$INSTANCE" = "default" ]; then
@@ -87,7 +92,13 @@ cli_apply_instance_paths() {
     WATCHDOG_LOG="$LOG_DIR/watchdog.log"
 }
 
-cli_apply_instance_paths "${PSIPHON_INSTANCE:-default}"
+_init_instance="${PSIPHON_INSTANCE:-default}"
+[ -n "$_init_instance" ] || _init_instance="default"
+if ! cli_valid_instance_name "$_init_instance"; then
+    echo "psiphon: invalid PSIPHON_INSTANCE: $_init_instance" >&2
+    exit 2
+fi
+cli_apply_instance_paths "$_init_instance"
 
 CLI_INSTALLED_VER=""
 DOC_FAIL=0
@@ -5580,6 +5591,95 @@ cli_port_used_by_instances() {
     return 1
 }
 
+cli_instance_create_stage() {
+    _cics_name=$1
+    _cics_src=$2
+    _cics_dir=$3
+    _cics_socks=$4
+    _cics_http=$5
+    _cics_region=$6
+    _cics_pool=$7
+    _cics_profile=$8
+    _cics_mem=$9
+    shift 9
+    _cics_auto=$1
+
+    umask 077
+    _cics_parent="$PREFIX/etc/psiphon/instances"
+    _cics_var_base="$PREFIX/var/lib/psiphon/instances/$_cics_name"
+    _cics_data_dir="$_cics_var_base/data"
+    mkdir -p "$_cics_parent" || {
+        echo "psiphon: cannot create instances directory $_cics_parent" >&2
+        return 1
+    }
+    if [ -L "$_cics_parent" ] || [ ! -d "$_cics_parent" ]; then
+        echo "psiphon: invalid instances directory $_cics_parent" >&2
+        return 1
+    fi
+    _cics_stage="$(mktemp -d "$_cics_parent/.create.XXXXXX" 2>/dev/null)" || {
+        echo "psiphon: cannot create staging directory under $_cics_parent" >&2
+        return 1
+    }
+    _cics_created_var=0
+    _cics_cleanup() {
+        if [ -n "$_cics_stage" ]; then
+            rm -rf "$_cics_stage" 2>/dev/null || true
+        fi
+        if [ "$_cics_created_var" = 1 ]; then
+            rm -rf "$_cics_var_base" 2>/dev/null || true
+        fi
+    }
+    trap '_cics_cleanup' 0
+    trap 'exit 1' HUP INT TERM
+    chmod 700 "$_cics_stage" 2>/dev/null || true
+    SETTINGS="$_cics_stage/settings.conf"
+    if [ -r "$_cics_src" ]; then
+        cp "$_cics_src" "$SETTINGS" || return 1
+    else
+        : > "$SETTINGS" || return 1
+    fi
+    chmod 600 "$SETTINGS" 2>/dev/null || true
+    set_setting SOCKS_PORT "$_cics_socks" || return 1
+    if [ -n "$_cics_http" ]; then
+        set_setting HTTP_ENABLED 1 || return 1
+        set_setting HTTP_PORT "$_cics_http" || return 1
+    else
+        set_setting HTTP_ENABLED 0 || return 1
+    fi
+    set_setting EGRESS_REGION "\"$_cics_region\"" || return 1
+    set_setting REGION_POOL "\"$_cics_pool\"" || return 1
+    set_setting WATCHDOG_PROFILE "$_cics_profile" || return 1
+    set_setting GOMEMLIMIT "\"$_cics_mem\"" || return 1
+    set_setting AUTOSTART_ENABLED "$_cics_auto" || return 1
+    load_settings 2>/dev/null || {
+        echo "psiphon: failed to read staged settings for '$_cics_name'" >&2
+        return 1
+    }
+    if ! settings_validation_check; then
+        echo "psiphon: invalid settings for instance '$_cics_name': $SETTINGS_VALIDATION_ERROR" >&2
+        return 2
+    fi
+    if [ -e "$_cics_dir" ] || [ -L "$_cics_dir" ]; then
+        echo "psiphon: instance '$_cics_name' already exists" >&2
+        return 1
+    fi
+    if [ ! -e "$_cics_var_base" ] && [ ! -L "$_cics_var_base" ]; then
+        _cics_created_var=1
+    fi
+    mkdir -p "$_cics_data_dir" || {
+        echo "psiphon: cannot create data directory $_cics_data_dir" >&2
+        return 1
+    }
+    chmod 700 "$_cics_var_base" "$_cics_data_dir" 2>/dev/null || true
+    mv "$_cics_stage" "$_cics_dir" || {
+        echo "psiphon: failed to publish instance '$_cics_name'" >&2
+        return 1
+    }
+    _cics_stage=""
+    _cics_created_var=0
+    return 0
+}
+
 do_instance() {
     _di_sub=${1:-list}
     [ "$#" -gt 0 ] && shift
@@ -5725,7 +5825,7 @@ do_instance() {
             OPS_LOCK="$TMPBASE/psiphon.ops.lock"
             ops_lock_acquire "instance-create" || return 1
             _dic_dir="$PREFIX/etc/psiphon/instances/$_dic_name"
-            if [ -e "$_dic_dir/settings.conf" ]; then
+            if [ -e "$_dic_dir" ] || [ -L "$_dic_dir" ]; then
                 echo "psiphon: instance '$_dic_name' already exists" >&2
                 return 1
             fi
@@ -5769,32 +5869,15 @@ do_instance() {
                     _dic_src="$LIB_DIR/$_dic_ver/etc/psiphon/settings.conf"
                 fi
             fi
-            mkdir -p "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" || {
-                echo "psiphon: cannot create directories for instance '$_dic_name'" >&2
-                return 1
-            }
-            chmod 700 "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" 2>/dev/null || true
-            if [ -r "$_dic_src" ]; then
-                cp "$_dic_src" "$_dic_dir/settings.conf" || return 1
-            else
-                : > "$_dic_dir/settings.conf" || return 1
+            _dic_sub_rc=0
+            (
+                cli_instance_create_stage "$_dic_name" "$_dic_src" "$_dic_dir" \
+                    "$_dic_socks" "$_dic_http" "$_dic_region" "$_dic_pool" \
+                    "$_dic_profile" "$_dic_mem" "$_dic_auto"
+            ) || _dic_sub_rc=$?
+            if [ "$_dic_sub_rc" -ne 0 ]; then
+                return "$_dic_sub_rc"
             fi
-            chmod 600 "$_dic_dir/settings.conf" 2>/dev/null || true
-            _dic_saved_settings=$SETTINGS
-            SETTINGS="$_dic_dir/settings.conf"
-            set_setting SOCKS_PORT "$_dic_socks" || { SETTINGS=$_dic_saved_settings; return 1; }
-            if [ -n "$_dic_http" ]; then
-                set_setting HTTP_ENABLED 1 || { SETTINGS=$_dic_saved_settings; return 1; }
-                set_setting HTTP_PORT "$_dic_http" || { SETTINGS=$_dic_saved_settings; return 1; }
-            else
-                set_setting HTTP_ENABLED 0 || { SETTINGS=$_dic_saved_settings; return 1; }
-            fi
-            set_setting EGRESS_REGION "\"$_dic_region\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting REGION_POOL "\"$_dic_pool\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting WATCHDOG_PROFILE "$_dic_profile" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting GOMEMLIMIT "\"$_dic_mem\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting AUTOSTART_ENABLED "$_dic_auto" || { SETTINGS=$_dic_saved_settings; return 1; }
-            SETTINGS=$_dic_saved_settings
             echo "psiphon: created instance '$_dic_name' (SOCKS 127.0.0.1:$_dic_socks, profile=$_dic_profile, GOMEMLIMIT=$_dic_mem)"
             echo "psiphon: start it with: psiphon -i $_dic_name start"
             return 0
@@ -5959,6 +6042,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$INSTANCE" != "default" ]; then
+    if [ ! -f "$SETTINGS" ] || [ -L "$SETTINGS" ] || [ ! -r "$SETTINGS" ]; then
+        echo "psiphon: unknown or unreadable instance '$INSTANCE' (missing $SETTINGS)" >&2
+        exit 2
+    fi
     mkdir -p "$INST_TMP" 2>/dev/null || true
     chmod 700 "$INST_TMP" 2>/dev/null || true
 fi

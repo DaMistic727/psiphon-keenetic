@@ -1422,7 +1422,11 @@ finish_state() {
         esac
     fi
 
-    write_state || true
+    if ! write_state; then
+        log_msg "error: cannot persist state file: $STATE_FILE"
+        printf 'psiphon-watchdog: cannot persist result to %s\n' "$STATE_FILE" >&2
+        exit 5
+    fi
     log_msg "summary: state=$ST_STATE result=$ST_LAST_RESULT reason=$ST_LAST_REASON error_class=$ST_LAST_ERROR_CLASS exit=$_fs_rc generation=$ST_GENERATION slow_fail_count=$ST_SLOW_FAIL_COUNT rotation_performed=$ST_ROTATION_PERFORMED rotation_suppressed=$ST_ROTATION_SUPPRESSED exit_ip=${ST_LAST_EXIT_IP:-none} country=${ST_LAST_COUNTRY:-none} google_country=${ST_LAST_GOOGLE_COUNTRY:-none}"
     print_summary
     exit "$_fs_rc"

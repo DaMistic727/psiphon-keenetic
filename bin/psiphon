@@ -1205,6 +1205,17 @@ compute_status() {
     case "$_cs_grace_sec" in ''|*[!0-9]*|0*) _cs_grace_sec=90 ;; esac
     _cs_window=$((_cs_check_interval * 2 + _cs_retry_interval))
     [ "$_cs_window" -ge 60 ] 2>/dev/null || _cs_window=120
+    if [ "$STATUS_CORE_STATE" = "OK" ] && [ -n "$STATUS_GENERATION" ] && daemon_live_pid; then
+        _cs_ok_gen="$(file_num "$WD_STATE_FILE" ok_gen 0)"
+        _cs_last_dly="$(file_num "$WD_STATE_FILE" last_delay_sec 0)"
+        if [ "$_cs_ok_gen" = "$STATUS_GENERATION" ] && \
+           uint_in_range "$_cs_last_dly" 1 86400 && \
+           [ "$_cs_last_dly" -gt "$_cs_check_interval" ]; then
+            _cs_ext=$((_cs_last_dly + _cs_retry_interval))
+            [ "$_cs_ext" -le "$_cs_window" ] || _cs_window=$_cs_ext
+        fi
+    fi
+    STATUS_TUNNEL_WINDOW=$_cs_window
     STATUS_TUNNEL_FRESH=0
     if [ "$STATUS_LAST_CHECK" -gt 0 ] && \
        [ -n "$STATUS_GENERATION" ] && \

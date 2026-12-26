@@ -6,9 +6,9 @@
 # Usage: psiphon-watchdogd [--once]
 #   (default) long-running scheduler: daemon-lifetime mkdir lock + pid file,
 #             initial STARTUP_GRACE_SEC sleep, then one core check per cycle.
-#   --once    single scheduler iteration, no daemon lock, no initial grace;
-#             prints disabled and exits 1 when WATCHDOG_ENABLED != 1;
-#             exits with the core check's exit code.
+#   --once    single scheduler iteration, acquires scheduler lock (exits 75 if
+#             busy), no initial grace; prints disabled and exits 1 when
+#             WATCHDOG_ENABLED != 1; exits with the core check's exit code.
 #
 # Policy (rotation embargo and hourly cap) lives here: the core check is passed
 # --no-rotate whenever a rotation is not allowed.
@@ -629,7 +629,7 @@ watchdog_lock_gate_enter() {
                 fi
             fi
         fi
-        sleep 1
+        interruptible_sleep 1
     done
     return 1
 }
@@ -733,7 +733,7 @@ acquire_daemon_lock() {
                 return 1
             fi
             _adl_inc_wait=$((_adl_inc_wait + 1))
-            sleep 1
+            interruptible_sleep 1
             continue
         fi
 
@@ -832,6 +832,17 @@ run_iteration() {
     _ri_hour=$((_ri_now - _ri_now % 3600))
     load_settings
     normalize_settings
+    if [ "$WATCHDOG_ENABLED" != "1" ]; then
+        log_msg "watchdog disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); stopping scheduler"
+        CORE_RC=1
+        STOP=1
+        return 1
+    fi
+    if [ "$ONCE" != 1 ] && [ "$WATCHDOG_MODE" != "daemon" ]; then
+        log_msg "WATCHDOG_MODE=${WATCHDOG_MODE} (not daemon); stopping daemon"
+        STOP=1
+        return 1
+    fi
     load_daemon_state
     normalize_schedule_clock
     _ri_now=$(date +%s)
@@ -872,8 +883,13 @@ run_iteration() {
         DS_OK_STREAK=0
         DS_OK_GEN=0
     fi
-    if [ "$CORE_RC" -eq 75 ] || [ "$CORE_RC" -lt 0 ] || [ "$CORE_RC" -gt 4 ]; then
-        # Lock busy / signal / killed: never post-process stale core state.
+    if [ "$CORE_RC" -eq 75 ]; then
+        # Lock busy: preserve existing watchdogd.state untouched.
+        LAST_DELAY=$RETRY_INTERVAL_SEC
+        return 0
+    fi
+    if [ "$CORE_RC" -lt 0 ] || [ "$CORE_RC" -gt 4 ]; then
+        # Signal / killed / state write failure: never post-process stale core state.
         _ri_delay=$RETRY_INTERVAL_SEC
         _ri_rot=0
     else
@@ -1030,8 +1046,28 @@ if [ "$ONCE" = 1 ]; then
         exit 1
     }
     chmod 700 "$RUN_DIR" "$STATE_DIR" 2>/dev/null || true
+    acquire_daemon_lock
+    _acq_rc=$?
+    if [ "$_acq_rc" = 2 ]; then
+        exit 75
+    fi
+    if [ "$_acq_rc" != 0 ]; then
+        echo "psiphon-watchdogd: cannot acquire lock $LOCK_DIR" >&2
+        exit 1
+    fi
     run_iteration || true
     exit "$CORE_RC"
+fi
+
+load_settings
+normalize_settings
+if [ "$WATCHDOG_ENABLED" != "1" ]; then
+    echo "psiphon-watchdogd: disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); not starting daemon"
+    exit 0
+fi
+if [ "$WATCHDOG_MODE" != "daemon" ]; then
+    echo "psiphon-watchdogd: WATCHDOG_MODE=${WATCHDOG_MODE} (not daemon); not starting daemon"
+    exit 0
 fi
 
 mkdir -p "$RUN_DIR" "$STATE_DIR" 2>/dev/null || {

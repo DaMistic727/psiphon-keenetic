@@ -320,10 +320,29 @@ for _spec in "UPSTREAM_DOWN 2" "LOCAL_ERROR 3" "STARTING 4"; do
 done
 
 # ---------------------------------------------------------------------------
-# Core rc 75 and out-of-range rc: no post-processing of stale core state
+# Core rc 75 (lock busy): preserve daemon state byte-for-byte (A-26)
+# Out-of-range rc (e.g. 143): no post-processing of stale core state
 # ---------------------------------------------------------------------------
 printf '\n--- scheduler ignores stale core state on rc 75 / unexpected rc ---\n'
-for _rc in 75 143; do
+setup_daemon_case
+core_conf_reset
+core_conf_set core_exit=75
+core_conf_set core_state=OK
+core_conf_set core_rot_performed=1
+core_conf_set core_rot_suppressed=0
+_now=$(date +%s)
+_until=$((_now + 500))
+_hs=$(current_hour)
+seed_daemon_state hour_start="$_hs" hour_rotations=3 backoff_stage=2 \
+    backoff_until="$_until" next_run=0 last_delay_sec=999 \
+    last_core_exit=0 last_rotation_performed=1 updated=0
+cp "$DAEMON_STATE" "$ROOT/dstate.rc75"
+run_once
+assert_rc "core rc 75 propagated unchanged" 75 "$WD_RC"
+assert_eq "rc 75 leaves daemon state untouched" \
+    "$(cat "$ROOT/dstate.rc75")" "$(cat "$DAEMON_STATE")"
+
+for _rc in 5 143; do
     setup_daemon_case
     core_conf_reset
     core_conf_set core_exit="$_rc"

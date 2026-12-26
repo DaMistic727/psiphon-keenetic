@@ -2324,14 +2324,14 @@ do_check_service() {
             return $?
             ;;
         youtube)
-            if [ -n "$_dcs_probe" ]; then
+            if [ -n "$_dcs_probe" ] && [ "${YOUTUBE_CAPTCHA_CHECK:-0}" != "1" ] && [ "${YOUTUBE_COMMENTS_CHECK:-0}" != "1" ]; then
                 _dcs_seek=""
                 [ "$SEEK_GL_RU" = "1" ] && _dcs_seek="--seek-gl-ru"
                 # shellcheck disable=SC2086  # optional flag
                 "$_dcs_probe" --kv --mode youtube --socks "$_dcs_socks" \
                     --profile "${PROBE_TLS_PROFILE:-chrome}" \
                     --server-region "$STATUS_SERVER_REGION" \
-                    --deny "$DENY_REGIONS" $_dcs_seek
+                    --deny "$DENY_REGIONS" --stalled-check $_dcs_seek
                 return $?
             fi
             _dcs_bin="$(cli_check_bin psiphon-check-youtube 2>/dev/null || true)"
@@ -2342,7 +2342,8 @@ do_check_service() {
                 --seek-gl-ru "$SEEK_GL_RU" \
                 --captcha "$YOUTUBE_CAPTCHA_CHECK" \
                 --comments "$YOUTUBE_COMMENTS_CHECK" \
-                --comments-rotate "$YOUTUBE_COMMENTS_ROTATE"
+                --comments-rotate "$YOUTUBE_COMMENTS_ROTATE" \
+                --stalled-check 1
             return $?
             ;;
         gemini)

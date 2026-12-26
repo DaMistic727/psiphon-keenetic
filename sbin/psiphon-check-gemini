@@ -217,13 +217,22 @@ if [ "$DO_GEMINI" = "1" ]; then
         printf 'verdict=inconclusive detail=app-tokens-missing\n'
         exit 2
     fi
+    if [ "${#_ga_bl}" -gt 256 ] || [ "${#_ga_sid}" -gt 128 ]; then
+        printf 'verdict=inconclusive detail=unsupported-token-format\n'
+        exit 2
+    fi
+    case "${_ga_bl}${_ga_sid}" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-]*)
+            printf 'verdict=inconclusive detail=unsupported-token-format\n'
+            exit 2 ;;
+    esac
 
     rm -f "$BODY" "$HDR" 2>/dev/null || true
     _gs_url="https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=$_ga_bl&f.sid=$_ga_sid&rt=c"
     run_curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 524288 \
         --socks5-hostname "$SOCKS" --noproxy "" -b "$JAR" -H 'Accept-Language: en-US' \
         --data-urlencode 'f.req=[null,"[[\"hi\"],null,null]"]' \
-        -D "$HDR" -o "$BODY" -w '%{http_code}' "$_gs_url"
+        -D "$HDR" -o "$BODY" -w '%{http_code}' -- "$_gs_url"
     _gs_rc=$CURL_RC
     _gs_http=$CURL_OUT
     if is_local_curl_rc "$_gs_rc"; then

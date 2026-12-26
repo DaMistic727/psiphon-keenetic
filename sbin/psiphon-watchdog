@@ -2290,19 +2290,28 @@ evaluate_tunnel() {
             _et_yt_last=$ST_LAST_GOOGLE_CHECK
         fi
         if service_due "$_et_yt_last" "$EFF_YOUTUBE_INTERVAL" "$_et_mode"; then
-            select_probe || true
-            _et_yt_probe=$WD_PROBE_PATH
+            _et_yt_probe=""
+            if [ "$YOUTUBE_CAPTCHA_CHECK" = "1" ] || [ "$YOUTUBE_COMMENTS_CHECK" = "1" ]; then
+                if [ "$PROBE_ENGINE" = "utls" ]; then
+                    log_msg "PROBE_ENGINE=utls: YouTube captcha/comments check requested; using psiphon-check-youtube helper"
+                fi
+            else
+                select_probe || true
+                _et_yt_probe=$WD_PROBE_PATH
+            fi
             _et_yt_bin=""
             if [ -n "$_et_yt_probe" ]; then
                 _et_yt_seek_flag=""
                 [ "$SEEK_GL_RU" = "1" ] && _et_yt_seek_flag="--seek-gl-ru"
-                # shellcheck disable=SC2086  # optional flag
+                _et_yt_stalled_flag=""
+                [ "$EFF_YOUTUBE_STALLED" = "1" ] && _et_yt_stalled_flag="--stalled-check"
+                # shellcheck disable=SC2086  # optional flags
                 _et_yt_out="$("$_et_yt_probe" --kv --mode youtube \
                     --socks "127.0.0.1:$SOCKS_PORT" \
                     --profile "$PROBE_TLS_PROFILE" \
                     --server-region "$CAND_SERVER_REGION" \
                     --deny "$DENY_REGIONS" \
-                    $_et_yt_seek_flag 2>/dev/null)"
+                    $_et_yt_seek_flag $_et_yt_stalled_flag 2>/dev/null)"
                 _et_yt_rc=$?
                 _et_yt_bin="probe"
             else

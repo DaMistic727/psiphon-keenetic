@@ -126,12 +126,6 @@ init_autostart_enabled() {
     printf '%s' "$_iae_val"
 }
 
-if [ "${1:-}" = "start" ] && [ "${PSIPHON_MANUAL_START:-0}" != "1" ] && [ "${0##*/}" = "rc.unslung" ]; then
-    if [ "$(init_autostart_enabled)" = "0" ]; then
-        return 0 2>/dev/null || exit 0
-    fi
-fi
-
 read_pid() {
     _rp=""
     [ -r "$1" ] || return 1
@@ -1498,6 +1492,23 @@ init_link_links_for() {
     init_link_one "$SBIN_DIR/psiphon-supervisor" "$_ill_base/sbin/psiphon-supervisor" || return 1
     init_link_one "$SBIN_DIR/psiphon-watchdog" "$_ill_base/sbin/psiphon-watchdog" || return 1
     init_link_one "$SBIN_DIR/psiphon-watchdogd" "$_ill_base/sbin/psiphon-watchdogd" || return 1
+    for _ill_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
+        _ill_dst="$SBIN_DIR/$_ill_opt"
+        _ill_src="$_ill_base/sbin/$_ill_opt"
+        if [ -f "$_ill_src" ]; then
+            init_link_one "$_ill_dst" "$_ill_src" || return 1
+        elif [ -L "$_ill_dst" ]; then
+            _ill_old="$(readlink "$_ill_dst" 2>/dev/null || true)"
+            case "$_ill_old" in
+                "$LIB_DIR"/*/sbin/"$_ill_opt")
+                    rm -f "$_ill_dst" || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+        fi
+    done
     init_link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ill_base/sbin/psiphon-tunnel-core" || return 1
     init_link_one "$INIT_DEST" "$_ill_base/etc/init.d/S99psiphon" || return 1
     init_link_one "$TEMPLATE_LINK" "$_ill_base/etc/psiphon/psiphon.config.in" || return 1
@@ -1507,9 +1518,22 @@ init_link_links_for() {
 init_valid_version() {
     _ivv_ver=$1
     case "$_ivv_ver" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
-    [ -d "$LIB_DIR/$_ivv_ver" ] || return 1
-    [ -f "$LIB_DIR/$_ivv_ver/manifest" ] || return 1
-    [ -f "$LIB_DIR/$_ivv_ver/bin/psiphon" ] || return 1
+    _ivv_base="$LIB_DIR/$_ivv_ver"
+    [ -d "$_ivv_base" ] && [ ! -L "$_ivv_base" ] || return 1
+    for _ivv_rel in \
+        bin/psiphon \
+        sbin/psiphon-run \
+        sbin/psiphon-supervisor \
+        sbin/psiphon-watchdog \
+        sbin/psiphon-watchdogd \
+        sbin/psiphon-tunnel-core \
+        etc/init.d/S99psiphon
+    do
+        [ -f "$_ivv_base/$_ivv_rel" ] && [ -x "$_ivv_base/$_ivv_rel" ] || return 1
+    done
+    [ -s "$_ivv_base/manifest" ] && [ -s "$_ivv_base/etc/psiphon/psiphon.config.in" ] || return 1
+    _ivv_pkg="$(sed -n 's/^PACKAGE_VERSION=//p' "$_ivv_base/manifest" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_ivv_pkg" ] || [ "$_ivv_pkg" = "$_ivv_ver" ] || return 1
     return 0
 }
 
@@ -1742,7 +1766,28 @@ init_recover_transaction() {
             return 1
         fi
     fi
-    rm -f "$CURRENT_FILE" "$INIT_DEST" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
+    for _irt_lnk in \
+        "$BIN_DIR/psiphon" \
+        "$SBIN_DIR/psiphon-run" \
+        "$SBIN_DIR/psiphon-supervisor" \
+        "$SBIN_DIR/psiphon-watchdog" \
+        "$SBIN_DIR/psiphon-watchdogd" \
+        "$SBIN_DIR/psiphon-tunnel-core" \
+        "$SBIN_DIR/psiphon-check-youtube" \
+        "$SBIN_DIR/psiphon-check-gemini" \
+        "$SBIN_DIR/psiphon-check-custom" \
+        "$SBIN_DIR/psiphon-ndm" \
+        "$INIT_DEST" \
+        "$TEMPLATE_LINK"
+    do
+        if [ -L "$_irt_lnk" ]; then
+            _irt_tgt="$(readlink "$_irt_lnk" 2>/dev/null || true)"
+            case "$_irt_tgt" in
+                "$LIB_DIR"/*) rm -f "$_irt_lnk" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CURRENT_FILE" "$CONFIG_FILE" 2>/dev/null || true
     if [ "$_irt_settings_existed" = "0" ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
         rmdir "$SETTINGS_DIR" 2>/dev/null || true
@@ -1774,6 +1819,7 @@ esac
 init_start_named_instances() {
     [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
     [ -d "$PREFIX/etc/psiphon/instances" ] || return 0
+    _isni_rc=0
     for _isni_dir in "$PREFIX/etc/psiphon/instances"/*; do
         [ -d "$_isni_dir" ] && [ -r "$_isni_dir/settings.conf" ] || continue
         _isni_name=${_isni_dir##*/}
@@ -1784,9 +1830,9 @@ init_start_named_instances() {
             _isni_auto=$(SETTINGS="$_isni_dir/settings.conf" init_autostart_enabled)
             [ "$_isni_auto" = "0" ] && continue
         fi
-        PSIPHON_INSTANCE="$_isni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" start || true
+        PSIPHON_INSTANCE="$_isni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" start || _isni_rc=1
     done
-    return 0
+    return "$_isni_rc"
 }
 
 init_stop_named_instances() {
@@ -1811,20 +1857,30 @@ init_stop_named_instances() {
 
 case "${1:-}" in
     start)
-        do_start || exit $?
-        init_start_named_instances
+        _start_all_rc=0
+        if [ "${PSIPHON_MANUAL_START:-0}" = "1" ] || \
+           [ "${0##*/}" != "rc.unslung" ] || \
+           [ "$(init_autostart_enabled)" = "1" ]; then
+            do_start || _start_all_rc=1
+        else
+            init_recover_transaction || { return 1 2>/dev/null || exit 1; }
+        fi
+        init_start_named_instances || _start_all_rc=1
+        return "$_start_all_rc" 2>/dev/null || exit "$_start_all_rc"
         ;;
     stop)
         _stop_all_rc=0
         init_stop_named_instances || _stop_all_rc=1
         do_stop || _stop_all_rc=1
-        exit "$_stop_all_rc"
+        return "$_stop_all_rc" 2>/dev/null || exit "$_stop_all_rc"
         ;;
     restart)
-        init_stop_named_instances || exit 1
-        do_stop || exit 1
-        do_start || exit $?
-        init_start_named_instances
+        init_stop_named_instances || { return 1 2>/dev/null || exit 1; }
+        do_stop || { return 1 2>/dev/null || exit 1; }
+        _restart_all_rc=0
+        do_start || _restart_all_rc=1
+        init_start_named_instances || _restart_all_rc=1
+        return "$_restart_all_rc" 2>/dev/null || exit "$_restart_all_rc"
         ;;
     status) do_status ;;
     watchdog-start) do_watchdog_start ;;

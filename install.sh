@@ -2692,8 +2692,16 @@ link_links_for() {
     for _ll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
         if [ -f "$_ll_base/sbin/$_ll_opt" ]; then
             link_one "$SBIN_DIR/$_ll_opt" "$_ll_base/sbin/$_ll_opt" || return 1
-        else
-            rm -f "$SBIN_DIR/$_ll_opt" 2>/dev/null || true
+        elif [ -L "$SBIN_DIR/$_ll_opt" ]; then
+            _ll_old="$(readlink "$SBIN_DIR/$_ll_opt" 2>/dev/null || true)"
+            case "$_ll_old" in
+                "$LIB_DIR"/*/sbin/"$_ll_opt")
+                    rm -f "$SBIN_DIR/$_ll_opt" || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
         fi
     done
     link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ll_base/sbin/psiphon-tunnel-core" || return 1
@@ -2705,9 +2713,22 @@ link_links_for() {
 valid_installed_version_dir() {
     _vvd_ver=$1
     case "$_vvd_ver" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
-    [ -d "$LIB_DIR/$_vvd_ver" ] || return 1
-    [ -f "$LIB_DIR/$_vvd_ver/manifest" ] || return 1
-    [ -f "$LIB_DIR/$_vvd_ver/bin/psiphon" ] || return 1
+    _vvd_base="$LIB_DIR/$_vvd_ver"
+    [ -d "$_vvd_base" ] && [ ! -L "$_vvd_base" ] || return 1
+    for _vvd_rel in \
+        bin/psiphon \
+        sbin/psiphon-run \
+        sbin/psiphon-supervisor \
+        sbin/psiphon-watchdog \
+        sbin/psiphon-watchdogd \
+        sbin/psiphon-tunnel-core \
+        etc/init.d/S99psiphon
+    do
+        [ -f "$_vvd_base/$_vvd_rel" ] && [ -x "$_vvd_base/$_vvd_rel" ] || return 1
+    done
+    [ -s "$_vvd_base/manifest" ] && [ -s "$_vvd_base/etc/psiphon/psiphon.config.in" ] || return 1
+    _vvd_pkg="$(sed -n 's/^PACKAGE_VERSION=//p' "$_vvd_base/manifest" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_vvd_pkg" ] || [ "$_vvd_pkg" = "$_vvd_ver" ] || return 1
     return 0
 }
 
@@ -4465,44 +4486,185 @@ fi
 
 # --- Service verification and rollback helpers ------------------------------
 
-service_viable() {
-    pid_record_read "$SUP_PID_FILE" || return 1
-    _sv_sup=$REC_PID
-    cmd_matches_name "$_sv_sup" "psiphon-supervisor" || return 1
-    pid_record_read "$CLIENT_PID_FILE" || return 1
-    _sv_cli=$REC_PID
-    if ! cmd_matches_name "$_sv_cli" "psiphon-tunnel-core" && \
-       ! cmd_matches_name "$_sv_cli" "psiphon-run"; then
-        return 1
+SV_CLI_PID=""
+SV_CLI_ID=""
+SV_GEN=""
+
+check_loopback_listener_owned() {
+    _cllo_port=$1
+    _cllo_pid=$2
+    _cllo_hex="$(printf '%04X' "$_cllo_port" 2>/dev/null)" || return 1
+    _cllo_inos=""
+    _cllo_table_read=0
+    if [ -r "$NET_TCP_FILE" ]; then
+        if _cllo_r4="$(awk -v p="$_cllo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    if (addr == "0100007F" || addr == "7F000001") {
+                        print ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    }
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _cllo_table_read=1
+            [ -n "$_cllo_r4" ] && _cllo_inos="$_cllo_r4"
+        fi
     fi
-    [ -r "$STATE_FILE" ] || return 1
-    _sv_state="$(sed -n 's/^state=//p' "$STATE_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-    [ "$_sv_state" = "running" ] || return 1
-    _sv_last_exit="$(sed -n 's/^last_exit=//p' "$STATE_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-    [ -z "$_sv_last_exit" ] || return 1
+    if [ -r "$NET_TCP6_FILE" ]; then
+        if _cllo_r6="$(awk -v p="$_cllo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    if (addr == "0000000000000000FFFF00000100007F" ||
+                        addr == "00000000000000000000FFFF7F000001" ||
+                        addr == "00000000000000000000000001000000" ||
+                        addr == "00000000000000000000000000000001") {
+                        print ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    }
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            _cllo_table_read=1
+            [ -n "$_cllo_r6" ] && _cllo_inos="$_cllo_inos $_cllo_r6"
+        fi
+    fi
+    if [ "$_cllo_table_read" != 1 ]; then
+        if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "$_cllo_inos" ] || return 1
+    for _cllo_ino in $_cllo_inos; do
+        _cllo_rc=0
+        own_client_owns_inode "$_cllo_pid" "$_cllo_ino" || _cllo_rc=$?
+        if [ "$_cllo_rc" = 0 ] || [ "$_cllo_rc" = 2 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_instance_ports() {
+    _rip_file=$1
+    RIP_SOCKS="10810"
+    RIP_HTTP_ENABLED="0"
+    RIP_HTTP_PORT="8080"
+    [ -r "$_rip_file" ] || return 0
+    _rip_line=""
+    while IFS= read -r _rip_line || [ -n "$_rip_line" ]; do
+        _rip_line="${_rip_line%"$CR"}"
+        case "$_rip_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _rip_k="${_rip_line%%=*}"
+        _rip_v="${_rip_line#*=}"
+        case "$_rip_v" in
+            \"*\") _rip_v="${_rip_v#\"}"; _rip_v="${_rip_v%\"}" ;;
+            \'*\') _rip_v="${_rip_v#\'}"; _rip_v="${_rip_v%\'}" ;;
+        esac
+        case "$_rip_k" in
+            SOCKS_PORT) valid_port "$_rip_v" && RIP_SOCKS="$_rip_v" ;;
+            HTTP_ENABLED) [ "$_rip_v" = "1" ] && RIP_HTTP_ENABLED="1" || RIP_HTTP_ENABLED="0" ;;
+            HTTP_PORT) valid_port "$_rip_v" && RIP_HTTP_PORT="$_rip_v" ;;
+        esac
+    done < "$_rip_file"
     return 0
 }
 
-verify_service() {
-    # Require three consecutive viable samples one second apart. A binary that
-    # exits shortly after launch (broken release or slow wrapper crash) must
-    # not pass verification because the first sample happened before exit.
+service_viable_for_instance() {
+    _svi_inst=$1
+    _svi_socks=$2
+    _svi_http_en=${3:-0}
+    _svi_http_port=${4:-}
+    SV_CLI_PID=""
+    SV_CLI_ID=""
+    SV_GEN=""
+    if [ "$_svi_inst" = "default" ]; then
+        _svi_run="$RUN_DIR"
+    else
+        _svi_run="$TMPBASE/psiphon/instances/$_svi_inst/run"
+    fi
+    pid_record_read "$_svi_run/supervisor.pid" || return 1
+    _sv_sup=$REC_PID
+    cmd_matches_name "$_sv_sup" "psiphon-supervisor" || return 1
+    pid_record_read "$_svi_run/client.pid" || return 1
+    _sv_cli=$REC_PID
+    cmd_matches_name "$_sv_cli" "psiphon-tunnel-core" || return 1
+    [ -r "$_svi_run/supervisor.state" ] || return 1
+    _sv_state="$(sed -n 's/^state=//p' "$_svi_run/supervisor.state" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ "$_sv_state" = "running" ] || return 1
+    _sv_last_exit="$(sed -n 's/^last_exit=//p' "$_svi_run/supervisor.state" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_sv_last_exit" ] || return 1
+    _sv_id="$(proc_identity "$_sv_cli" 2>/dev/null || true)"
+    [ -n "$_sv_id" ] || return 1
+    _sv_gen=""
+    if [ -r "$_svi_run/generation" ]; then
+        _sv_gen="$(tr -d ' \t\r\n' < "$_svi_run/generation" 2>/dev/null || true)"
+    fi
+    [ -n "$_sv_gen" ] || return 1
+    check_loopback_listener_owned "$_svi_socks" "$_sv_cli" || return 1
+    if [ "$_svi_http_en" = "1" ] && valid_port "$_svi_http_port"; then
+        check_loopback_listener_owned "$_svi_http_port" "$_sv_cli" || return 1
+    fi
+    SV_CLI_PID="$_sv_cli"
+    SV_CLI_ID="$_sv_id"
+    SV_GEN="$_sv_gen"
+    return 0
+}
+
+verify_service_instance() {
+    _vsi_inst=${1:-default}
+    if [ "$_vsi_inst" = "default" ]; then
+        read_instance_ports "$SETTINGS"
+    else
+        read_instance_ports "$PREFIX/etc/psiphon/instances/$_vsi_inst/settings.conf"
+    fi
+    # Require three consecutive viable samples one second apart from the SAME
+    # psiphon-tunnel-core PID, identity, and generation with verified LISTEN.
     _vs_try=0
     _vs_ok=0
+    _vs_pid=""
+    _vs_id=""
+    _vs_gen=""
     while [ "$_vs_try" -lt 8 ]; do
         sleep 1 &
         wait $! 2>/dev/null || true
         _vs_try=$((_vs_try + 1))
-        if service_viable; then
-            _vs_ok=$((_vs_ok + 1))
+        if service_viable_for_instance "$_vsi_inst" "$RIP_SOCKS" "$RIP_HTTP_ENABLED" "$RIP_HTTP_PORT"; then
+            if [ "$_vs_ok" -eq 0 ]; then
+                _vs_pid="$SV_CLI_PID"
+                _vs_id="$SV_CLI_ID"
+                _vs_gen="$SV_GEN"
+                _vs_ok=1
+            elif [ "$SV_CLI_PID" = "$_vs_pid" ] && [ "$SV_CLI_ID" = "$_vs_id" ] && [ "$SV_GEN" = "$_vs_gen" ]; then
+                _vs_ok=$((_vs_ok + 1))
+            else
+                _vs_pid="$SV_CLI_PID"
+                _vs_id="$SV_CLI_ID"
+                _vs_gen="$SV_GEN"
+                _vs_ok=1
+            fi
             if [ "$_vs_ok" -ge 3 ]; then
                 return 0
             fi
         else
             _vs_ok=0
+            _vs_pid=""
+            _vs_id=""
+            _vs_gen=""
         fi
     done
     return 1
+}
+
+verify_service() {
+    verify_service_instance "default"
 }
 
 fresh_cleanup_after_failure() {
@@ -4589,6 +4751,9 @@ fresh_cleanup_after_failure() {
 _activate_failed() {
     _af_msg=$1
     printf 'install.sh: %s\n' "$_af_msg" >&2
+    if [ -x "$INIT_DEST" ]; then
+        (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
+    fi
     stop_service_minimal
 
     _rb_ok=1
@@ -4958,6 +5123,9 @@ for _act_inst in $WAS_RUNNING_INSTANCES; do
     if ! PSIPHON_INSTANCE="$_act_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
          "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
         _activate_failed "instance $_act_inst failed to restart with psiphon-keenetic $TARGET_VERSION"
+    fi
+    if ! verify_service_instance "$_act_inst"; then
+        _activate_failed "instance $_act_inst did not become viable with psiphon-keenetic $TARGET_VERSION"
     fi
 done
 

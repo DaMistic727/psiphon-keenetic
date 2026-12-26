@@ -51,6 +51,8 @@ else
     STATE_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/state"
 fi
 LOCK_DIR="$RUN_DIR/watchdog.lock"
+LOCK_ARBITER="$RUN_DIR/watchdog.lock.arbiter"
+LOCK_GATE="$RUN_DIR/watchdog.lock.gate"
 PID_FILE="$RUN_DIR/watchdogd.pid"
 CORE_STATE="$STATE_DIR/watchdog.state"
 DAEMON_STATE="$STATE_DIR/watchdogd.state"
@@ -66,6 +68,8 @@ STOP=0
 SLEEP_PID=""
 CHECK_PID=""
 LOCK_OWNED=0
+LOCK_ARBITER_OWNED=0
+LOCK_ARBITER_VAL=""
 PID_OWNED=0
 CLEANED=0
 CORE_RC=0
@@ -586,53 +590,174 @@ cleanup() {
                 fi
             fi
         fi
+        LOCK_OWNED=0
+    fi
+    if [ "$LOCK_ARBITER_OWNED" = 1 ]; then
+        if [ -L "$LOCK_ARBITER" ] && [ "$(readlink "$LOCK_ARBITER" 2>/dev/null || true)" = "$LOCK_ARBITER_VAL" ]; then
+            rm -f "$LOCK_ARBITER" 2>/dev/null || true
+        fi
+        LOCK_ARBITER_OWNED=0
     fi
     return 0
 }
 
+release_arbiter() {
+    if [ "$LOCK_ARBITER_OWNED" = 1 ]; then
+        if [ -L "$LOCK_ARBITER" ] && [ "$(readlink "$LOCK_ARBITER" 2>/dev/null || true)" = "$LOCK_ARBITER_VAL" ]; then
+            rm -f "$LOCK_ARBITER" 2>/dev/null || true
+        fi
+        LOCK_ARBITER_OWNED=0
+        LOCK_ARBITER_VAL=""
+    fi
+}
+
+watchdog_lock_gate_enter() {
+    _wlg_try=0
+    while [ "$_wlg_try" -lt 10 ]; do
+        _wlg_try=$((_wlg_try + 1))
+        if mkdir "$LOCK_GATE" 2>/dev/null; then
+            printf '%s\n' "$$" > "$LOCK_GATE/pid" 2>/dev/null || true
+            return 0
+        fi
+        if [ -d "$LOCK_GATE" ]; then
+            if read_pid "$LOCK_GATE/pid"; then
+                if ! pid_alive "$_rp"; then
+                    rm -rf "$LOCK_GATE" 2>/dev/null || true
+                    continue
+                fi
+            fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+watchdog_lock_gate_leave() {
+    rm -rf "$LOCK_GATE" 2>/dev/null || true
+}
+
 acquire_daemon_lock() {
-    _adl_try=0
     _adl_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _adl_val="$$:$_adl_self"
+
+    # Step 1: Atomically claim symlink arbiter so concurrent starts cannot race
+    # on creating or cleaning LOCK_DIR.
+    _adl_try=0
     while [ "$_adl_try" -lt 5 ]; do
         _adl_try=$((_adl_try + 1))
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            _adl_ok=0
-            if printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null && \
-               printf '%s\n' "$_adl_self" > "$LOCK_DIR/start" 2>/dev/null; then
-                _adl_ok=1
-            fi
-            if [ "$_adl_ok" = 1 ]; then
-                LOCK_OWNED=1
-                return 0
-            fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            return 1
+        if ln -s "$_adl_val" "$LOCK_ARBITER" 2>/dev/null; then
+            LOCK_ARBITER_OWNED=1
+            LOCK_ARBITER_VAL="$_adl_val"
+            break
         fi
-        if [ -d "$LOCK_DIR" ]; then
-            if read_pid "$LOCK_DIR/pid"; then
-                _adl_pid=$_rp
-                if pid_alive "$_adl_pid"; then
-                    _adl_owner_ok=0
-                    _adl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
-                    if [ -n "$_adl_tok" ]; then
-                        _adl_cur="$(proc_identity "$_adl_pid" 2>/dev/null || true)"
-                        [ -n "$_adl_cur" ] && [ "$_adl_cur" = "$_adl_tok" ] && _adl_owner_ok=1
+        if [ ! -L "$LOCK_ARBITER" ]; then
+            if [ -e "$LOCK_ARBITER" ]; then
+                echo "psiphon-watchdogd: unexpected non-symlink arbiter $LOCK_ARBITER" >&2
+                return 1
+            fi
+            continue
+        fi
+        _adl_cur_val="$(readlink "$LOCK_ARBITER" 2>/dev/null || true)"
+        _adl_arb_pid=${_adl_cur_val%%:*}
+        _adl_arb_tok=${_adl_cur_val#*:}
+        [ "$_adl_arb_tok" = "$_adl_cur_val" ] && _adl_arb_tok=""
+        case "$_adl_arb_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if pid_alive "$_adl_arb_pid"; then
+                    _adl_arb_ok=0
+                    if [ -n "$_adl_arb_tok" ] && [ "$_adl_arb_tok" != "alive" ]; then
+                        _adl_arb_id="$(proc_identity "$_adl_arb_pid" 2>/dev/null || true)"
+                        [ -n "$_adl_arb_id" ] && [ "$_adl_arb_id" = "$_adl_arb_tok" ] && _adl_arb_ok=1
                     else
-                        _adl_owner_ok=1
+                        _adl_arb_ok=1
                     fi
-                    if [ "$_adl_owner_ok" = 1 ] && \
-                       cmd_matches_name "$_adl_pid" "psiphon-watchdogd"; then
-                        echo "psiphon-watchdogd: already running (PID $_adl_pid)"
+                    if [ "$_adl_arb_ok" = 1 ] && cmd_matches_name "$_adl_arb_pid" "psiphon-watchdogd"; then
+                        echo "psiphon-watchdogd: already running (PID $_adl_arb_pid)"
                         return 2
                     fi
                 fi
+                ;;
+        esac
+        if watchdog_lock_gate_enter; then
+            if [ -L "$LOCK_ARBITER" ] && [ "$(readlink "$LOCK_ARBITER" 2>/dev/null || true)" = "$_adl_cur_val" ]; then
+                rm -f "$LOCK_ARBITER" 2>/dev/null || true
             fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            watchdog_lock_gate_leave
         else
-            rm -f "$LOCK_DIR" 2>/dev/null || true
+            return 1
         fi
     done
-    return 1
+
+    if [ "$LOCK_ARBITER_OWNED" != 1 ]; then
+        return 1
+    fi
+
+    # Step 2: Publish legacy-compatible LOCK_DIR/pid + start without breaking
+    # an incomplete LOCK_DIR that may belong to an in-progress writer.
+    _adl_inc_wait=0
+    while :; do
+        if [ ! -e "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                _adl_ok=0
+                if printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null && \
+                   printf '%s\n' "$_adl_self" > "$LOCK_DIR/start" 2>/dev/null; then
+                    _adl_ok=1
+                fi
+                if [ "$_adl_ok" = 1 ]; then
+                    LOCK_OWNED=1
+                    return 0
+                fi
+                rm -rf "$LOCK_DIR" 2>/dev/null || true
+                release_arbiter
+                return 1
+            fi
+            release_arbiter
+            return 1
+        fi
+
+        if [ ! -d "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+            echo "psiphon-watchdogd: unexpected lock path $LOCK_DIR" >&2
+            release_arbiter
+            return 1
+        fi
+
+        if ! read_pid "$LOCK_DIR/pid"; then
+            # Incomplete lock directory (no pid yet): wait boundedly and fail closed
+            # rather than deleting an in-progress lock.
+            if [ "$_adl_inc_wait" -ge 2 ] || [ "$STOP" = 1 ]; then
+                echo "psiphon-watchdogd: incomplete lock directory $LOCK_DIR; refusing to overwrite" >&2
+                release_arbiter
+                return 1
+            fi
+            _adl_inc_wait=$((_adl_inc_wait + 1))
+            sleep 1
+            continue
+        fi
+
+        _adl_pid=$_rp
+        if pid_alive "$_adl_pid"; then
+            _adl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
+            _adl_owner_ok=0
+            if [ -n "$_adl_tok" ]; then
+                _adl_cur="$(proc_identity "$_adl_pid" 2>/dev/null || true)"
+                [ -n "$_adl_cur" ] && [ "$_adl_cur" = "$_adl_tok" ] && _adl_owner_ok=1
+            else
+                _adl_owner_ok=1
+            fi
+            if [ "$_adl_owner_ok" = 1 ] && cmd_matches_name "$_adl_pid" "psiphon-watchdogd"; then
+                echo "psiphon-watchdogd: already running (PID $_adl_pid)"
+                release_arbiter
+                return 2
+            fi
+        fi
+
+        # Confirmed dead PID or reused/non-watchdogd PID: safe to clear stale LOCK_DIR.
+        rm -rf "$LOCK_DIR" 2>/dev/null || {
+            release_arbiter
+            return 1
+        }
+    done
 }
 
 run_core() {

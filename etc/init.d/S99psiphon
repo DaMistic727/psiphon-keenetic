@@ -898,6 +898,16 @@ function is_shell(t) {
 
 collect_other_instance_pids() {
     _coi_pids=""
+    _coi_add_link_pid() {
+        _calp_path=$1
+        [ -L "$_calp_path" ] || return 0
+        _calp_val="$(readlink "$_calp_path" 2>/dev/null || true)"
+        _calp_pid=${_calp_val%%:*}
+        case "$_calp_pid" in
+            ''|*[!0-9]*) ;;
+            *) _coi_pids="$_coi_pids $_calp_pid" ;;
+        esac
+    }
     if [ "$INSTANCE" != "default" ]; then
         for _coi_pf in "$ROOT/tmp/psiphon/run/supervisor.pid" \
                        "$ROOT/tmp/psiphon/run/client.pid" \
@@ -906,6 +916,12 @@ collect_other_instance_pids() {
                 _coi_pids="$_coi_pids $REC_PID"
             fi
         done
+        if read_pid "$ROOT/tmp/psiphon/run/watchdog.lock/pid"; then
+            _coi_pids="$_coi_pids $_rp"
+        fi
+        _coi_add_link_pid "$ROOT/tmp/psiphon/state/watchdog.lock"
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/watchdog.lock.arbiter"
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/supervisor.lock"
     fi
     if [ -d "$ROOT/tmp/psiphon/instances" ]; then
         for _coi_dir in "$ROOT/tmp/psiphon/instances"/*; do
@@ -919,9 +935,80 @@ collect_other_instance_pids() {
                     _coi_pids="$_coi_pids $REC_PID"
                 fi
             done
+            if read_pid "$_coi_dir/run/watchdog.lock/pid"; then
+                _coi_pids="$_coi_pids $_rp"
+            fi
+            _coi_add_link_pid "$_coi_dir/state/watchdog.lock"
+            _coi_add_link_pid "$_coi_dir/run/watchdog.lock.arbiter"
+            _coi_add_link_pid "$_coi_dir/run/supervisor.lock"
         done
     fi
     printf '%s\n' "$_coi_pids"
+}
+
+pid_belongs_to_instance() {
+    _pbi_pid=$1
+    case "$_pbi_pid" in ''|*[!0-9]*) return 1 ;; esac
+
+    # 1. Check explicit -config path in argv (exact match for psiphon-tunnel-core).
+    _pbi_cfg=""
+    if [ -r "/proc/$_pbi_pid/cmdline" ]; then
+        _pbi_cfg="$(tr '\0' '\n' < "/proc/$_pbi_pid/cmdline" 2>/dev/null | awk '
+            prev == "-config" { print $0; exit }
+            { prev = $0 }
+        ')"
+    else
+        _pbi_cfg="$(ps -p "$_pbi_pid" -o args= 2>/dev/null | awk '
+            { for (i = 1; i < NF; i++) if ($i == "-config") { print $(i + 1); exit } }
+        ')"
+    fi
+    if [ -n "$_pbi_cfg" ]; then
+        case "$_pbi_cfg" in
+            "$CONFIG_FILE") return 0 ;;
+            "$REAL_PREFIX/etc/psiphon/psiphon.config")
+                [ "$INSTANCE" = "default" ] && return 0
+                return 1
+                ;;
+            "$PREFIX/etc/psiphon/psiphon.config")
+                [ "$INSTANCE" = "default" ] && return 0
+                return 1
+                ;;
+            "$PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config"|"$REAL_PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config")
+                return 0
+                ;;
+            "$PREFIX/etc/psiphon/instances/"*/psiphon.config|"$REAL_PREFIX/etc/psiphon/instances/"*/psiphon.config)
+                return 1
+                ;;
+        esac
+    fi
+
+    # 2. On Linux/Entware (/proc/<pid>/environ), check PSIPHON_INSTANCE directly.
+    if [ -r "/proc/$_pbi_pid/environ" ]; then
+        _pbi_env_inst="$(tr '\0' '\n' < "/proc/$_pbi_pid/environ" 2>/dev/null | sed -n 's/^PSIPHON_INSTANCE=//p' | head -n 1)"
+        if [ -n "$_pbi_env_inst" ]; then
+            [ "$_pbi_env_inst" = "$INSTANCE" ] && return 0
+            return 1
+        fi
+        [ "$INSTANCE" = "default" ] && return 0
+        return 1
+    fi
+
+    # 3. Fallback without /proc/<pid>/environ (e.g. macOS): never blindly kill
+    # another instance's one-shot psiphon-watchdog during single-instance ops.
+    if cmd_matches_name "$_pbi_pid" "psiphon-watchdog"; then
+        if [ -L "$STATE_DIR/watchdog.lock" ]; then
+            _pbi_wl="$(readlink "$STATE_DIR/watchdog.lock" 2>/dev/null || true)"
+            [ "${_pbi_wl%%:*}" = "$_pbi_pid" ] && return 0
+        fi
+        if [ "$INIT_ALL_INSTANCES" != "1" ]; then
+            if [ "$INSTANCE" != "default" ] || [ -d "$PREFIX/etc/psiphon/instances" ]; then
+                return 1
+            fi
+        fi
+    fi
+
+    [ "$INSTANCE" = "default" ] && return 0
+    return 1
 }
 
 stop_orphans() {
@@ -934,6 +1021,7 @@ stop_orphans() {
     for _so_pid in $(collect_project_pids); do
         [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
         case "$_so_other" in *" $_so_pid "*) continue ;; esac
+        pid_belongs_to_instance "$_so_pid" || continue
         _so_pids="$_so_pids $_so_pid"
     done
     [ -n "$_so_pids" ] || return 0
@@ -951,6 +1039,7 @@ stop_orphans() {
         for _so_pid in $(collect_project_pids); do
             [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
             case "$_so_other" in *" $_so_pid "*) continue ;; esac
+            pid_belongs_to_instance "$_so_pid" || continue
             _so_pids="$_so_pids $_so_pid"
         done
         [ -n "$_so_pids" ] || return 0

@@ -468,13 +468,28 @@ interruptible_sleep() {
 }
 
 wipe_datastore() {
-    case "$DATA_DIR" in
-        "$PREFIX"/var/lib/psiphon/data) ;;
+    _wd_base="$PREFIX/var/lib/psiphon"
+    case "$INSTANCE" in
+        default)
+            if [ -L "$_wd_base" ]; then
+                log_msg "refusing to wipe symlinked datastore parent: $_wd_base"
+                return 1
+            fi
+            _wd_expected="$_wd_base/data"
+            ;;
         *)
-            log_msg "refusing to wipe unexpected data path: $DATA_DIR"
-            return 1
+            if [ -L "$_wd_base" ] || [ -L "$_wd_base/instances" ] || \
+               [ -L "$_wd_base/instances/$INSTANCE" ]; then
+                log_msg "refusing to wipe symlinked datastore parent for instance=$INSTANCE"
+                return 1
+            fi
+            _wd_expected="$_wd_base/instances/$INSTANCE/data"
             ;;
     esac
+    if [ "$DATA_DIR" != "$_wd_expected" ] || [ -L "$DATA_DIR" ]; then
+        log_msg "refusing to wipe unexpected data path: $DATA_DIR"
+        return 1
+    fi
     rm -rf "$DATA_DIR" || {
         log_msg "failed to remove datastore: $DATA_DIR"
         return 1

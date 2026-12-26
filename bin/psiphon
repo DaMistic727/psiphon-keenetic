@@ -5236,6 +5236,11 @@ do_config() {
         return 2
     fi
     require_root || return 1
+    case "$_cfg_key" in
+        SOCKS_PORT|HTTP_PORT|HTTP_ENABLED)
+            OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+            ;;
+    esac
     ops_lock_acquire "config" || return 1
     load_settings 2>/dev/null || true
     if [ "$_cfg_key" = DENY_REGIONS ]; then
@@ -5249,6 +5254,44 @@ do_config() {
         echo "psiphon: $_cfg_key: $CONFIG_VALIDATION_ERROR" >&2
         ops_lock_release
         return 2
+    fi
+    _cfg_check_port=""
+    _cfg_check_label=""
+    _cfg_check_ext=0
+    case "$_cfg_key" in
+        SOCKS_PORT)
+            _cfg_check_port=$_cfg_val
+            _cfg_check_label="SOCKS"
+            [ "$_cfg_val" != "$SOCKS_PORT" ] && _cfg_check_ext=1
+            ;;
+        HTTP_PORT)
+            if [ "$HTTP_ENABLED" = "1" ]; then
+                _cfg_check_port=$_cfg_val
+                _cfg_check_label="HTTP"
+                [ "$_cfg_val" != "$HTTP_PORT" ] && _cfg_check_ext=1
+            fi
+            ;;
+        HTTP_ENABLED)
+            if [ "$_cfg_val" = "1" ]; then
+                _cfg_check_port=$HTTP_PORT
+                _cfg_check_label="HTTP"
+                [ "$HTTP_ENABLED" != "1" ] && _cfg_check_ext=1
+            fi
+            ;;
+    esac
+    if [ -n "$_cfg_check_port" ]; then
+        _cfg_hit="$(cli_port_used_by_instances "$_cfg_check_port" "$INSTANCE" || true)"
+        if [ -n "$_cfg_hit" ]; then
+            echo "psiphon: $_cfg_check_label port $_cfg_check_port conflicts with existing instance ($_cfg_hit)" >&2
+            ops_lock_release
+            return 1
+        fi
+        if [ "$_cfg_check_ext" = 1 ]; then
+            if ! cli_check_port_free_for_assign "$_cfg_check_port" "$_cfg_check_label" 0; then
+                ops_lock_release
+                return 1
+            fi
+        fi
     fi
     set_setting "$_cfg_key" "$_cfg_val" || {
         echo "psiphon: failed to update $SETTINGS" >&2
@@ -5570,6 +5613,29 @@ cli_instance_setting_read() {
     printf '%s\n' "$_cisr_val"
 }
 
+cli_check_port_free_for_assign() {
+    _cpfa_port=$1
+    _cpfa_label=$2
+    _cpfa_strict_unknown=${3:-1}
+    doctor_port_state "$_cpfa_port"
+    case "$DOC_LISTEN_STATE" in
+        no) return 0 ;;
+        unknown)
+            if [ "$_cpfa_strict_unknown" = 1 ] && \
+               { [ -d /proc ] || [ -r "$NET_TCP_FILE" ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; }; then
+                echo "psiphon: cannot verify whether $_cpfa_label port $_cpfa_port is free ($NET_TCP_FILE unavailable)" >&2
+                return 1
+            fi
+            echo "psiphon: warning: cannot verify whether $_cpfa_label port $_cpfa_port is free ($NET_TCP_FILE unavailable)" >&2
+            return 0
+            ;;
+        *)
+            echo "psiphon: $_cpfa_label port $_cpfa_port is already in use by another process (state=$DOC_LISTEN_STATE)" >&2
+            return 1
+            ;;
+    esac
+}
+
 cli_port_used_by_instances() {
     _cpui_port=$1
     _cpui_skip=${2:-}
@@ -5834,20 +5900,14 @@ do_instance() {
                 echo "psiphon: SOCKS port $_dic_socks conflicts with existing instance ($_dic_hit)" >&2
                 return 1
             fi
-            if [ "$(doctor_port_state "$_dic_socks")" = "conflict" ]; then
-                echo "psiphon: SOCKS port $_dic_socks is already in use by another process" >&2
-                return 1
-            fi
+            cli_check_port_free_for_assign "$_dic_socks" "SOCKS" 1 || return 1
             if [ -n "$_dic_http" ]; then
                 _dic_hit="$(cli_port_used_by_instances "$_dic_http" "$_dic_name" || true)"
                 if [ -n "$_dic_hit" ]; then
                     echo "psiphon: HTTP port $_dic_http conflicts with existing instance ($_dic_hit)" >&2
                     return 1
                 fi
-                if [ "$(doctor_port_state "$_dic_http")" = "conflict" ]; then
-                    echo "psiphon: HTTP port $_dic_http is already in use by another process" >&2
-                    return 1
-                fi
+                cli_check_port_free_for_assign "$_dic_http" "HTTP" 1 || return 1
             fi
             _dic_mem_kb="$(meminfo_total_kb)"
             if [ -n "$_dic_mem_kb" ]; then

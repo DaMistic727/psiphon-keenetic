@@ -163,6 +163,9 @@ if [ -n "$REGION_POOL" ]; then
             if [ -n "$_eff_pool" ]; then _eff_pool="$_eff_pool $_rp_tok"; else _eff_pool="$_rp_tok"; fi
         fi
     done
+    if [ -z "$_eff_pool" ]; then
+        die "REGION_POOL contains no allowed country after applying DENY_REGIONS"
+    fi
 fi
 
 EFF_EGRESS_REGION="$EGRESS_REGION"
@@ -179,7 +182,7 @@ if [ -n "$_eff_pool" ]; then
             esac
         done < "$REGION_STATE_FILE"
     fi
-    if [ "$_rs_active" = "__AUTO__" ]; then
+    if [ "$_rs_active" = "__AUTO__" ] && [ "$REGION_POOL_FALLBACK_AUTO" = "1" ]; then
         EFF_EGRESS_REGION=""
     elif region_in_list "$_rs_active" "$_eff_pool"; then
         EFF_EGRESS_REGION="$_rs_active"

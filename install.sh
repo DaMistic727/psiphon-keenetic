@@ -3599,6 +3599,43 @@ if [ "$UPDATE" != 1 ] && [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
     fi
 fi
 
+if [ "$UPDATE" != 1 ] && [ "$HAVE_POOL" = 1 ]; then
+    _chk_deny="RU BY IR SY CU KP CN VE"
+    if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ -r "$SETTINGS" ]; then
+        _chk_deny_file="$(LC_ALL=C awk '
+            /^DENY_REGIONS=/ {
+                s = substr($0, index($0, "=") + 1)
+                sub(/\r$/, "", s)
+                if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"" && length(s) >= 2) ||
+                    (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047" && length(s) >= 2)) {
+                    s = substr(s, 2, length(s) - 2)
+                }
+                v = s
+                seen = 1
+            }
+            END { if (seen) print v }
+        ' "$SETTINGS" 2>/dev/null || true)"
+        if [ -n "$_chk_deny_file" ]; then
+            _chk_deny="$_chk_deny_file"
+        fi
+    fi
+    _chk_deny="$(printf '%s' "$_chk_deny" | LC_ALL=C tr ',\011' '  ' | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    _chk_allowed=0
+    for _chk_tok in $REGION_POOL_FLAG; do
+        if [ "$HAVE_SEEK_GL_RU" = 1 ] && [ "$_chk_tok" = "RU" ]; then
+            _chk_allowed=1
+            break
+        fi
+        case " $_chk_deny " in
+            *" $_chk_tok "*) ;;
+            *) _chk_allowed=1; break ;;
+        esac
+    done
+    if [ "$_chk_allowed" != 1 ]; then
+        usage_error "all REGION_POOL countries ($REGION_POOL_FLAG) are excluded by DENY_REGIONS"
+    fi
+fi
+
 # SOCKS and HTTP ports must differ when HTTP is enabled (flags and preserved
 # existing settings considered).
 _eff_socks="$SOCKS_FLAG"

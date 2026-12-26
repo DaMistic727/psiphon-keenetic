@@ -295,4 +295,53 @@ func TestAuditA44YouTubeStalledTunnelDetection(t *testing.T) {
 	if r.OK || r.Verdict != "stalled-tunnel" || r.ExitCode != ExitLocalError {
 		t.Fatalf("A-44 stalled tunnel detection expected stalled-tunnel/5, got %+v", r)
 	}
+
+	// Oversize HTTP 200 YouTube response with StalledCheck=true must return
+	// inconclusive (NOT stalled-tunnel).
+	mux.HandleFunc("/yt-huge", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("x", 2*1024*1024+16)))
+	})
+	r = runProbe(ctx, client, ProbeConfig{
+		Mode:             "youtube",
+		YouTubeURL:       srv.URL + "/yt-huge",
+		StalledCheck:     true,
+		StalledBackupURL: srv.URL + "/cf-204",
+	})
+	if r.OK || r.Verdict != "inconclusive" || r.ExitCode != ExitInconclusive {
+		t.Fatalf("oversize YouTube with StalledCheck must be inconclusive/2, got %+v", r)
+	}
+}
+
+func TestAuditGeminiAppLargeBody2MiB(t *testing.T) {
+	socksAddr, _, stopSocks := startLocalSOCKS5(t)
+	defer stopSocks()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app-large", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		// > 512 KiB uncompressed HTML (matching real gemini.google.com/app)
+		_, _ = w.Write([]byte(`"cfb2h":"boq_1","FdrFJe":"99"` + strings.Repeat(" ", 600*1024)))
+	})
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`[["wrb.fr",null,"SWML_DESCRIPTION ok"]]`))
+	})
+
+	srv, pool := startHTTP2TestServer(t, mux)
+	client, err := NewProbeClient(socksAddr, "chrome", pool, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := runProbe(ctx, client, ProbeConfig{
+		Mode:         "gemini",
+		GeminiAppURL: srv.URL + "/app-large",
+		GeminiAPIURL: srv.URL + "/stream",
+	})
+	if !r.OK || r.ExitCode != ExitOK {
+		t.Fatalf("probeGemini must accept 600 KiB /app HTML (2 MiB cap), got %+v", r)
+	}
 }

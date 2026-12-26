@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -180,13 +181,35 @@ func probeYouTube(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Pro
 	if target == "" {
 		target = "https://www.youtube.com/"
 	}
-	body, _, m, err := client.Do(ctx, http.MethodGet, target, map[string]string{
+	attemptBudget := func(parent context.Context, maxDur time.Duration) (context.Context, context.CancelFunc) {
+		if dl, ok := parent.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem > 0 && rem/2 < maxDur {
+				maxDur = rem / 2
+			}
+		}
+		if maxDur < time.Second {
+			maxDur = time.Second
+		}
+		return context.WithTimeout(parent, maxDur)
+	}
+	reqCtx := ctx
+	var reqCancel context.CancelFunc
+	if cfg.StalledCheck {
+		reqCtx, reqCancel = attemptBudget(ctx, 10*time.Second)
+	}
+	body, _, m, err := client.Do(reqCtx, http.MethodGet, target, map[string]string{
 		"Accept": "text/html,application/xhtml+xml",
 	}, "", 2*1024*1024, 3)
+	if reqCancel != nil {
+		reqCancel()
+	}
 	applyMetrics(&res, m)
 	if err != nil {
 		verdict, detail, code := classifyTransportErr(err)
-		if code == ExitLocalError || !cfg.StalledCheck {
+		// Only run stalled-tunnel verification on genuine transport/no-HTTP-status
+		// failures, never on body-too-large / redirect errors / parent cancellation.
+		if code == ExitLocalError || !cfg.StalledCheck || m.HTTPCode != 0 || errors.Is(ctx.Err(), context.Canceled) {
 			res.Verdict, res.Detail, res.ExitCode = verdict, detail, code
 			return res
 		}
@@ -194,13 +217,25 @@ func probeYouTube(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Pro
 		if backupURL == "" {
 			backupURL = "https://cp.cloudflare.com/generate_204"
 		}
-		_, _, bm, berr := client.Do(ctx, http.MethodGet, backupURL, nil, "", 64*1024, 0)
+		bCtx, bCancel := attemptBudget(ctx, 8*time.Second)
+		_, _, bm, berr := client.Do(bCtx, http.MethodGet, backupURL, nil, "", 64*1024, 0)
+		bCancel()
 		if berr == nil && bm.HTTPCode == http.StatusNoContent {
 			body, _, m, err = client.Do(ctx, http.MethodGet, target, map[string]string{
 				"Accept": "text/html,application/xhtml+xml",
 			}, "", 2*1024*1024, 3)
 			applyMetrics(&res, m)
-			if err != nil || m.HTTPCode == 0 {
+			if err != nil {
+				if m.HTTPCode == 0 && !errors.Is(ctx.Err(), context.Canceled) {
+					res.Verdict = "stalled-tunnel"
+					res.Detail = "youtube-000-cf-204"
+					res.ExitCode = ExitLocalError
+					return res
+				}
+				res.Verdict, res.Detail, res.ExitCode = classifyTransportErr(err)
+				return res
+			}
+			if m.HTTPCode == 0 {
 				res.Verdict = "stalled-tunnel"
 				res.Detail = "youtube-000-cf-204"
 				res.ExitCode = ExitLocalError
@@ -278,7 +313,7 @@ func probeGemini(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Prob
 	}
 	body, resp, m, err := client.Do(ctx, http.MethodGet, appURL, map[string]string{
 		"Accept": "text/html,application/xhtml+xml",
-	}, "", 512*1024, 3)
+	}, "", 2*1024*1024, 3)
 	applyMetrics(&res, m)
 	if err != nil {
 		res.Verdict, res.Detail, res.ExitCode = classifyTransportErr(err)

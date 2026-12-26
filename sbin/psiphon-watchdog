@@ -506,13 +506,25 @@ is_client_proc() {
     cmd_matches_name "$_ic_pid" "psiphon-run"
 }
 
+WD_MONO_MODE="wall"
+WD_MONO_LAST=0
+[ -r /proc/uptime ] && WD_MONO_MODE="uptime"
+
 mono_now() {
-    if [ -r /proc/uptime ]; then
-        _mn_up="$(awk '{print $1; exit}' /proc/uptime 2>/dev/null | cut -d. -f1)"
-        case "$_mn_up" in
-            ''|*[!0-9]*) ;;
-            *) printf '%s\n' "$_mn_up"; return 0 ;;
-        esac
+    if [ "$WD_MONO_MODE" = "uptime" ]; then
+        _mn_up=""
+        if IFS='. ' read -r _mn_up _ < /proc/uptime 2>/dev/null; then
+            case "$_mn_up" in
+                0) WD_MONO_LAST=0; printf '0\n'; return 0 ;;
+                [1-9]*)
+                    case "$_mn_up" in
+                        *[!0-9]*) ;;
+                        *) WD_MONO_LAST=$_mn_up; printf '%s\n' "$_mn_up"; return 0 ;;
+                    esac ;;
+            esac
+        fi
+        printf '%s\n' "$WD_MONO_LAST"
+        return 0
     fi
     date +%s
 }
@@ -915,7 +927,7 @@ custom_config_sig() {
             n = length(s)
             h1 = 5381
             h2 = 2166136261 % 2147483647
-            for (i = 1; i < 128; i++) ord[sprintf("%c", i)] = i
+            for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
             for (i = 1; i <= n; i++) {
                 c = ord[substr(s, i, 1)] + 0
                 h1 = (h1 * 33 + c) % 2147483647
@@ -1255,7 +1267,7 @@ rotate_lock_acquire() {
     _rla_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
     _rla_val="$$:$_rla_self"
     ROTATE_LOCK_VAL=""
-    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 2
     _rla_try=0
     while [ "$_rla_try" -lt 2 ]; do
         _rla_try=$((_rla_try + 1))
@@ -1263,7 +1275,10 @@ rotate_lock_acquire() {
             ROTATE_LOCK_VAL="$_rla_val"
             return 0
         fi
-        [ -L "$_rla_lock" ] || return 1
+        if [ ! -e "$_rla_lock" ] && [ ! -L "$_rla_lock" ]; then
+            return 2
+        fi
+        [ -L "$_rla_lock" ] || return 2
         _rla_cur="$(readlink "$_rla_lock" 2>/dev/null || true)"
         _rla_pid=${_rla_cur%%:*}
         _rla_tok=${_rla_cur#*:}
@@ -1286,7 +1301,7 @@ rotate_lock_acquire() {
             return 1
         fi
         if [ -L "$_rla_lock" ] && [ "$(readlink "$_rla_lock" 2>/dev/null || true)" = "$_rla_cur" ]; then
-            rm -f "$_rla_lock" 2>/dev/null || return 1
+            rm -f "$_rla_lock" 2>/dev/null || return 2
         fi
     done
     return 1
@@ -1302,9 +1317,21 @@ rotate_lock_release() {
 }
 
 rotate_logs() {
-    rotate_lock_acquire || return 0
     _rl_max=$((LOG_MAX_KB * 1024))
     _rl_keep=$((LOG_KEEP_KB * 1024))
+    _rl_lrc=0
+    rotate_lock_acquire || _rl_lrc=$?
+    if [ "$_rl_lrc" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$_rl_lrc" -eq 2 ]; then
+        for _rl_file in "$CLIENT_LOG" "$SUP_LOG" "$WATCHDOG_LOG"; do
+            [ -f "$_rl_file" ] || continue
+            _rl_sz="$(wc -c < "$_rl_file" 2>/dev/null | tr -d ' \t\r\n')"
+            is_uint_str "$_rl_sz" && [ "$_rl_sz" -gt "$_rl_max" ] && : > "$_rl_file" 2>/dev/null || true
+        done
+        return 0
+    fi
     for _rl_file in "$CLIENT_LOG" "$SUP_LOG" "$WATCHDOG_LOG"; do
         rotate_one_log "$_rl_file" "$_rl_max" "$_rl_keep"
     done
@@ -1530,6 +1557,15 @@ finish_state() {
     ST_LAST_REASON=$_fs_reason
     ST_LAST_CHECK=$_fs_now
     ST_UPDATED=$_fs_now
+    # Align timestamps of checks executed in this cycle with ST_LAST_CHECK so
+    # *_CHECK_INTERVAL_SEC=0 checks taking >5s are not falsely marked stale.
+    if [ "$_fs_state" = "OK" ] || [ "$_fs_state" = "BACKOFF" ]; then
+        [ "$GOOGLE_RAN" = "1" ] && ST_LAST_GOOGLE_CHECK=$_fs_now
+        [ "$CAND_YT_RAN" = "1" ] && ST_LAST_YOUTUBE_CHECK=$_fs_now
+        [ "$CAND_GM_RAN" = "1" ] && ST_LAST_GEMINI_CHECK=$_fs_now
+        [ "$CAND_AI_RAN" = "1" ] && ST_LAST_AISTUDIO_CHECK=$_fs_now
+        [ "$CAND_CU_RAN" = "1" ] && ST_LAST_CUSTOM_CHECK=$_fs_now
+    fi
     if [ "$_fs_state" = "OK" ]; then
         ST_LAST_SUCCESS=$_fs_now
         ST_LAST_ERROR_CLASS="none"
@@ -1881,7 +1917,8 @@ cleanup() {
             rm -f "$CHECK_LOCK" 2>/dev/null || true
         fi
     fi
-    rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" 2>/dev/null || true
+    rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" \
+          "$CLIENT_LOG.1.tmp.$$" "$SUP_LOG.1.tmp.$$" "$WATCHDOG_LOG.1.tmp.$$" 2>/dev/null || true
     return 0
 }
 
@@ -2979,6 +3016,7 @@ handle_failure() {
         ST_LAST_AISTUDIO_VERDICT=""
         ST_LAST_CUSTOM_CHECK="0"
         ST_LAST_CUSTOM_VERDICT=""
+        ST_LAST_CUSTOM_SIG=""
         # Old-generation trace/service candidates must not leak into the new
         # generation's readiness timeout or immediate re-check.
         reset_candidates
@@ -3000,22 +3038,6 @@ handle_failure() {
                 finish_state STARTING generation-changed generation-changed 4
             fi
             read_client_notices
-    if [ "$TUNNEL_POOL_SIZE" -gt 1 ] && [ "$NOTICES_PARSED" = "1" ] && is_uint_str "$CAND_TUNNELS_COUNT"; then
-        if [ "$CAND_TUNNELS_COUNT" -eq 0 ]; then
-            CAND_POOL_DEGRADED="1"
-            EVAL_OUTCOME="failure"
-            EVAL_RESULT="tunnel-dead"
-            EVAL_REASON="tunnels-zero"
-            EVAL_FAILURE="tunnel-dead"
-            ERROR_CLASS="endpoint"
-            return 0
-        elif [ "$CAND_TUNNELS_COUNT" -lt "$TUNNEL_POOL_SIZE" ]; then
-            CAND_POOL_DEGRADED="1"
-            log_msg "tunnel pool degraded: active=$CAND_TUNNELS_COUNT/$TUNNEL_POOL_SIZE"
-        else
-            CAND_POOL_DEGRADED="0"
-        fi
-    fi
             if [ "$NOTICES_PARSED" = "1" ] && [ "$CAND_TUNNELS_COUNT" = "0" ]; then
                 _hf_tnow=$(mono_now)
                 if [ "$_hf_tnow" -ge "$_hf_rdeadline" ]; then

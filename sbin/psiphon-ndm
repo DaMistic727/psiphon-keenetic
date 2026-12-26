@@ -72,8 +72,43 @@ esac
 
 NDM_WORK_DIR=""
 ndm_pid_alive() {
-    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
-    kill -0 "$1" 2>/dev/null
+    _npa_pid=${1:-}
+    case "$_npa_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_npa_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$_npa_pid/stat" ]; then
+        _npa_st="$(sed 's/^.*) //' "/proc/$_npa_pid/stat" 2>/dev/null | awk '{print $1}')"
+        [ -n "$_npa_st" ] && [ "$_npa_st" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        _npa_st="$(ps -o stat= -p "$_npa_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_npa_st" ] || return 1
+        case "$_npa_st" in Z*) return 1 ;; esac
+    fi
+    return 0
+}
+
+ndm_proc_identity() {
+    _npi_pid=$1
+    case "$_npi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_npi_pid/stat" ]; then
+        _npi_rest="$(sed 's/^.*) //' "/proc/$_npi_pid/stat" 2>/dev/null)" || return 1
+        _npi_st="$(printf '%s\n' "$_npi_rest" | awk '{print $1}')"
+        _npi_start="$(printf '%s\n' "$_npi_rest" | awk '{print $20}')"
+        case "$_npi_st" in ''|Z*) return 1 ;; esac
+        case "$_npi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_npi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _npi_st="$(ps -o stat= -p "$_npi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_npi_st" ] || return 1
+        case "$_npi_st" in Z*) return 1 ;; esac
+        _npi_start="$(ps -o lstart= -p "$_npi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_npi_start" ] || _npi_start="alive"
+        printf 'ps:%s\n' "$_npi_start"
+        return 0
+    fi
+    kill -0 "$_npi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
 }
 
 ndm_lock_release() {
@@ -90,25 +125,60 @@ ndm_lock_acquire() {
     _nla_op=$1
     mkdir -p "${NDM_LOCK%/*}" 2>/dev/null || return 1
     chmod 700 "${NDM_LOCK%/*}" 2>/dev/null || true
-    _nla_tok="$$:$(date +%s):$_nla_op"
+    _nla_self="$(ndm_proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _nla_tok="$$|$_nla_self|$_nla_op"
+    _nla_gate="${NDM_LOCK}.gate"
     _nla_try=0
     while [ "$_nla_try" -lt 15 ]; do
+        _nla_try=$((_nla_try + 1))
         if ln -s "$_nla_tok" "$NDM_LOCK" 2>/dev/null; then
             NDM_LOCK_OWNED=1
             NDM_LOCK_TOKEN="$_nla_tok"
             return 0
         fi
+        if [ ! -L "$NDM_LOCK" ] && [ ! -e "$NDM_LOCK" ]; then
+            # Filesystem/permission error creating symlink; do not busy-spin.
+            printf 'psiphon-ndm: cannot create lock %s\n' "$NDM_LOCK" >&2
+            return 1
+        fi
         if [ -L "$NDM_LOCK" ]; then
             _nla_cur="$(readlink "$NDM_LOCK" 2>/dev/null || true)"
-            _nla_pid=${_nla_cur%%:*}
-            if [ -n "$_nla_pid" ] && ! ndm_pid_alive "$_nla_pid"; then
-                rm -f "$NDM_LOCK" 2>/dev/null || true
-                continue
+            _nla_pid=${_nla_cur%%|*}
+            _nla_rest=${_nla_cur#*|}
+            _nla_id_tok=${_nla_rest%%|*}
+            if [ "$_nla_pid" = "$_nla_cur" ]; then
+                _nla_pid=${_nla_cur%%:*}
+                _nla_id_tok=""
             fi
-        elif [ ! -e "$NDM_LOCK" ]; then
-            continue
+            _nla_live=0
+            case "$_nla_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if ndm_pid_alive "$_nla_pid"; then
+                        if [ -n "$_nla_id_tok" ] && [ "$_nla_id_tok" != "alive" ]; then
+                            _nla_live_id="$(ndm_proc_identity "$_nla_pid" 2>/dev/null || true)"
+                            [ -n "$_nla_live_id" ] && [ "$_nla_live_id" = "$_nla_id_tok" ] && _nla_live=1
+                        else
+                            _nla_live=1
+                        fi
+                    fi ;;
+            esac
+            if [ "$_nla_live" = 0 ]; then
+                if ln -s "$$|$_nla_self" "$_nla_gate" 2>/dev/null; then
+                    if [ -L "$NDM_LOCK" ] && [ "$(readlink "$NDM_LOCK" 2>/dev/null || true)" = "$_nla_cur" ]; then
+                        rm -f "$NDM_LOCK" 2>/dev/null || true
+                    fi
+                    rm -f "$_nla_gate" 2>/dev/null || true
+                    continue
+                elif [ -L "$_nla_gate" ]; then
+                    _nla_gcur="$(readlink "$_nla_gate" 2>/dev/null || true)"
+                    _nla_gpid=${_nla_gcur%%|*}
+                    if ! ndm_pid_alive "$_nla_gpid"; then
+                        rm -f "$_nla_gate" 2>/dev/null || true
+                    fi
+                fi
+            fi
         fi
-        _nla_try=$((_nla_try + 1))
         sleep 1
     done
     printf 'psiphon-ndm: another NDM operation is in progress (%s)\n' "$NDM_LOCK" >&2
@@ -388,6 +458,11 @@ scan_proxy_interfaces() {
         ''|*[!0-9]*) return 1 ;;
     esac
     [ "$_spi_bytes" -le 4194304 ] 2>/dev/null || return 1
+    # Reject NDM CLI error output or structurally incomplete running-config
+    # (must contain at least one interface stanza and terminating '!' line).
+    if LC_ALL=C grep -Eq '^(Command::Base error|Core::Ndss)' "$_spi_file" 2>/dev/null; then
+        return 1
+    fi
     _spi_list="$(NDM_OWN_DESC="$OWN_DESC" awk '
         function emit(    _x) {
             if (cur != "") {
@@ -396,16 +471,26 @@ scan_proxy_interfaces() {
             cur = ""
             desc = ""
         }
-        BEGIN { own = ENVIRON["NDM_OWN_DESC"]; cur = ""; desc = "" }
+        BEGIN { own = ENVIRON["NDM_OWN_DESC"]; cur = ""; desc = ""; seen_if = 0; seen_bang = 0 }
         { sub(/\r$/, "") }
         /^interface[[:space:]]/ {
             emit()
+            seen_if = 1
             if (NF == 2 && $2 ~ /^Proxy([0-9]|1[0-5])$/) {
                 cur = $2
             }
             next
         }
+        /^!$/ {
+            emit()
+            seen_bang = 1
+            next
+        }
         /^!/ {
+            emit()
+            next
+        }
+        /^[^[:space:]!]/ {
             emit()
             next
         }
@@ -417,7 +502,10 @@ scan_proxy_interfaces() {
             }
             desc = line
         }
-        END { emit() }
+        END {
+            emit()
+            if (!seen_if || !seen_bang) exit 2
+        }
     ' "$_spi_file")" || return 1
     for _spi_item in $_spi_list; do
         case "$_spi_item" in
@@ -495,6 +583,11 @@ probe_capabilities() {
     NDM_FOREIGN_PROXIES=""
     if find_ndmc; then
         NDM_HAVE_NDMC=1
+        # Initialize shared work dir and timeout detection in parent shell so
+        # command-substitution subshells in check_os_version/check_proxy_component
+        # do not leak /tmp/psiphon-ndm.* directories.
+        ensure_work_dir || true
+        detect_timeout_mode
         check_os_version || true
         check_proxy_component || true
         scan_proxy_interfaces || true
@@ -747,7 +840,17 @@ do_remove() {
         printf 'removed=1\nsaved=0\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
         return 1
     fi
-    remove_ndm_marker
+    _dr_rem_if=""
+    for _dr_oi in $NDM_OWNED_IFS; do
+        [ "$_dr_oi" = "$_dr_target" ] && continue
+        _dr_rem_if=$_dr_oi
+        break
+    done
+    if [ -n "$_dr_rem_if" ]; then
+        write_ndm_marker "$_dr_rem_if" || true
+    else
+        remove_ndm_marker
+    fi
     printf 'removed=1\nsaved=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
     return 0
 }

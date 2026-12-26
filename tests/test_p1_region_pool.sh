@@ -173,7 +173,8 @@ run_psiphon_run_capture
 assert_rc "psiphon-run honors active_region from region.state" 0 "$RUN_RC"
 assert_eq "psiphon-run rendered active_region FR" "FR" "$(cfg_json_field EgressRegion)"
 
-# Sentinel __AUTO__ renders empty EgressRegion
+# Sentinel __AUTO__ requires REGION_POOL_FALLBACK_AUTO=1 (A-19)
+settings_set REGION_POOL_FALLBACK_AUTO 0
 cat > "$STATE_DIR/region.state" <<'EOF'
 active_region=__AUTO__
 last_good_region=
@@ -181,8 +182,14 @@ pool_failures=3
 pool_exhausted_at=0
 EOF
 run_psiphon_run_capture
-assert_rc "psiphon-run handles __AUTO__ fallback sentinel" 0 "$RUN_RC"
+assert_rc "psiphon-run ignores __AUTO__ when fallback_auto=0" 0 "$RUN_RC"
+assert_eq "psiphon-run chose DE instead of __AUTO__ when fallback_auto=0" "DE" "$(cfg_json_field EgressRegion)"
+
+settings_set REGION_POOL_FALLBACK_AUTO 1
+run_psiphon_run_capture
+assert_rc "psiphon-run handles __AUTO__ fallback sentinel when fallback_auto=1" 0 "$RUN_RC"
 assert_eq "psiphon-run rendered empty EgressRegion for __AUTO__" "" "$(cfg_json_field EgressRegion)"
+settings_set REGION_POOL_FALLBACK_AUTO 0
 
 # ---------------------------------------------------------------------------
 # 3. Watchdog + REGION_POOL: advance without rewriting settings.conf,

@@ -200,9 +200,9 @@ if [ -n "$_eff_pool" ]; then
     fi
     if [ "$_rs_active" = "__AUTO__" ] && [ "$REGION_POOL_FALLBACK_AUTO" = "1" ]; then
         EFF_EGRESS_REGION=""
-    elif region_in_list "$_rs_active" "$_eff_pool"; then
+    elif [ -n "$_rs_active" ] && valid_region "$_rs_active" && region_in_list "$_rs_active" "$_eff_pool"; then
         EFF_EGRESS_REGION="$_rs_active"
-    elif region_in_list "$_rs_last_good" "$_eff_pool"; then
+    elif [ -n "$_rs_last_good" ] && valid_region "$_rs_last_good" && region_in_list "$_rs_last_good" "$_eff_pool"; then
         EFF_EGRESS_REGION="$_rs_last_good"
     elif region_in_list "$EGRESS_REGION" "$_eff_pool"; then
         EFF_EGRESS_REGION="$EGRESS_REGION"
@@ -353,6 +353,11 @@ _need_publish=1
 if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] && cmp -s "$TMP_CFG" "$CONFIG" 2>/dev/null; then
     _need_publish=0
     _cfg_mode="$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || true)"
+    if [ -z "$_cfg_mode" ]; then
+        case "$(ls -ld "$CONFIG" 2>/dev/null || true)" in
+            -rw-------*) _cfg_mode="600" ;;
+        esac
+    fi
     if [ "$_cfg_mode" != "600" ]; then
         chmod 600 "$CONFIG" 2>/dev/null || true
     fi
@@ -364,7 +369,8 @@ if [ "$_need_publish" = 1 ]; then
     _cfg_dir="${CONFIG%/*}"
     [ "$_cfg_dir" = "$CONFIG" ] && _cfg_dir="."
     mkdir -p "$_cfg_dir" || die "cannot create config directory: $_cfg_dir"
-    PUBLISH_TMP="${_cfg_dir}/.psiphon.config.$$"
+    PUBLISH_TMP="$(mktemp "${_cfg_dir}/.psiphon.config.tmp.XXXXXX" 2>/dev/null)" || \
+        die "cannot create temp config under $_cfg_dir"
     cp "$TMP_CFG" "$PUBLISH_TMP" || die "cannot stage rendered config: $PUBLISH_TMP"
     chmod 600 "$PUBLISH_TMP" 2>/dev/null || true
     mv -f "$PUBLISH_TMP" "$CONFIG" || die "cannot install rendered config: $CONFIG"

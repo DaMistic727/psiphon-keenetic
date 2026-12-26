@@ -169,9 +169,13 @@ if is_local_curl_rc "$YT_RC"; then
     printf 'verdict=local-error detail=curl-rc-%s\n' "$YT_RC"
     exit 5
 fi
+if [ "$YT_RC" -eq 63 ]; then
+    printf 'verdict=inconclusive detail=body-too-large\n'
+    exit 2
+fi
 
 if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
-    if [ "$STALLED_CHECK" != "1" ]; then
+    if [ "$STALLED_CHECK" != "1" ] || { [ -n "$YT_HTTP" ] && [ "$YT_HTTP" != "000" ]; }; then
         printf 'verdict=inconclusive detail=curl-rc-%s\n' "$YT_RC"
         exit 2
     fi
@@ -184,7 +188,19 @@ if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
     _bk_code=$CURL_OUT
     if [ "$_bk_rc" -eq 0 ] && [ "$_bk_code" = "204" ]; then
         fetch_front
+        if is_local_curl_rc "$YT_RC"; then
+            printf 'verdict=local-error detail=curl-rc-%s\n' "$YT_RC"
+            exit 5
+        fi
+        if [ "$YT_RC" -eq 63 ]; then
+            printf 'verdict=inconclusive detail=body-too-large\n'
+            exit 2
+        fi
         if [ "$YT_RC" -ne 0 ] || [ "$YT_HTTP" = "000" ] || [ -z "$YT_HTTP" ]; then
+            if [ -n "$YT_HTTP" ] && [ "$YT_HTTP" != "000" ]; then
+                printf 'verdict=inconclusive detail=curl-rc-%s\n' "$YT_RC"
+                exit 2
+            fi
             printf 'verdict=stalled-tunnel detail=youtube-000-cf-204\n'
             exit 5
         fi

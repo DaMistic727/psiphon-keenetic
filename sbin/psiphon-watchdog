@@ -24,6 +24,22 @@ umask 077
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin:/opt/bin${PATH:+:$PATH}" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin:$PREFIX/bin" ;;
+    esac
+fi
+case ":$PATH:" in
+    *":/sbin:"*) ;;
+    *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+esac
+export PATH
 
 INSTANCE="${PSIPHON_INSTANCE:-default}"
 [ -n "$INSTANCE" ] || INSTANCE="default"
@@ -1987,16 +2003,24 @@ fetch_trace() {
     TRACE_RC=0
     TRACE_PERR=""
     rm -f "$TRACE_BODY" 2>/dev/null || true
-    curl -q -sS --connect-timeout 5 --max-time 10 \
-        --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o "$TRACE_BODY" \
-        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
+    _ft_http="$(curl -q -sS --connect-timeout 5 --max-time 10 \
+        --max-filesize 16384 \
+        --socks5-hostname "127.0.0.1:$SOCKS_PORT" --noproxy "" \
+        -o "$TRACE_BODY" -w '%{http_code}' \
+        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null)"
     TRACE_RC=$?
+    _ft_http="$(printf '%s' "$_ft_http" | tr -d ' \t\r\n')"
     if is_local_curl_rc "$TRACE_RC"; then
         TRACE_STATUS="local"
         return 0
     fi
     if [ "$TRACE_RC" -ne 0 ]; then
         TRACE_STATUS="failed"
+        return 0
+    fi
+    if [ "$_ft_http" != "200" ]; then
+        TRACE_PERR="http-${_ft_http:-000}"
+        TRACE_STATUS="unparsed"
         return 0
     fi
     _ft_ip=""

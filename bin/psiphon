@@ -21,6 +21,22 @@ ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 TMPBASE="$ROOT/tmp"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin:/opt/bin${PATH:+:$PATH}" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin:$PREFIX/bin" ;;
+    esac
+fi
+case ":$PATH:" in
+    *":/sbin:"*) ;;
+    *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+esac
+export PATH
 
 DEFAULT_REPO="DaMistic727/psiphon-keenetic"
 REPO="${PSIPHON_REPO:-$DEFAULT_REPO}"

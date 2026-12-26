@@ -12,6 +12,27 @@
 
 set -u
 
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin:/opt/bin${PATH:+:$PATH}" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin:$PREFIX/bin" ;;
+    esac
+fi
+case ":$PATH:" in
+    *":/sbin:"*) ;;
+    *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+esac
+export PATH
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+
 SOCKS="127.0.0.1:10810"
 URL=""
 EXPECT_CODE="200"
@@ -115,7 +136,7 @@ run_curl() {
 BODY="$WORK_DIR/body"
 
 run_curl -q -sS --proto =https --connect-timeout 5 --max-time "$TIMEOUT" \
-    --max-filesize 262144 --socks5-hostname "$SOCKS" \
+    --max-filesize 262144 --socks5-hostname "$SOCKS" --noproxy "" \
     -o "$BODY" -w '%{http_code}' -- "$URL"
 _rc=$CURL_RC
 _http=$CURL_OUT

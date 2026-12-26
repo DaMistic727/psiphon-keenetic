@@ -2870,9 +2870,10 @@ ensure_work_dir() {
 fetch_url_to_file() {
     _fut_url=$1
     _fut_dest=$2
-    curl -fsSL --connect-timeout 15 --max-time 300 \
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 300 \
         --retry 3 --retry-delay 2 --retry-connrefused \
-        "$_fut_url" -o "$_fut_dest" < /dev/null &
+        -o "$_fut_dest" -- "$_fut_url" < /dev/null &
     CURL_PID=$!
     wait "$CURL_PID"
     _fut_rc=$?
@@ -3617,25 +3618,37 @@ if [ "$_eff_http_enabled" = 1 ] && [ "$_eff_http_port" = "$_eff_socks" ]; then
     usage_error "SOCKS port and HTTP port must differ ($_eff_socks)"
 fi
 
-if command -v opkg >/dev/null 2>&1; then
-    OPKG_BIN="$(command -v opkg)"
-elif [ -x "$PREFIX/bin/opkg" ]; then
-    OPKG_BIN="$PREFIX/bin/opkg"
-elif [ -f "$PREFIX/bin/opkg" ]; then
-    OPKG_BIN="$PREFIX/bin/opkg"
-else
-    die "opkg not found (looked in PATH and $PREFIX/bin); is Entware installed?"
-fi
-
 have_ca_bundle() {
     [ -r "$PREFIX/etc/ssl/certs/ca-certificates.crt" ] || \
         [ -r "/etc/ssl/certs/ca-certificates.crt" ]
 }
 
+OPKG_BIN=""
+if _opkg_cmd="$(command -v opkg 2>/dev/null)" && [ -f "$_opkg_cmd" ] && [ -x "$_opkg_cmd" ]; then
+    OPKG_BIN="$_opkg_cmd"
+elif [ -f "$PREFIX/bin/opkg" ] && [ -x "$PREFIX/bin/opkg" ]; then
+    OPKG_BIN="$PREFIX/bin/opkg"
+fi
+
+if [ -z "$OPKG_BIN" ]; then
+    if [ -f "$PREFIX/bin/opkg" ] && command -v curl >/dev/null 2>&1 && have_ca_bundle; then
+        echo "install.sh: warning: $PREFIX/bin/opkg is not executable; continuing with preinstalled curl and CA bundle" >&2
+    elif [ -f "$PREFIX/bin/opkg" ]; then
+        die "$PREFIX/bin/opkg is not executable and curl or CA bundle is missing; cannot install Entware prerequisites"
+    else
+        die "opkg not found (looked in PATH and $PREFIX/bin); is Entware installed?"
+    fi
+fi
+
 if ! command -v curl >/dev/null 2>&1 || ! have_ca_bundle; then
     if [ -n "$OPKG_BIN" ]; then
-        "$OPKG_BIN" update </dev/null >/dev/null 2>&1 || true
-        "$OPKG_BIN" install curl ca-certificates </dev/null >/dev/null 2>&1 || true
+        _opkg_err=""
+        if ! _opkg_err="$("$OPKG_BIN" update </dev/null 2>&1)"; then
+            echo "install.sh: warning: opkg update failed${_opkg_err:+: $_opkg_err}" >&2
+        fi
+        if ! _opkg_err="$("$OPKG_BIN" install curl ca-certificates </dev/null 2>&1)"; then
+            echo "install.sh: warning: opkg install curl ca-certificates failed${_opkg_err:+: $_opkg_err}" >&2
+        fi
     fi
 fi
 if ! command -v curl >/dev/null 2>&1; then

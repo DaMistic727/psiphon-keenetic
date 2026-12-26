@@ -319,8 +319,10 @@ assert_file_contains "workflow checksums cover uninstall.sh" \
     "$REPO_DIR/.github/workflows/build-psiphon.yml" "install.sh uninstall.sh VERSION > SHA256SUMS"
 assert_file_contains "workflow uploads uninstall.sh as release asset" \
     "$REPO_DIR/.github/workflows/build-psiphon.yml" 'uninstall="release/uninstall.sh"'
-assert_file_contains "README documents one-line uninstall" \
-    "$REPO_DIR/README.md" "releases/latest/download/uninstall.sh | sh"
+assert_file_contains "README documents verified standalone uninstall" \
+    "$REPO_DIR/README.md" "UNINSTALL_SHA256"
+assert_file_contains "README documents uninstall.sh download" \
+    "$REPO_DIR/README.md" 'base/uninstall.sh'
 assert_file_contains "README documents CLI remove" \
     "$REPO_DIR/README.md" "psiphon remove"
 

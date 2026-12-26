@@ -191,13 +191,13 @@ case "$TOOL" in
                         shift
                     fi
                     ;;
-                -w|--write-out|--connect-timeout|--max-time|--retry|--retry-delay|-m|-A|-H|-e|-x|-U|--user-agent|--header|--proxy|--noproxy)
+                -w|--write-out|--connect-timeout|--max-time|--retry|--retry-delay|-m|-A|-H|-e|-x|-U|--user-agent|--header|--proxy|--noproxy|--proto|--proto-redir)
                     shift
                     if [ "$#" -gt 0 ]; then
                         shift
                     fi
                     ;;
-                --write-out=*|--connect-timeout=*|--max-time=*|--retry=*|--retry-delay=*|--noproxy=*|--proxy=*)
+                --write-out=*|--connect-timeout=*|--max-time=*|--retry=*|--retry-delay=*|--noproxy=*|--proxy=*|--proto=*|--proto-redir=*)
                     shift
                     ;;
                 --)

@@ -2637,8 +2637,9 @@ do_update() {
     fi
     _upd_installed="$CLI_INSTALLED_VER"
     if [ "$_upd_have_ver" = 0 ]; then
-        if ! _upd_latest_raw="$(curl -fsSL --connect-timeout 15 --max-time 60 \
-            --retry 2 --retry-delay 2 "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null)"; then
+        if ! _upd_latest_raw="$(curl -q -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
+            -- "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null)"; then
             echo "psiphon: failed to download latest VERSION" >&2
             return 1
         fi
@@ -4046,9 +4047,10 @@ cleanup_cli() {
 cli_fetch_url() {
     _cfu_url=$1
     _cfu_dest=$2
-    curl -fsSL --connect-timeout 15 --max-time 300 \
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 300 \
         --retry 3 --retry-delay 2 --retry-connrefused \
-        "$_cfu_url" -o "$_cfu_dest" < /dev/null &
+        -o "$_cfu_dest" -- "$_cfu_url" < /dev/null &
     CLI_CURL_PID=$!
     wait "$CLI_CURL_PID"
     _cfu_rc=$?

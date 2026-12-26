@@ -25,11 +25,27 @@
 
 ## Установка
 
-Выполните по SSH на роутере:
+Перед запуском загрузите `install.sh` полностью во временный каталог и проверьте его контрольную сумму SHA-256 по независимо полученному значению из релиза (`SHA256SUMS` на странице [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/tag/v0.4.0)):
 
 ```sh
-curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/install.sh | sh
+(
+    set -eu
+    umask 077
+    ver=0.4.0
+    base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
+    : "${INSTALL_SHA256:?set INSTALL_SHA256 from an independently verified SHA256SUMS first}"
+    dir=$(mktemp -d /tmp/psiphon-bootstrap.XXXXXX)
+    trap 'rm -rf "$dir"' 0
+    trap 'exit 1' HUP INT TERM
+    curl -q --proto '=https' --proto-redir '=https' -fsSL \
+        --connect-timeout 15 --max-time 120 -o "$dir/install.sh" -- "$base/install.sh"
+    got=$(sha256sum "$dir/install.sh")
+    [ "${got%% *}" = "$INSTALL_SHA256" ] || { echo "SHA-256 mismatch for install.sh" >&2; exit 1; }
+    sh "$dir/install.sh" --version "$ver"
+)
 ```
+
+*Не запускайте `install.sh` через конвейер `curl ... | sh`: при обрыве загрузки shell может успеть выполнить неполный скрипт до его проверки.*
 
 Пошаговый мастер спросит регион выхода (`auto` или код страны, например `DE`, `NL`), порт SOCKS5 (по умолчанию `10810`), опциональный HTTP-прокси и включение watchdog.
 
@@ -154,17 +170,27 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 
 ## Полное удаление
 
-Удалить Psiphon вместе с сервисом, версиями, симлинками, настройками, datastore, логами, PID/lock-файлами, временными каталогами и всеми процессами (включая осиротевшие) можно одной командой по SSH:
+Если сервис установлен, используйте встроенный CLI: `psiphon remove --yes` (или `psiphon uninstall --yes`). Для автономного удаления без установленного CLI скачайте `uninstall.sh` во временный каталог и проверьте его SHA-256 по независимо полученному значению `UNINSTALL_SHA256` перед запуском:
 
 ```sh
-curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/uninstall.sh | sh
+(
+    set -eu
+    umask 077
+    ver=0.4.0
+    base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
+    : "${UNINSTALL_SHA256:?set UNINSTALL_SHA256 from an independently verified SHA256SUMS first}"
+    dir=$(mktemp -d /tmp/psiphon-uninstall.XXXXXX)
+    trap 'rm -rf "$dir"' 0
+    trap 'exit 1' HUP INT TERM
+    curl -q --proto '=https' --proto-redir '=https' -fsSL \
+        --connect-timeout 15 --max-time 120 -o "$dir/uninstall.sh" -- "$base/uninstall.sh"
+    got=$(sha256sum "$dir/uninstall.sh")
+    [ "${got%% *}" = "$UNINSTALL_SHA256" ] || { echo "SHA-256 mismatch for uninstall.sh" >&2; exit 1; }
+    sh "$dir/uninstall.sh"          # или: sh "$dir/uninstall.sh" --yes
+)
 ```
 
-Скрипт попросит подтверждение (`yes`). Для неинтерактивного запуска добавьте `--yes`:
-
-```sh
-curl -fsSL https://github.com/DaMistic727/psiphon-keenetic/releases/latest/download/uninstall.sh | sh -s -- --yes
-```
+Скрипт попросит подтверждение (`yes`), если не передан флаг `--yes`.
 
 Флаг `--keep-config` сохраняет только `/opt/etc/psiphon/settings.conf` и каталог данных. То же удаление доступно из установленного CLI: `psiphon remove --yes` или `psiphon uninstall --yes`. Удаление не затрагивает посторонние процессы, даже если в их аргументах встречается путь к файлам проекта.
 
@@ -239,14 +265,32 @@ psiphon config set GOMEMLIMIT 96MiB --apply
 
 ```sh
 ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
-VER=0.4.0
-BASE="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${VER}"
-curl -fsSL "${BASE}/psiphon-probe-${VER}-${ARCH}.tar.gz" -o "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz"
-curl -fsSL "${BASE}/SHA256SUMS" -o /tmp/SHA256SUMS
-(cd /tmp && grep "psiphon-probe-${VER}-${ARCH}.tar.gz" SHA256SUMS | sha256sum -c -)
-gzip -dc "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz" | tar -xC /tmp
-install -m 755 "/tmp/psiphon-probe-${VER}-${ARCH}/psiphon-probe" /opt/sbin/psiphon-probe
-rm -rf "/tmp/psiphon-probe-${VER}-${ARCH}" "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz" /tmp/SHA256SUMS
+(
+    set -eu
+    umask 077
+    case "$ARCH" in aarch64|armv7|mipsel|mips) ;; *) echo "unsupported ARCH: $ARCH" >&2; exit 2 ;; esac
+    ver=0.4.0
+    base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
+    name="psiphon-probe-${ver}-${ARCH}"
+    dir=$(mktemp -d /tmp/psiphon-probe.XXXXXX)
+    tmp=""
+    trap 'cd /; rm -rf "$dir"; if [ -n "$tmp" ]; then rm -f "$tmp"; fi' 0
+    trap 'exit 1' HUP INT TERM
+    cd "$dir"
+    for f in "${name}.tar.gz" SHA256SUMS; do
+        curl -q --proto '=https' --proto-redir '=https' -fsSL \
+            --connect-timeout 15 --max-time 300 -o "$f" -- "${base}/${f}"
+    done
+    awk -v file="${name}.tar.gz" '$2 == file { print $1 "  " file; n++ } END { if (n != 1) exit 1 }' SHA256SUMS > one.sum
+    sha256sum -c one.sum
+    gzip -dc "${name}.tar.gz" | tar -xf - "${name}/psiphon-probe"
+    tmp=$(mktemp /opt/sbin/.psiphon-probe.XXXXXX)
+    cp "${name}/psiphon-probe" "$tmp"
+    [ -s "$tmp" ]
+    chmod 755 "$tmp"
+    mv -f "$tmp" /opt/sbin/psiphon-probe
+    tmp=""
+)
 
 psiphon config set PROBE_ENGINE utls
 psiphon config set PROBE_TLS_PROFILE chrome   # chrome | firefox | random
@@ -271,7 +315,7 @@ psiphon ndm remove --yes     # безопасно удаляет только и
 ## Диагностика и безопасность
 
 - `psiphon doctor` проверяет curl/CA, часы, свободное место в `/opt` и `/tmp`, свободную RAM, целостность установленной и предыдущей версии, валидность `settings.conf` и шаблона, отсутствие незавершённой транзакции, осиротевшие процессы, занятость/привязку локальных портов и признаки прозрачного прокси. Важные ошибки возвращают ненулевой код.
-- Установщик и обновлятор проверяют SHA-256, не отключают TLS-верификацию, используют таймауты/повторы curl, уникальные каталоги `0700` и безопасную проверку tar-архива.
+- Установщик и обновлятор проверяют SHA-256, не отключают TLS-верификацию, передают `curl -q --proto '=https' --proto-redir '=https'` (запрещая не-HTTPS схемы и `.curlrc`), используют таймауты/повторы curl, уникальные каталоги `0700` и безопасную проверку tar-архива.
 - `settings.conf` и шаблон читаются только как данные, shell-команды из них не выполняются.
 - Сообщения об уязвимостях — через GitHub Security Advisories, см. [SECURITY.md](SECURITY.md).
 - Известные ограничения и результаты аудита v0.1.3 — в [V0.1.3_REPORT.md](V0.1.3_REPORT.md).

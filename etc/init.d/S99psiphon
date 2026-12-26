@@ -1479,6 +1479,7 @@ init_recover_transaction() {
     _irt_from=""
     _irt_to=""
     _irt_backup=""
+    _irt_running_instances=""
     _irt_settings_existed="1"
     _irt_data_existed="1"
     _irt_settings_snapshot="0"
@@ -1490,12 +1491,25 @@ init_recover_transaction() {
             from=*) _irt_from=${_irt_line#from=} ;;
             to=*) _irt_to=${_irt_line#to=} ;;
             backup=*) _irt_backup=${_irt_line#backup=} ;;
+            running_instances=*) _irt_running_instances=${_irt_line#running_instances=} ;;
             settings_existed=*) _irt_settings_existed=${_irt_line#settings_existed=} ;;
             data_existed=*) _irt_data_existed=${_irt_line#data_existed=} ;;
             settings_snapshot=*) _irt_settings_snapshot=${_irt_line#settings_snapshot=} ;;
             *) ;;
         esac
     done < "$TRANSACTION_FILE"
+    case "$_irt_running_instances" in
+        '') ;;
+        *[!a-z0-9_\ -]*) _irt_bad=1 ;;
+        *)
+            for _irt_in in $_irt_running_instances; do
+                case "$_irt_in" in
+                    ''|default|all|current|tmp|instances|-*|_*|.*) _irt_bad=1 ;;
+                    *) [ "${#_irt_in}" -le 24 ] || _irt_bad=1 ;;
+                esac
+            done
+            ;;
+    esac
     case "$_irt_from" in
         '') ;;
         .*|*[!0-9A-Za-z._-]*) _irt_bad=1 ;;
@@ -1577,6 +1591,15 @@ init_recover_transaction() {
             init_cleanup_finished_recovery_artifacts
             echo "psiphon: recovered unfinished ${_irt_op:-update}; restored $_irt_from"
             sync 2>/dev/null || true
+            if [ -n "$_irt_running_instances" ] && [ -x "$INIT_DEST" ]; then
+                for _irt_inst in $_irt_running_instances; do
+                    if [ -r "$PREFIX/etc/psiphon/instances/$_irt_inst/settings.conf" ]; then
+                        PSIPHON_INSTANCE="$_irt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                            "$INIT_DEST" start </dev/null >/dev/null 2>&1 || \
+                            echo "psiphon: recovered $_irt_from; failed to restart instance '$_irt_inst'" >&2
+                    fi
+                done
+            fi
         else
             echo "psiphon: unfinished ${_irt_op:-update} transaction references missing version $_irt_from" >&2
             return 1

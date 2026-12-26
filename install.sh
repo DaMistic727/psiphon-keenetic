@@ -2767,17 +2767,35 @@ remove_settings_snapshot() {
     rm -f "$SETTINGS_SNAPSHOT_FILE" "$SETTINGS_SNAPSHOT_FILE.tmp.$$" 2>/dev/null || true
 }
 
+TXN_RUNNING_INSTANCES=""
+
+valid_instance_list_txn() {
+    _vilt_raw=${1:-}
+    [ -n "$_vilt_raw" ] || return 0
+    case "$_vilt_raw" in
+        *[!a-z0-9_\ -]*) return 1 ;;
+    esac
+    for _vilt_tok in $_vilt_raw; do
+        case "$_vilt_tok" in
+            ''|default|all|current|tmp|instances|-*|_*|.*) return 1 ;;
+        esac
+        [ "${#_vilt_tok}" -le 24 ] || return 1
+    done
+    return 0
+}
+
 write_transaction() {
     mkdir -p "$LIB_DIR" 2>/dev/null || return 1
     _wt_tmp="$TRANSACTION_FILE.tmp.$$"
     {
-        printf 'version=1\n'
+        printf 'version=2\n'
         printf 'op=%s\n' "$TXN_OP"
         printf 'phase=%s\n' "$TXN_PHASE"
         printf 'from=%s\n' "$TXN_FROM"
         printf 'to=%s\n' "$TXN_TO"
         printf 'backup=%s\n' "$TXN_BACKUP"
         printf 'was_running=%s\n' "$TXN_WAS_RUNNING"
+        printf 'running_instances=%s\n' "$TXN_RUNNING_INSTANCES"
         printf 'fresh=%s\n' "$TXN_FRESH"
         printf 'settings_existed=%s\n' "$TXN_SETTINGS_EXISTED"
         printf 'data_existed=%s\n' "$TXN_DATA_EXISTED"
@@ -2802,6 +2820,7 @@ read_transaction() {
     TXN_TO=""
     TXN_BACKUP=""
     TXN_WAS_RUNNING="0"
+    TXN_RUNNING_INSTANCES=""
     TXN_FRESH="0"
     TXN_SETTINGS_EXISTED="1"
     TXN_DATA_EXISTED="1"
@@ -2824,6 +2843,7 @@ read_transaction() {
             to) TXN_TO=$_rt_val ;;
             backup) TXN_BACKUP=$_rt_val ;;
             was_running) TXN_WAS_RUNNING=$_rt_val ;;
+            running_instances) TXN_RUNNING_INSTANCES=$_rt_val ;;
             fresh) TXN_FRESH=$_rt_val ;;
             settings_existed) TXN_SETTINGS_EXISTED=$_rt_val ;;
             data_existed) TXN_DATA_EXISTED=$_rt_val ;;
@@ -2921,7 +2941,7 @@ stop_tracked_pid_minimal() {
 
 stop_service_minimal() {
     if [ -x "$INIT_DEST" ]; then
-        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+        (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
     fi
     stop_tracked_pid_minimal "$SUP_PID_FILE" "psiphon-supervisor" ""
     stop_tracked_pid_minimal "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
@@ -3049,6 +3069,10 @@ recover_transaction() {
         printf 'install.sh: refusing invalid transaction backup name: %s\n' "$TXN_BACKUP" >&2
         return 1
     fi
+    if ! valid_instance_list_txn "$TXN_RUNNING_INSTANCES"; then
+        printf 'install.sh: refusing invalid transaction running_instances: %s\n' "$TXN_RUNNING_INSTANCES" >&2
+        return 1
+    fi
     printf 'install.sh: recovering unfinished %s transaction (phase=%s, %s -> %s)\n' \
         "${TXN_OP:-operation}" "${TXN_PHASE:-unknown}" "${TXN_FROM:-none}" "${TXN_TO:-unknown}"
     if [ "$TXN_PHASE" != "committed" ] && [ "$TXN_SETTINGS_SNAPSHOT" = "1" ]; then
@@ -3116,6 +3140,15 @@ recover_transaction() {
                 if start_service_minimal; then
                     _rt_restarted=1
                 fi
+            fi
+            if [ -n "$TXN_RUNNING_INSTANCES" ] && [ -x "$INIT_DEST" ]; then
+                for _rt_inst in $TXN_RUNNING_INSTANCES; do
+                    if [ -r "$PREFIX/etc/psiphon/instances/$_rt_inst/settings.conf" ]; then
+                        PSIPHON_INSTANCE="$_rt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                            "$INIT_DEST" start </dev/null >/dev/null 2>&1 || \
+                            printf 'install.sh: recovered %s but failed to restart instance %s\n' "$TXN_FROM" "$_rt_inst" >&2
+                    fi
+                done
             fi
             if ! remove_transaction_file; then
                 printf 'install.sh: cannot finalize recovered transaction: cannot remove %s\n' \
@@ -3511,10 +3544,42 @@ read_existing_ports() {
     return 0
 }
 
+# Explicit CLI flag self-conflict check before acquiring lock.
+if [ "$HAVE_SOCKS" = 1 ] && [ "$HAVE_HTTP" = 1 ] && [ "$SOCKS_FLAG" = "$HTTP_FLAG" ]; then
+    usage_error "SOCKS port and HTTP port must differ ($SOCKS_FLAG)"
+fi
+
+# --- Preflight --------------------------------------------------------------
+
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    _uid="$(id -u 2>/dev/null || true)"
+    if [ "$_uid" != "0" ]; then
+        die "must be run as root (id -u = ${_uid:-unknown})"
+    fi
+fi
+
+if [ ! -d "$PREFIX" ] || [ ! -w "$PREFIX" ]; then
+    die "$PREFIX must exist and be writable"
+fi
+
+ops_lock_acquire "install" || die "another operation is in progress; try again later"
+recover_transaction || die "cannot recover unfinished update transaction"
+cleanup_stale_state
+
+# Read existing settings only AFTER recovery has finalized or rolled back any
+# interrupted transaction (so partial fresh-install files are not misread).
+HAS_EXISTING_SETTINGS=0
+EX_SOCKS_PORT=""
+EX_HTTP_ENABLED=""
+EX_HTTP_PORT=""
+EX_WATCHDOG_PROFILE=""
+EX_SEEK_GL_RU=""
+EX_CHECK_GEMINI=""
+EX_CHECK_AISTUDIO=""
 if [ -e "$SETTINGS" ]; then
     HAS_EXISTING_SETTINGS=1
+    read_existing_ports || die "cannot read existing settings: $SETTINGS"
 fi
-read_existing_ports 2>/dev/null || true
 
 if [ "$UPDATE" != 1 ] && [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
     _eff_seek="$EX_SEEK_GL_RU"
@@ -3551,23 +3616,6 @@ fi
 if [ "$_eff_http_enabled" = 1 ] && [ "$_eff_http_port" = "$_eff_socks" ]; then
     usage_error "SOCKS port and HTTP port must differ ($_eff_socks)"
 fi
-
-# --- Preflight --------------------------------------------------------------
-
-if [ -z "${PSIPHON_ROOT:-}" ]; then
-    _uid="$(id -u 2>/dev/null || true)"
-    if [ "$_uid" != "0" ]; then
-        die "must be run as root (id -u = ${_uid:-unknown})"
-    fi
-fi
-
-if [ ! -d "$PREFIX" ] || [ ! -w "$PREFIX" ]; then
-    die "$PREFIX must exist and be writable"
-fi
-
-ops_lock_acquire "install" || die "another operation is in progress; try again later"
-recover_transaction || die "cannot recover unfinished update transaction"
-cleanup_stale_state
 
 if command -v opkg >/dev/null 2>&1; then
     OPKG_BIN="$(command -v opkg)"
@@ -4583,7 +4631,11 @@ if [ -d "$ROOT/tmp/psiphon/instances" ]; then
         esac
         if pid_record_read "$_wri_dir/run/supervisor.pid" && \
            cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
-            WAS_RUNNING_INSTANCES="$WAS_RUNNING_INSTANCES $_wri_name"
+            if [ -n "$WAS_RUNNING_INSTANCES" ]; then
+                WAS_RUNNING_INSTANCES="$WAS_RUNNING_INSTANCES $_wri_name"
+            else
+                WAS_RUNNING_INSTANCES="$_wri_name"
+            fi
         fi
     done
 fi
@@ -4618,17 +4670,16 @@ if [ -z "$TXN_FROM" ]; then
     TXN_FRESH=1
 fi
 TXN_WAS_RUNNING=$WAS_RUNNING
+TXN_RUNNING_INSTANCES=$WAS_RUNNING_INSTANCES
 TXN_SETTINGS_EXISTED=0
 [ "$HAS_EXISTING_SETTINGS" = 1 ] && TXN_SETTINGS_EXISTED=1
 TXN_DATA_EXISTED=$DATA_DIR_EXISTED
 TXN_SETTINGS_SNAPSHOT=0
 if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" = 0 ]; then
-    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || [ "$HAVE_WATCHDOG" = 1 ]; then
-        if ! save_settings_snapshot; then
-            die "cannot snapshot existing settings to $SETTINGS_SNAPSHOT_FILE"
-        fi
-        TXN_SETTINGS_SNAPSHOT=1
+    if ! save_settings_snapshot; then
+        die "cannot snapshot existing settings to $SETTINGS_SNAPSHOT_FILE"
     fi
+    TXN_SETTINGS_SNAPSHOT=1
 fi
 TXN_BACKUP=""
 OLD_BACKUP=""

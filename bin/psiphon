@@ -4133,10 +4133,24 @@ CLI_TXN_FROM=""
 CLI_TXN_TO=""
 CLI_TXN_BACKUP=""
 CLI_TXN_WAS_RUNNING="0"
+CLI_TXN_RUNNING_INSTANCES=""
 CLI_TXN_FRESH="0"
 CLI_TXN_SETTINGS_EXISTED="1"
 CLI_TXN_DATA_EXISTED="1"
 CLI_TXN_SETTINGS_SNAPSHOT="0"
+
+cli_valid_instance_list() {
+    _cvil_raw=${1:-}
+    [ -n "$_cvil_raw" ] || return 0
+    case "$_cvil_raw" in
+        *[!a-z0-9_\ -]*) return 1 ;;
+    esac
+    for _cvil_tok in $_cvil_raw; do
+        [ "$_cvil_tok" != "default" ] || return 1
+        cli_valid_instance_name "$_cvil_tok" || return 1
+    done
+    return 0
+}
 
 cli_read_transaction() {
     CLI_TXN_OP=""
@@ -4145,6 +4159,7 @@ cli_read_transaction() {
     CLI_TXN_TO=""
     CLI_TXN_BACKUP=""
     CLI_TXN_WAS_RUNNING="0"
+    CLI_TXN_RUNNING_INSTANCES=""
     CLI_TXN_FRESH="0"
     CLI_TXN_SETTINGS_EXISTED="1"
     CLI_TXN_DATA_EXISTED="1"
@@ -4167,6 +4182,7 @@ cli_read_transaction() {
             to) CLI_TXN_TO=$_crt_val ;;
             backup) CLI_TXN_BACKUP=$_crt_val ;;
             was_running) CLI_TXN_WAS_RUNNING=$_crt_val ;;
+            running_instances) CLI_TXN_RUNNING_INSTANCES=$_crt_val ;;
             fresh) CLI_TXN_FRESH=$_crt_val ;;
             settings_existed) CLI_TXN_SETTINGS_EXISTED=$_crt_val ;;
             data_existed) CLI_TXN_DATA_EXISTED=$_crt_val ;;
@@ -4181,13 +4197,14 @@ cli_write_transaction() {
     mkdir -p "$LIB_DIR" 2>/dev/null || return 1
     _cwt_tmp="$TRANSACTION_FILE.tmp.$$"
     {
-        printf 'version=1\n'
+        printf 'version=2\n'
         printf 'op=%s\n' "$CLI_TXN_OP"
         printf 'phase=%s\n' "$CLI_TXN_PHASE"
         printf 'from=%s\n' "$CLI_TXN_FROM"
         printf 'to=%s\n' "$CLI_TXN_TO"
         printf 'backup=%s\n' "$CLI_TXN_BACKUP"
         printf 'was_running=%s\n' "$CLI_TXN_WAS_RUNNING"
+        printf 'running_instances=%s\n' "$CLI_TXN_RUNNING_INSTANCES"
         printf 'fresh=%s\n' "$CLI_TXN_FRESH"
         printf 'settings_existed=%s\n' "$CLI_TXN_SETTINGS_EXISTED"
         printf 'data_existed=%s\n' "$CLI_TXN_DATA_EXISTED"
@@ -4294,10 +4311,12 @@ cli_restore_backup() {
 }
 
 cli_restore_settings_snapshot() {
+    [ "$INSTANCE" = "default" ] || return 1
     [ -f "$SETTINGS_SNAPSHOT_FILE" ] || return 1
-    _crss_dir=${SETTINGS%/*}
+    _crss_dest="$PREFIX/etc/psiphon/settings.conf"
+    _crss_dir=${_crss_dest%/*}
     mkdir -p "$_crss_dir" 2>/dev/null || return 1
-    _crss_tmp="$SETTINGS.tmp.$$"
+    _crss_tmp="$_crss_dest.tmp.$$"
     rm -f "$_crss_tmp" 2>/dev/null || true
     if ! (umask 077; cp "$SETTINGS_SNAPSHOT_FILE" "$_crss_tmp") 2>/dev/null; then
         rm -f "$_crss_tmp" 2>/dev/null || true
@@ -4307,7 +4326,7 @@ cli_restore_settings_snapshot() {
         rm -f "$_crss_tmp" 2>/dev/null || true
         return 1
     fi
-    if ! mv -f "$_crss_tmp" "$SETTINGS" 2>/dev/null; then
+    if ! mv -f "$_crss_tmp" "$_crss_dest" 2>/dev/null; then
         rm -f "$_crss_tmp" 2>/dev/null || true
         return 1
     fi
@@ -4341,6 +4360,13 @@ cli_cleanup_finished_recovery_artifacts() {
 }
 
 cli_recover_transaction() {
+    if [ "$INSTANCE" != "default" ]; then
+        if [ -f "$TRANSACTION_FILE" ]; then
+            echo "psiphon: unfinished package transaction ($TRANSACTION_FILE); run 'psiphon start' (default instance) or install.sh to recover" >&2
+            return 1
+        fi
+        return 0
+    fi
     if [ ! -f "$TRANSACTION_FILE" ]; then
         cli_cleanup_finished_recovery_artifacts
         return 0
@@ -4356,6 +4382,10 @@ cli_recover_transaction() {
     fi
     if [ -n "$CLI_TXN_BACKUP" ] && ! cli_backup_valid "$CLI_TXN_BACKUP"; then
         echo "psiphon: refusing invalid transaction backup name: $CLI_TXN_BACKUP" >&2
+        return 1
+    fi
+    if ! cli_valid_instance_list "$CLI_TXN_RUNNING_INSTANCES"; then
+        echo "psiphon: refusing invalid transaction running_instances list: $CLI_TXN_RUNNING_INSTANCES" >&2
         return 1
     fi
     if [ "$CLI_TXN_PHASE" != "committed" ] && [ "$CLI_TXN_SETTINGS_SNAPSHOT" = "1" ]; then
@@ -4419,6 +4449,15 @@ cli_recover_transaction() {
             if cli_start_and_verify; then
                 _crt_restarted=1
             fi
+        fi
+        if [ -n "$CLI_TXN_RUNNING_INSTANCES" ] && [ -x "$INIT_SCRIPT" ]; then
+            for _crt_inst in $CLI_TXN_RUNNING_INSTANCES; do
+                if [ -r "$PREFIX/etc/psiphon/instances/$_crt_inst/settings.conf" ]; then
+                    PSIPHON_INSTANCE="$_crt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                        "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || \
+                        echo "psiphon: recovered $CLI_TXN_FROM; failed to restart instance '$_crt_inst'" >&2
+                fi
+            done
         fi
         if ! cli_remove_transaction_file; then
             echo "psiphon: cannot finalize recovered transaction: cannot remove $TRANSACTION_FILE" >&2
@@ -4654,7 +4693,11 @@ do_rollback() {
             [ "$_rbi_name" = "default" ] && continue
             if pid_record_read "$_rbi_dir/run/supervisor.pid" && \
                cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
-                _rb_running_insts="$_rb_running_insts $_rbi_name"
+                if [ -n "$_rb_running_insts" ]; then
+                    _rb_running_insts="$_rb_running_insts $_rbi_name"
+                else
+                    _rb_running_insts="$_rbi_name"
+                fi
             fi
         done
     fi
@@ -4664,6 +4707,7 @@ do_rollback() {
     CLI_TXN_TO="$_rb_to"
     CLI_TXN_BACKUP=""
     CLI_TXN_WAS_RUNNING="$_rb_was_running"
+    CLI_TXN_RUNNING_INSTANCES="$_rb_running_insts"
     CLI_TXN_FRESH="0"
     CLI_TXN_SETTINGS_EXISTED="1"
     CLI_TXN_DATA_EXISTED="1"

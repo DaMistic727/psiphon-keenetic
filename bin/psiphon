@@ -1653,10 +1653,46 @@ compute_status_extras() {
     STATUS_POOL_DEGRADED="0"
     STATUS_POOL_UNIQUE_IPS="0"
     if [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
-        STATUS_SVC_YOUTUBE="$(file_value "$CORE_STATE_FILE" last_youtube_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_GEMINI="$(file_value "$CORE_STATE_FILE" last_gemini_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_AISTUDIO="$(file_value "$CORE_STATE_FILE" last_aistudio_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_CUSTOM="$(file_value "$CORE_STATE_FILE" last_custom_verdict | tr -cd 'A-Za-z0-9._-')"
+        _cse_retry=${RETRY_INTERVAL_SEC:-60}
+        case "$_cse_retry" in ''|*[!0-9]*|0*) _cse_retry=60 ;; esac
+        _cse_tw=${STATUS_TUNNEL_WINDOW:-60}
+        case "$_cse_tw" in ''|*[!0-9]*|0*) _cse_tw=60 ;; esac
+        _cse_yt_int=${YOUTUBE_CHECK_INTERVAL_SEC:-1800}
+        if [ "${WATCHDOG_PROFILE:-lite}" = "google" ] && [ "${CHECK_YOUTUBE:-0}" != "1" ]; then
+            _cse_yt_int=${GOOGLE_CHECK_INTERVAL_SEC:-3600}
+        fi
+        _cse_gm_int=${GEMINI_CHECK_INTERVAL_SEC:-1800}
+        _cse_ai_int=${AISTUDIO_CHECK_INTERVAL_SEC:-1800}
+        _cse_cu_int=${CUSTOM_CHECK_INTERVAL_SEC:-1800}
+        _cse_svc_fresh() {
+            _csf_en=$1
+            _csf_vkey=$2
+            _csf_tkey=$3
+            _csf_int=$4
+            _csf_ftkey=${5:-}
+            [ "$_csf_en" = "1" ] || return 0
+            _csf_ts="$(file_num "$CORE_STATE_FILE" "$_csf_tkey" 0)"
+            if [ "$_csf_ts" = "0" ] && [ -n "$_csf_ftkey" ]; then
+                _csf_ts="$(file_num "$CORE_STATE_FILE" "$_csf_ftkey" 0)"
+            fi
+            is_canonical_uint "$_csf_ts" && [ "$_csf_ts" -gt 0 ] 2>/dev/null || return 0
+            # Reject timestamps more than 60s in the future (clock skew / forged).
+            [ "$_cse_now" -ge $((_csf_ts - 60)) ] 2>/dev/null || return 0
+            case "$_csf_int" in ''|*[!0-9]*) _csf_int=1800 ;; esac
+            if [ "$_csf_int" -eq 0 ] 2>/dev/null; then
+                [ "$STATUS_LAST_CHECK" -gt 0 ] 2>/dev/null || return 0
+                [ "$_csf_ts" -ge $((STATUS_LAST_CHECK - 5)) ] 2>/dev/null || return 0
+            else
+                _csf_win=$((_csf_int + _cse_retry))
+                [ "$_csf_win" -ge "$_cse_tw" ] 2>/dev/null || _csf_win=$_cse_tw
+                [ $((_cse_now - _csf_ts)) -le "$_csf_win" ] 2>/dev/null || return 0
+            fi
+            file_value "$CORE_STATE_FILE" "$_csf_vkey" | tr -cd 'A-Za-z0-9._-'
+        }
+        STATUS_SVC_YOUTUBE="$(_cse_svc_fresh "$_cse_ey" last_youtube_verdict last_youtube_check "$_cse_yt_int" last_google_check)"
+        STATUS_SVC_GEMINI="$(_cse_svc_fresh "$_cse_eg" last_gemini_verdict last_gemini_check "$_cse_gm_int")"
+        STATUS_SVC_AISTUDIO="$(_cse_svc_fresh "$_cse_ea" last_aistudio_verdict last_aistudio_check "$_cse_ai_int")"
+        STATUS_SVC_CUSTOM="$(_cse_svc_fresh "$_cse_ec" last_custom_verdict last_custom_check "$_cse_cu_int")"
         _cse_pd="$(file_value "$CORE_STATE_FILE" last_pool_degraded)"
         case "$_cse_pd" in 0|1) STATUS_POOL_DEGRADED=$_cse_pd ;; esac
         _cse_pu="$(file_value "$CORE_STATE_FILE" last_pool_unique_ips)"

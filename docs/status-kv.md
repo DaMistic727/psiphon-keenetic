@@ -39,7 +39,7 @@ for the shell TUI and small scripts. It is derived from the exact same
 | `listener.port`, `listener.state` | Local listener port (`null`/empty if invalid) and `loopback|wildcard|other|no|unknown`. |
 | `watchdog.enabled`, `watchdog.mode`, `watchdog.profile`, `watchdog.daemon_running`, `watchdog.daemon_pid`, `watchdog.core_state`, `watchdog.check_interval_sec`, `watchdog.retry_interval_sec`, `watchdog.turbo_mode`, `watchdog.checks_enabled` | Watchdog configuration, daemon/check state, Turbo Mode flag, and CSV of active service checks. |
 | `region.requested`, `region.device`, `region.pool`, `region.active`, `region.last_good` | Requested `EGRESS_REGION`, `DEVICE_REGION`, configured `REGION_POOL`, and tmpfs runtime active/last-good pool region. |
-| `services.youtube`, `services.gemini`, `services.aistudio`, `services.custom` | Fresh per-generation verdicts of enabled service checks (empty / `null` when stale or not yet run). |
+| `services.youtube`, `services.gemini`, `services.aistudio`, `services.custom` | Fresh per-generation verdicts of currently enabled service checks whose timestamp is non-future and within that service's effective freshness window (empty / `null` when disabled, expired, future-dated, or not yet run). |
 | `protocol.policy`, `protocol.disable_tactics` | Configured `PROTOCOL_POLICY` (`dpi-auto\|no-inproxy\|direct-tcp`) and `DISABLE_TACTICS` (`0\|1`). |
 | `version.project`, `version.installed`, `version.previous`, `version.rollback_available`, `version.upstream_tag`, `version.upstream_rev`, `version.upstream_sha`, `version.go_version`, `version.arch` | Installed manifest and rollback availability. |
 | `memory.gomemlimit`, `memory.gogc`, `memory.rss_kb` | Memory settings and client/supervisor RSS. |

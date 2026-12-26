@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
@@ -201,7 +202,7 @@ func TestUTLSProfilesAndHTTP2Negotiation(t *testing.T) {
 			if res.HTTPCode != 200 || res.BytesRead != 8 {
 				t.Fatalf("unexpected metrics for %s: %+v", prof, res)
 			}
-			if prof != "random" && res.ALPN != "h2" {
+			if res.ALPN != "h2" {
 				t.Fatalf("expected h2 ALPN for %s, got %q", prof, res.ALPN)
 			}
 			if res.BrowserEmulation != "tls-h2-only" {
@@ -347,5 +348,86 @@ func TestValidateSocksAddrAndProfiles(t *testing.T) {
 	}
 	if _, err := NewProbeClient("127.0.0.1:10810", "invalid-browser", nil, false); err == nil {
 		t.Fatal("expected error for invalid profile")
+	}
+}
+
+func TestRandomProfileRepeatedHandshakes(t *testing.T) {
+	socksAddr, _, stopSocks := startLocalSOCKS5(t)
+	defer stopSocks()
+
+	// 1. Repeated handshakes against TLS 1.3 + HTTP/2 server (Go stdlib prefers
+	// X25519MLKEM768; previously ~14% failed with HRR alertInternalError).
+	h2Srv, h2Pool := startHTTP2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	clientH2, err := NewProbeClient(socksAddr, "random", h2Pool, false)
+	if err != nil {
+		t.Fatalf("NewProbeClient(h2): %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res := runProbe(ctx, clientH2, ProbeConfig{Mode: "diag", URL: h2Srv.URL})
+		cancel()
+		if !res.OK || res.ExitCode != ExitOK {
+			t.Fatalf("TLS1.3+H2 random handshake iteration %d failed: %+v", i, res)
+		}
+		if res.ALPN != "h2" {
+			t.Fatalf("TLS1.3+H2 random handshake iteration %d: expected ALPN h2, got %q", i, res.ALPN)
+		}
+	}
+
+	// 2. Repeated handshakes against TLS 1.3-only HTTP/2 server.
+	h2Only13 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	h2Only13.EnableHTTP2 = true
+	h2Only13.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+	}
+	h2Only13.StartTLS()
+	defer h2Only13.Close()
+	h2Only13Pool := x509.NewCertPool()
+	h2Only13Pool.AddCert(h2Only13.Certificate())
+
+	client13, err := NewProbeClient(socksAddr, "random", h2Only13Pool, false)
+	if err != nil {
+		t.Fatalf("NewProbeClient(tls13-only): %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res := runProbe(ctx, client13, ProbeConfig{Mode: "diag", URL: h2Only13.URL})
+		cancel()
+		if !res.OK || res.ExitCode != ExitOK || res.ALPN != "h2" {
+			t.Fatalf("TLS1.3-only random handshake iteration %d failed: %+v", i, res)
+		}
+	}
+
+	// 3. Repeated handshakes against TLS 1.2-only HTTP/1.1 server.
+	h1Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	h1Srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+	}
+	h1Srv.StartTLS()
+	defer h1Srv.Close()
+	h1Pool := x509.NewCertPool()
+	h1Pool.AddCert(h1Srv.Certificate())
+
+	clientH1, err := NewProbeClient(socksAddr, "random", h1Pool, false)
+	if err != nil {
+		t.Fatalf("NewProbeClient(h1): %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res := runProbe(ctx, clientH1, ProbeConfig{Mode: "diag", URL: h1Srv.URL})
+		cancel()
+		if !res.OK || res.ExitCode != ExitOK {
+			t.Fatalf("TLS1.2+H1 random handshake iteration %d failed: %+v", i, res)
+		}
+		if res.ALPN != "http/1.1" {
+			t.Fatalf("TLS1.2+H1 random handshake iteration %d: expected ALPN http/1.1, got %q", i, res.ALPN)
+		}
 	}
 }

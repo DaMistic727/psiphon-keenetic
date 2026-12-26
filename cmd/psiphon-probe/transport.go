@@ -61,6 +61,31 @@ func ValidateSocksAddr(addr string) error {
 	return nil
 }
 
+// randomizedClientHelloID returns a HelloRandomizedALPN ClientHelloID with
+// consistent TLS 1.3 key_share / supported_groups weights.
+//
+// In utls v1.8.2 generateRandomizedSpec(), SupportedCurves flips
+// CurveIDs_Append_X25519 (0.71) for X25519MLKEM768 independently of
+// KeyShare_Append_RandomGroups (0.50). Whenever X25519MLKEM768 is advertised
+// in supported_groups without a matching key_share (~14% of handshakes), modern
+// TLS 1.3 servers send a HelloRetryRequest for X25519MLKEM768, which utls
+// v1.8.2 rejects with alertInternalError ("tls: CurvePreferences includes
+// unsupported curve"). Setting both weights to 1.0 (with
+// FirstKeyShare_Set_CurveP256=0.0) keeps post-quantum X25519MLKEM768 enabled
+// without triggering unsupported HRR, while HelloRandomizedALPN consistently
+// advertises ALPN ["h2", "http/1.1"] and still randomizes ciphers, extension
+// order, signature algorithms, and optional extensions per connection.
+func randomizedClientHelloID() utls.ClientHelloID {
+	id := utls.HelloRandomizedALPN
+	w := utls.DefaultWeights
+	w.TLSVersMax_Set_VersionTLS13 = 1.0
+	w.CurveIDs_Append_X25519 = 1.0
+	w.FirstKeyShare_Set_CurveP256 = 0.0
+	w.KeyShare_Append_RandomGroups = 1.0
+	id.Weights = &w
+	return id
+}
+
 func clientHelloForProfile(profile string) (utls.ClientHelloID, string, error) {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
 	case "", "chrome":
@@ -68,7 +93,7 @@ func clientHelloForProfile(profile string) (utls.ClientHelloID, string, error) {
 	case "firefox":
 		return utls.HelloFirefox_Auto, "firefox", nil
 	case "random", "randomized":
-		return utls.HelloRandomized, "random", nil
+		return randomizedClientHelloID(), "random", nil
 	default:
 		return utls.ClientHelloID{}, "", fmt.Errorf("unsupported tls profile %q (expected chrome, firefox, or random)", profile)
 	}
@@ -165,6 +190,7 @@ func (c *ProbeClient) dialUTLSOverSOCKS5(ctx context.Context, targetAddr, server
 	cfg := &utls.Config{
 		ServerName:         serverName,
 		RootCAs:            c.RootCAs,
+		MinVersion:         utls.VersionTLS12,
 		InsecureSkipVerify: false,
 	}
 	uconn := utls.UClient(rawConn, cfg, helloID)

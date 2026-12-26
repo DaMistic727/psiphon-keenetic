@@ -151,7 +151,7 @@ done
 assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
 
 printf '\n--- version, docs, security and issue templates ---\n'
-assert_eq "VERSION is 0.3.0" "0.3.0" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+assert_eq "VERSION is 0.4.0" "0.4.0" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
 for _rel in \
     CHANGELOG.md \
     SECURITY.md \
@@ -176,6 +176,11 @@ assert_file_contains "CHANGELOG records 0.1.3" "$REPO_DIR/CHANGELOG.md" "0.1.3"
 assert_file_contains "CHANGELOG records 0.2.1" "$REPO_DIR/CHANGELOG.md" "## 0.2.1"
 assert_file_contains "CHANGELOG records 0.2.2" "$REPO_DIR/CHANGELOG.md" "## 0.2.2"
 assert_file_contains "CHANGELOG records 0.3.0" "$REPO_DIR/CHANGELOG.md" "## 0.3.0"
+assert_file_contains "CHANGELOG records 0.4.0" "$REPO_DIR/CHANGELOG.md" "## 0.4.0"
+RELEASE_NOTES_V040="$REPO_DIR/.github/release-notes/v0.4.0.md"
+assert_file_exists "v0.4.0 release notes present" "$RELEASE_NOTES_V040"
+assert_file_contains "v0.4.0 release notes title" "$RELEASE_NOTES_V040" \
+    "# v0.4.0 — Advanced Networking (Multi-instance, Tunnel Pool, Optional uTLS Probe & Experimental NDM Proxy)"
 RELEASE_NOTES_V030="$REPO_DIR/.github/release-notes/v0.3.0.md"
 assert_file_exists "v0.3.0 release notes present" "$RELEASE_NOTES_V030"
 assert_file_contains "v0.3.0 release notes title" "$RELEASE_NOTES_V030" \

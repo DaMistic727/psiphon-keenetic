@@ -2,11 +2,13 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
-## 0.4.0 — Unreleased
+## 0.4.0 — 2026-12-26
 
-Advanced Networking milestone (Stage P2: Multi-instance, Tunnel Pool, optional
-Go `uTLS` `psiphon-probe`, and experimental Keenetic NDM Proxy integration).
-Preserves 100% backward compatibility with single-instance `default` setups,
+Advanced Networking milestone (Stage P2: PR #11, #12, #15, #14). Adds
+multi-instance isolation, configurable Tunnel Pool (`TUNNEL_POOL_SIZE`),
+optional static Go `uTLS` `psiphon-probe` across all 4 architectures, and
+experimental Keenetic NDM Proxy (`Proxy<N>`) integration — preserving 100%
+backward compatibility with single-instance `default` setups,
 `TUNNEL_POOL_SIZE=1` and `PROBE_ENGINE=curl` lightweight defaults, transactional
 updates/rollback, `schema_version=1` JSON/KV API, and zero mandatory heavy
 dependencies.
@@ -32,6 +34,12 @@ dependencies.
   - Added `sbin/psiphon-ndm`, `psiphon [-i <name>] ndm status|setup|remove`, and conditional TUI menu entry (`Settings -> Keenetic NDM Proxy (experimental)` when `ndmc` is present).
   - Implements KeeneticOS/NetcrazeOS `>= 3.9` + `proxy` component capability detection, safe loopback binding (`proxy upstream 127.0.0.1 <SOCKS_PORT>`, `proxy protocol socks5`, no `socks5-udp`), idempotent setup/remove, foreign `Proxy<N>` ownership protection, read-only coexistence detection (`awg-manager`, `FIRC`, `XKeen`, `Hydra`), and strict non-interference with user routing policies (`ip policy` / `ip global` are never modified).
   - Marked as `experimental` pending physical Keenetic/Netcraze hardware verification; added `docs/ndm-proxy-field-test.md`.
+
+### Fixed
+
+- **`psiphon-probe` randomized uTLS TLS 1.3 key-share/group consistency (`36231d3`):**
+  - Fixed intermittent `tls: CurvePreferences includes unsupported curve` HRR failures (~14% under `refraction-networking/utls v1.8.2` `HelloRandomized`) by switching `--profile random` to `HelloRandomizedALPN` with consistent TLS 1.3 weights (`TLSVersMax_Set_VersionTLS13=1.0`, `CurveIDs_Append_X25519=1.0`, `FirstKeyShare_Set_CurveP256=0.0`, `KeyShare_Append_RandomGroups=1.0`) and `MinVersion=TLS 1.2`, preserving post-quantum `X25519MLKEM768`, ALPN `h2`/`http/1.1`, RC4 exclusion, and per-connection randomization.
+- **CI test job budget:** increased `Shell lint and Alpine tests` job timeout from 30m to 45m to accommodate the expanded 46-file Alpine BusyBox `ash` + Go `-race` test suite.
 
 ## 0.3.0 — 2026-12-25
 

@@ -66,6 +66,10 @@ psiphon wait --timeout 120  # ждать подтверждённого CONNECTE
 psiphon version             # версия проекта, upstream Core, Go, архитектура
 psiphon region DE           # сменить регион выхода (или 'auto')
 psiphon pool "DE NL FR"     # задать пул стран выхода (show / список / clear)
+psiphon instance list       # управление изолированными экземплярами (create/delete/status)
+psiphon -i <name> status    # выполнить любую команду для конкретного экземпляра
+psiphon probe status        # статус/диагностика опционального psiphon-probe (uTLS)
+psiphon ndm status          # статус/настройка Keenetic NDM Proxy (experimental)
 psiphon rotate              # перезапуск клиента с очисткой datastore (см. ниже)
 psiphon restart             # перезапустить сервис (также start / stop)
 psiphon logs 50             # последние 50 строк логов клиента и watchdog
@@ -125,7 +129,7 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 - **Post-rotation валидация, Turbo Mode и адаптивные интервалы:** `MAX_IMMEDIATE_ROTATIONS` (`1..5`, по умолчанию `1`) ограничивает цепочку быстрых ротаций с жёстким учётом `MAX_ROTATIONS_PER_HOUR` и повторной проверкой WAN; `TURBO_MODE=1` (требует `BULK_TEST_MB >= 1`) ротирует с 1-го подтверждённого медленного замера; `MIN_THROUGHPUT_KBPS=0` отключает проверку порога скорости; `STABLE_CHECK_INTERVAL_SEC` увеличивает интервал проверок после ≥ 6 последовательных `OK` в одном `generation`, а при длительном `UPSTREAM_DOWN` интервал плавно растёт `RETRY → min(2×RETRY, CHECK) → CHECK`.
 - **Политика протоколов (`PROTOCOL_POLICY`):** `dpi-auto` (по умолчанию, DPI-устойчивый режим с тактиками), `no-inproxy` (исключает волонтёрские `INPROXY-*`) или `direct-tcp` (только прямые TCP-протоколы).
 
-> Примечание: функции Watchdog 2.0 (`v0.3.0`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом.
+> Примечание: функции Watchdog 2.0 (`v0.3.0`) и Advanced Networking (`v0.4.0`, включая `experimental` NDM Proxy) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`, Go `-race`, `govulncheck`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом.
 
 ### Обновление, rollback и транзакции
 
@@ -231,9 +235,19 @@ psiphon config set GOMEMLIMIT 96MiB --apply
 
 ### Опциональный `psiphon-probe` (`uTLS` + HTTP/2)
 
-Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно установить отдельный статический архив `psiphon-probe-<version>-<arch>.tar.gz` в `/opt/sbin/psiphon-probe` и переключить движок проверок:
+Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно скачать отдельный статический архив `psiphon-probe-0.4.0-<arch>.tar.gz` (`aarch64`, `armv7`, `mipsel` или `mips`) со страницы [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/latest), проверить контрольную сумму по `SHA256SUMS` и установить бинарник в `/opt/sbin/psiphon-probe`:
 
 ```sh
+ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
+VER=0.4.0
+BASE="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${VER}"
+curl -fsSL "${BASE}/psiphon-probe-${VER}-${ARCH}.tar.gz" -o "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz"
+curl -fsSL "${BASE}/SHA256SUMS" -o /tmp/SHA256SUMS
+(cd /tmp && grep "psiphon-probe-${VER}-${ARCH}.tar.gz" SHA256SUMS | sha256sum -c -)
+gzip -dc "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz" | tar -xC /tmp
+install -m 755 "/tmp/psiphon-probe-${VER}-${ARCH}/psiphon-probe" /opt/sbin/psiphon-probe
+rm -rf "/tmp/psiphon-probe-${VER}-${ARCH}" "/tmp/psiphon-probe-${VER}-${ARCH}.tar.gz" /tmp/SHA256SUMS
+
 psiphon config set PROBE_ENGINE utls
 psiphon config set PROBE_TLS_PROFILE chrome   # chrome | firefox | random
 psiphon probe status

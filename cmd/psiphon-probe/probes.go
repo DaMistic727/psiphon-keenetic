@@ -40,27 +40,30 @@ type ProbeResult struct {
 
 // ProbeConfig controls probe behavior and endpoints (overridable in unit tests).
 type ProbeConfig struct {
-	Mode          string
-	SocksAddr     string
-	Profile       string
-	DenyRegions   string
-	ServerRegion  string
-	SeekGLRU      bool
-	URL           string
-	ExpectCode    int
-	ExpectSubstr  string
-	Rotate        bool
-	YouTubeURL    string
-	GeminiAppURL  string
-	GeminiAPIURL  string
-	AIStudioURL   string
-	DiagURL       string
+	Mode             string
+	SocksAddr        string
+	Profile          string
+	DenyRegions      string
+	ServerRegion     string
+	SeekGLRU         bool
+	StalledCheck     bool
+	StalledBackupURL string
+	URL              string
+	ExpectCode       int
+	ExpectSubstr     string
+	Rotate           bool
+	YouTubeURL       string
+	GeminiAppURL     string
+	GeminiAPIURL     string
+	AIStudioURL      string
+	DiagURL          string
 }
 
 var (
-	reYouTubeGL = regexp.MustCompile(`"GL"\s*:\s*"([A-Za-z]{2})"`)
-	reGeminiBL  = regexp.MustCompile(`"cfb2h"\s*:\s*"([^"]+)"`)
-	reGeminiSID = regexp.MustCompile(`"FdrFJe"\s*:\s*"([^"]+)"`)
+	reYouTubeGL       = regexp.MustCompile(`"GL"\s*:\s*"([A-Za-z]{2})"`)
+	reGeminiBL        = regexp.MustCompile(`"cfb2h"\s*:\s*"([^"]+)"`)
+	reGeminiSID       = regexp.MustCompile(`"FdrFJe"\s*:\s*"([^"]+)"`)
+	reGeminiError1060 = regexp.MustCompile(`BardErrorInfo"\s*,\s*\[\s*1060([,\]]|$)`)
 )
 
 func newBaseResult(mode, profile string) ProbeResult {
@@ -182,8 +185,31 @@ func probeYouTube(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Pro
 	}, "", 2*1024*1024, 3)
 	applyMetrics(&res, m)
 	if err != nil {
-		res.Verdict, res.Detail, res.ExitCode = classifyTransportErr(err)
-		return res
+		verdict, detail, code := classifyTransportErr(err)
+		if code == ExitLocalError || !cfg.StalledCheck {
+			res.Verdict, res.Detail, res.ExitCode = verdict, detail, code
+			return res
+		}
+		backupURL := cfg.StalledBackupURL
+		if backupURL == "" {
+			backupURL = "https://cp.cloudflare.com/generate_204"
+		}
+		_, _, bm, berr := client.Do(ctx, http.MethodGet, backupURL, nil, "", 64*1024, 0)
+		if berr == nil && bm.HTTPCode == http.StatusNoContent {
+			body, _, m, err = client.Do(ctx, http.MethodGet, target, map[string]string{
+				"Accept": "text/html,application/xhtml+xml",
+			}, "", 2*1024*1024, 3)
+			applyMetrics(&res, m)
+			if err != nil || m.HTTPCode == 0 {
+				res.Verdict = "stalled-tunnel"
+				res.Detail = "youtube-000-cf-204"
+				res.ExitCode = ExitLocalError
+				return res
+			}
+		} else {
+			res.Verdict, res.Detail, res.ExitCode = verdict, detail, code
+			return res
+		}
 	}
 	if m.HTTPCode >= 500 || m.HTTPCode == 429 || m.HTTPCode == 0 {
 		res.Verdict = "inconclusive"
@@ -323,13 +349,13 @@ func probeGemini(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Prob
 		return res
 	}
 	apiText := string(apiBody)
-	if strings.Contains(apiText, "1060") || strings.Contains(apiText, "BardErrorInfo") {
+	if reGeminiError1060.MatchString(apiText) {
 		res.Verdict = "gemini-refused"
 		res.Detail = "error-1060"
 		res.ExitCode = ExitFailed
 		return res
 	}
-	if strings.Contains(apiText, "SWML_DESCRIPTION") || m2.HTTPCode == 200 {
+	if m2.HTTPCode == http.StatusOK && strings.Contains(apiText, "SWML_DESCRIPTION") {
 		res.OK = true
 		res.Verdict = "ok"
 		res.Detail = "gemini-ok"
@@ -337,7 +363,7 @@ func probeGemini(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Prob
 		return res
 	}
 	res.Verdict = "inconclusive"
-	res.Detail = fmt.Sprintf("unexpected-http-%d", m2.HTTPCode)
+	res.Detail = "unexpected-stream"
 	res.ExitCode = ExitInconclusive
 	return res
 }
@@ -364,15 +390,24 @@ func probeAIStudio(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Pr
 	}
 	finalURL := ""
 	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
-		finalURL = resp.Request.URL.String()
+		finalURL = strings.ToLower(resp.Request.URL.String())
 	}
 	text := strings.ToLower(string(body))
 	if strings.Contains(finalURL, "available_regions") ||
+		strings.Contains(finalURL, "available-regions") ||
 		strings.Contains(text, "available_regions") ||
-		strings.Contains(text, "not available in your country") {
+		strings.Contains(text, "available-regions") ||
+		strings.Contains(text, "not available in your country") ||
+		strings.Contains(text, "region not supported") {
 		res.Verdict = "aistudio-refused"
 		res.Detail = "geo-refused"
 		res.ExitCode = ExitFailed
+		return res
+	}
+	if m.HTTPCode != http.StatusOK {
+		res.Verdict = "inconclusive"
+		res.Detail = fmt.Sprintf("unexpected-http-%d", m.HTTPCode)
+		res.ExitCode = ExitInconclusive
 		return res
 	}
 	res.OK = true
@@ -394,7 +429,7 @@ func probeCustom(ctx context.Context, client *ProbeClient, cfg ProbeConfig) Prob
 	if expectCode < 100 || expectCode > 599 {
 		expectCode = 200
 	}
-	body, _, m, err := client.Do(ctx, http.MethodGet, cfg.URL, nil, "", 256*1024, 2)
+	body, _, m, err := client.Do(ctx, http.MethodGet, cfg.URL, nil, "", 256*1024, 0)
 	applyMetrics(&res, m)
 	if err != nil {
 		res.Verdict, res.Detail, res.ExitCode = classifyTransportErr(err)

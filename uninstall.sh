@@ -2743,6 +2743,20 @@ can_keep_all_configs() {
     return 0
 }
 
+check_ndm_bindings() {
+    for _cnb_m in \
+        "$SETTINGS_DIR/ndm.interface" \
+        "$SETTINGS_DIR/instances"/*/ndm.interface \
+        "$SETTINGS_DIR/.saved-instances"/*/ndm.interface; do
+        if [ -e "$_cnb_m" ] || [ -L "$_cnb_m" ]; then
+            printf 'uninstall.sh: active Keenetic NDM Proxy binding marker detected (%s); detach any Keenetic routing policy and run psiphon [-i <name>] ndm remove --yes first\n' "$_cnb_m" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+check_ndm_bindings || exit 1
 if [ "$KEEP_CONFIG" = 1 ]; then
     can_keep_all_configs || exit 2
 fi
@@ -2755,6 +2769,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 ops_lock_acquire "uninstall" || exit 1
 
+check_ndm_bindings || exit 1
 if [ "$KEEP_CONFIG" = 1 ]; then
     can_keep_all_configs || exit 2
 fi

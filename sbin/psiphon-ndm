@@ -37,9 +37,14 @@ esac
 
 if [ "$INSTANCE" = "default" ]; then
     SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    NDM_MARKER="$PREFIX/etc/psiphon/ndm.interface"
 else
     SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    NDM_MARKER="$PREFIX/etc/psiphon/instances/$INSTANCE/ndm.interface"
 fi
+NDM_LOCK="$ROOT/tmp/psiphon/ndm.lock"
+NDM_LOCK_OWNED=0
+NDM_LOCK_TOKEN=""
 
 OWN_DESC="psiphon-keenetic ($INSTANCE)"
 SOCKS_PORT=""
@@ -50,7 +55,70 @@ esac
 [ "$NDMC_TIMEOUT_SEC" -le 120 ] 2>/dev/null || NDMC_TIMEOUT_SEC=120
 
 NDM_WORK_DIR=""
+ndm_pid_alive() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null
+}
+
+ndm_lock_release() {
+    if [ "$NDM_LOCK_OWNED" = 1 ] && [ -n "$NDM_LOCK_TOKEN" ]; then
+        if [ -L "$NDM_LOCK" ] && [ "$(readlink "$NDM_LOCK" 2>/dev/null || true)" = "$NDM_LOCK_TOKEN" ]; then
+            rm -f "$NDM_LOCK" 2>/dev/null || true
+        fi
+    fi
+    NDM_LOCK_OWNED=0
+    NDM_LOCK_TOKEN=""
+}
+
+ndm_lock_acquire() {
+    _nla_op=$1
+    mkdir -p "${NDM_LOCK%/*}" 2>/dev/null || return 1
+    chmod 700 "${NDM_LOCK%/*}" 2>/dev/null || true
+    _nla_tok="$$:$(date +%s):$_nla_op"
+    _nla_try=0
+    while [ "$_nla_try" -lt 15 ]; do
+        if ln -s "$_nla_tok" "$NDM_LOCK" 2>/dev/null; then
+            NDM_LOCK_OWNED=1
+            NDM_LOCK_TOKEN="$_nla_tok"
+            return 0
+        fi
+        if [ -L "$NDM_LOCK" ]; then
+            _nla_cur="$(readlink "$NDM_LOCK" 2>/dev/null || true)"
+            _nla_pid=${_nla_cur%%:*}
+            if [ -n "$_nla_pid" ] && ! ndm_pid_alive "$_nla_pid"; then
+                rm -f "$NDM_LOCK" 2>/dev/null || true
+                continue
+            fi
+        elif [ ! -e "$NDM_LOCK" ]; then
+            continue
+        fi
+        _nla_try=$((_nla_try + 1))
+        sleep 1
+    done
+    printf 'psiphon-ndm: another NDM operation is in progress (%s)\n' "$NDM_LOCK" >&2
+    return 1
+}
+
+write_ndm_marker() {
+    _wnm_if=$1
+    _wnm_dir=${NDM_MARKER%/*}
+    mkdir -p "$_wnm_dir" 2>/dev/null || return 1
+    _wnm_tmp=$(umask 077; mktemp "${NDM_MARKER}.tmp.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$_wnm_if" > "$_wnm_tmp" 2>/dev/null; then
+        rm -f "$_wnm_tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 600 "$_wnm_tmp" 2>/dev/null || { rm -f "$_wnm_tmp" 2>/dev/null || true; return 1; }
+    mv -f "$_wnm_tmp" "$NDM_MARKER" 2>/dev/null || { rm -f "$_wnm_tmp" 2>/dev/null || true; return 1; }
+    return 0
+}
+
+remove_ndm_marker() {
+    rm -f "$NDM_MARKER" 2>/dev/null || true
+}
+
 cleanup_ndm() {
+    ndm_lock_release
     if [ -n "${NDM_WORK_DIR:-}" ]; then
         rm -rf "$NDM_WORK_DIR" 2>/dev/null || true
         NDM_WORK_DIR=""
@@ -71,7 +139,7 @@ ensure_work_dir() {
 }
 
 usage() {
-    printf 'usage: psiphon-ndm {status|setup [--interface ProxyN] [--yes]|remove [--interface ProxyN] [--yes]}\n'
+    printf 'usage: psiphon-ndm {status|setup [--interface ProxyN] --yes|remove [--interface ProxyN] --yes}\n'
 }
 
 load_socks_port() {
@@ -225,8 +293,9 @@ ndmc_run() {
     ensure_work_dir || return 1
     _nr_tmp="$NDM_WORK_DIR/cmd.out"
     rm -f "$_nr_tmp" 2>/dev/null || true
-    if ! ndmc_run_to_file "$1" "$_nr_tmp"; then
-        _nr_rc=$?
+    _nr_rc=0
+    ndmc_run_to_file "$1" "$_nr_tmp" || _nr_rc=$?
+    if [ "$_nr_rc" -ne 0 ]; then
         rm -f "$_nr_tmp" 2>/dev/null || true
         return "$_nr_rc"
     fi
@@ -462,9 +531,13 @@ do_setup() {
                 return 2 ;;
         esac
     done
-    : "$_ds_yes"
+    if [ "$_ds_yes" != 1 ]; then
+        printf 'psiphon-ndm: setup modifies router NDM configuration; pass --yes to confirm\n' >&2
+        return 2
+    fi
 
     require_instance_socks_port || return 1
+    ndm_lock_acquire "setup" || return 1
 
     probe_capabilities
     if [ "$NDM_HAVE_NDMC" != 1 ]; then
@@ -518,32 +591,66 @@ do_setup() {
 
     # Configure NDM Proxy interface strictly pointing to loopback SOCKS5 (TCP-only).
     # NEVER invoke ip policy or ip global; existing routing policies stay untouched.
-    ndmc_run "interface $_ds_target" >/dev/null || {
-        printf 'psiphon-ndm: failed to select interface %s\n' "$_ds_target" >&2
+    _ds_failed_step=""
+    if ! ndmc_run "interface $_ds_target" >/dev/null; then
+        _ds_failed_step="select-interface"
+    elif ! ndmc_run "interface $_ds_target description \"$OWN_DESC\"" >/dev/null; then
+        _ds_failed_step="set-description"
+    elif ! ndmc_run "interface $_ds_target proxy protocol socks5" >/dev/null; then
+        _ds_failed_step="set-protocol"
+    elif ! ndmc_run "interface $_ds_target proxy upstream 127.0.0.1 $SOCKS_PORT" >/dev/null; then
+        _ds_failed_step="set-upstream"
+    elif ! ndmc_run "interface $_ds_target up" >/dev/null; then
+        _ds_failed_step="bring-up"
+    fi
+
+    if [ -n "$_ds_failed_step" ]; then
+        _ds_rstate="unverified"
+        if scan_proxy_interfaces; then
+            if word_in_list "$_ds_target" "$NDM_OWNED_IFS"; then
+                _ds_rstate="present-owned"
+                write_ndm_marker "$_ds_target" 2>/dev/null || true
+            elif word_in_list "$_ds_target" "$NDM_ALL_PROXIES"; then
+                _ds_rstate="present-partial"
+            else
+                _ds_rstate="absent"
+            fi
+        fi
+        printf 'psiphon-ndm: setup failed at step %s on %s (running_state=%s); inspect running-config before retrying\n' \
+            "$_ds_failed_step" "$_ds_target" "$_ds_rstate" >&2
+        printf 'experimental=1\nconfigured=0\npartial=1\nfailed_step=%s\ninterface=%s\nrunning_state=%s\nsaved=0\n' \
+            "$_ds_failed_step" "$_ds_target" "$_ds_rstate"
         return 1
+    fi
+
+    _ds_verified=0
+    if scan_proxy_interfaces && word_in_list "$_ds_target" "$NDM_OWNED_IFS"; then
+        _ds_verified=1
+    fi
+    write_ndm_marker "$_ds_target" || {
+        printf 'psiphon-ndm: warning: failed to write binding marker %s\n' "$NDM_MARKER" >&2
     }
-    ndmc_run "interface $_ds_target description \"$OWN_DESC\"" >/dev/null || {
-        printf 'psiphon-ndm: failed to set description on %s\n' "$_ds_target" >&2
+
+    if ! ndmc_run "system configuration save" >/dev/null; then
+        printf 'psiphon-ndm: system configuration save failed after configuring %s; change may not persist across reboot\n' "$_ds_target" >&2
+        printf 'experimental=1\n'
+        printf 'configured=1\n'
+        printf 'applied=1\n'
+        printf 'verified=%s\n' "$_ds_verified"
+        printf 'saved=0\n'
+        printf 'instance=%s\n' "$INSTANCE"
+        printf 'interface=%s\n' "$_ds_target"
+        printf 'upstream=127.0.0.1:%s\n' "$SOCKS_PORT"
+        printf 'protocol=socks5\n'
+        printf 'policies_modified=0\n'
         return 1
-    }
-    ndmc_run "interface $_ds_target proxy protocol socks5" >/dev/null || {
-        printf 'psiphon-ndm: failed to set socks5 protocol on %s\n' "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "interface $_ds_target proxy upstream 127.0.0.1 $SOCKS_PORT" >/dev/null || {
-        printf 'psiphon-ndm: failed to set upstream 127.0.0.1:%s on %s\n' "$SOCKS_PORT" "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "interface $_ds_target up" >/dev/null || {
-        printf 'psiphon-ndm: failed to bring up %s\n' "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "system configuration save" >/dev/null || {
-        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
-    }
+    fi
 
     printf 'experimental=1\n'
     printf 'configured=1\n'
+    printf 'applied=1\n'
+    printf 'verified=%s\n' "$_ds_verified"
+    printf 'saved=1\n'
     printf 'instance=%s\n' "$INSTANCE"
     printf 'interface=%s\n' "$_ds_target"
     printf 'upstream=127.0.0.1:%s\n' "$SOCKS_PORT"
@@ -570,8 +677,12 @@ do_remove() {
                 return 2 ;;
         esac
     done
-    : "$_dr_yes"
+    if [ "$_dr_yes" != 1 ]; then
+        printf 'psiphon-ndm: remove deletes router NDM interface; pass --yes to confirm\n' >&2
+        return 2
+    fi
 
+    ndm_lock_acquire "remove" || return 1
     load_socks_port || true
     probe_capabilities
     if [ "$NDM_HAVE_NDMC" != 1 ]; then
@@ -593,6 +704,7 @@ do_remove() {
             return 1
         fi
         if ! word_in_list "$_dr_if" "$NDM_ALL_PROXIES"; then
+            [ -n "$NDM_OWNED_IF" ] || remove_ndm_marker
             printf 'removed=0\ninterface=%s\nreason=not-found\n' "$_dr_if"
             return 0
         fi
@@ -603,6 +715,7 @@ do_remove() {
             return 1
         fi
         if [ -z "$NDM_OWNED_IF" ]; then
+            remove_ndm_marker
             printf 'removed=0\ninstance=%s\nreason=not-configured\n' "$INSTANCE"
             return 0
         fi
@@ -613,10 +726,13 @@ do_remove() {
         printf 'psiphon-ndm: failed to remove interface %s\n' "$_dr_target" >&2
         return 1
     }
-    ndmc_run "system configuration save" >/dev/null || {
-        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
-    }
-    printf 'removed=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
+    if ! ndmc_run "system configuration save" >/dev/null; then
+        printf 'psiphon-ndm: system configuration save failed after removing %s; interface may return after reboot\n' "$_dr_target" >&2
+        printf 'removed=1\nsaved=0\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
+        return 1
+    fi
+    remove_ndm_marker
+    printf 'removed=1\nsaved=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
     return 0
 }
 

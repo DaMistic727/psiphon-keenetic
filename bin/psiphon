@@ -2864,6 +2864,19 @@ un_can_keep_all_configs() {
     return 0
 }
 
+un_check_ndm_bindings() {
+    for _ucnb_m in \
+        "$PREFIX/etc/psiphon/ndm.interface" \
+        "$PREFIX/etc/psiphon/instances"/*/ndm.interface \
+        "$PREFIX/etc/psiphon/.saved-instances"/*/ndm.interface; do
+        if [ -e "$_ucnb_m" ] || [ -L "$_ucnb_m" ]; then
+            echo "psiphon: active Keenetic NDM Proxy binding marker detected ($_ucnb_m); detach any Keenetic routing policy and run 'psiphon [-i <name>] ndm remove --yes' first" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
 do_uninstall() {
     if [ "$INSTANCE" != "default" ]; then
         echo "psiphon: uninstall is a package-wide operation and requires default context (use 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
@@ -2883,6 +2896,7 @@ do_uninstall() {
         esac
     done
     require_root || return 1
+    un_check_ndm_bindings || return 1
     if [ "$_un_keep" = 1 ]; then
         un_can_keep_all_configs || return 2
     fi
@@ -2906,6 +2920,7 @@ do_uninstall() {
 
     OPS_LOCK="$TMPBASE/psiphon.ops.lock"
     ops_lock_acquire "uninstall" || return 1
+    un_check_ndm_bindings || return 1
     if [ "$_un_keep" = 1 ]; then
         un_can_keep_all_configs || return 2
     fi
@@ -5744,6 +5759,10 @@ do_instance() {
                 echo "psiphon: instance '$_did_name' does not exist" >&2
                 return 2
             fi
+            if [ -e "$_did_etc/ndm.interface" ] || [ -L "$_did_etc/ndm.interface" ]; then
+                echo "psiphon: instance '$_did_name' has an active Keenetic NDM Proxy binding ($_did_etc/ndm.interface); detach policy and run 'psiphon -i $_did_name ndm remove --yes' first" >&2
+                return 1
+            fi
             _did_etc_arch_dir="$PREFIX/etc/psiphon/.saved-instances"
             _did_var_arch_dir="$PREFIX/var/lib/psiphon/.saved-instances"
             _did_etc_arch="$_did_etc_arch_dir/$_did_name"
@@ -6112,16 +6131,12 @@ case "${1:-status}" in
         ;;
     ndm)
         shift
-        case "$INSTANCE:${1:-status}" in
-    default:*) ;;
-    *:uninstall|*:remove|*:update|*:rollback)
-        echo "psiphon: '${1}' is a package-wide operation and cannot be run with -i $INSTANCE (use default context, or 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
-        exit 2
-        ;;
-esac
-
-case "${1:-status}" in
-            setup|remove) require_root || exit 1 ;;
+        case "${1:-status}" in
+            setup|remove)
+                require_root || exit 1
+                OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+                ops_lock_acquire "ndm-$1" || exit 1
+                ;;
         esac
         do_ndm "$@"
         exit $?

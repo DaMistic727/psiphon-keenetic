@@ -284,6 +284,8 @@ p3_make_release() {
     done
     _pmr_hash=$(p3_sha256_file "$_pmr_dir/install.sh") || return 1
     printf '%s  %s\n' "$_pmr_hash" "install.sh" >> "$_pmr_dir/SHA256SUMS"
+    _pmr_hash=$(p3_sha256_file "$_pmr_dir/VERSION") || return 1
+    printf '%s  %s\n' "$_pmr_hash" "VERSION" >> "$_pmr_dir/SHA256SUMS"
     return 0
 }
 

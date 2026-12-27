@@ -2661,9 +2661,36 @@ sha256_expected() {
             name = rest
             sub(/^[0-9A-Fa-f]+[ \t]+\*?/, "", name)
             sub(/[ \t]+$/, "", name)
-            if (name == want) { print tolower(hash); exit }
+            if (name == want) {
+                count++
+                found = tolower(hash)
+            }
+        }
+        END {
+            if (count == 1) { print found; exit 0 }
+            exit 1
         }
     ' "$_se_file" 2>/dev/null
+}
+
+sha256_has_entry() {
+    _she_file=$1
+    _she_name=$2
+    [ -r "$_she_file" ] || return 1
+    awk -v want="$_she_name" '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[ \t]*$/) next
+            rest = line
+            sub(/^[ \t]+/, "", rest)
+            name = rest
+            sub(/^[^ \t]+[ \t]+\*?/, "", name)
+            sub(/[ \t]+$/, "", name)
+            if (name == want) { found = 1; exit 0 }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$_she_file" 2>/dev/null
 }
 
 do_update() {
@@ -2745,14 +2772,43 @@ do_update() {
         return 1
     fi
     _upd_installed="$CLI_INSTALLED_VER"
+    _upd_ver_file=""
     if [ "$_upd_have_ver" = 0 ]; then
-        if ! _upd_latest_raw="$(curl -q -fsSL --proto '=https' --proto-redir '=https' \
-            --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
-            -- "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null)"; then
-            echo "psiphon: failed to download latest VERSION" >&2
-            return 1
+        if [ "$_upd_check" = 1 ]; then
+            if ! _upd_latest_raw="$(curl -q -fsSL --proto '=https' --proto-redir '=https' \
+                --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
+                -- "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null)"; then
+                echo "psiphon: failed to download latest VERSION" >&2
+                return 1
+            fi
+            _upd_latest_lines="$(printf '%s\n' "$_upd_latest_raw" | wc -l | tr -d ' \t\r\n')"
+            case "$_upd_latest_lines" in ''|*[!0-9]*) _upd_latest_lines=99 ;; esac
+            if [ "$_upd_latest_lines" -gt 1 ]; then
+                echo "psiphon: invalid downloaded VERSION file: expected a single line" >&2
+                return 1
+            fi
+            _upd_latest="$(printf '%s\n' "$_upd_latest_raw" | sed -n '1p' | tr -d ' \t\r')"
+        else
+            mkdir -p "$TMPBASE" 2>/dev/null || true
+            UPDATE_TMP_DIR="$(umask 077; mktemp -d "$TMPBASE/psiphon-update.XXXXXX" 2>/dev/null)" || {
+                UPDATE_TMP_DIR=""
+                echo "psiphon: cannot create temp directory under $TMPBASE" >&2
+                return 1
+            }
+            chmod 700 "$UPDATE_TMP_DIR" 2>/dev/null || true
+            _upd_ver_file="$UPDATE_TMP_DIR/VERSION"
+            if ! cli_fetch_url "$RELEASE_BASE_URL/latest/download/VERSION" "$_upd_ver_file"; then
+                echo "psiphon: failed to download latest VERSION" >&2
+                return 1
+            fi
+            _upd_latest_lines="$(wc -l < "$_upd_ver_file" 2>/dev/null | tr -d ' \t\r\n')"
+            case "$_upd_latest_lines" in ''|*[!0-9]*) _upd_latest_lines=99 ;; esac
+            if [ "$_upd_latest_lines" -gt 1 ]; then
+                echo "psiphon: invalid downloaded VERSION file: expected a single line" >&2
+                return 1
+            fi
+            _upd_latest="$(sed -n '1p' "$_upd_ver_file" 2>/dev/null | tr -d ' \t\r')"
         fi
-        _upd_latest="$(printf '%s\n' "$_upd_latest_raw" | sed -n '1p' | tr -d ' \t\r')"
         _upd_latest="${_upd_latest#v}"
         if ! valid_package_version "$_upd_latest"; then
             echo "psiphon: invalid version in downloaded VERSION file: $_upd_latest" >&2
@@ -2778,13 +2834,15 @@ do_update() {
         echo "already up to date ($_upd_installed)"
         return 0
     fi
-    mkdir -p "$TMPBASE" 2>/dev/null || true
-    UPDATE_TMP_DIR="$(umask 077; mktemp -d "$TMPBASE/psiphon-update.XXXXXX" 2>/dev/null)" || {
-        UPDATE_TMP_DIR=""
-        echo "psiphon: cannot create temp directory under $TMPBASE" >&2
-        return 1
-    }
-    chmod 700 "$UPDATE_TMP_DIR" 2>/dev/null || true
+    if [ -z "${UPDATE_TMP_DIR:-}" ]; then
+        mkdir -p "$TMPBASE" 2>/dev/null || true
+        UPDATE_TMP_DIR="$(umask 077; mktemp -d "$TMPBASE/psiphon-update.XXXXXX" 2>/dev/null)" || {
+            UPDATE_TMP_DIR=""
+            echo "psiphon: cannot create temp directory under $TMPBASE" >&2
+            return 1
+        }
+        chmod 700 "$UPDATE_TMP_DIR" 2>/dev/null || true
+    fi
     _upd_dir="$UPDATE_TMP_DIR"
     _upd_base="$RELEASE_BASE_URL/download/v$_upd_ver"
     if ! cli_fetch_url "$_upd_base/install.sh" "$_upd_dir/install.sh"; then
@@ -2795,9 +2853,25 @@ do_update() {
         echo "psiphon: failed to download SHA256SUMS from $_upd_base/SHA256SUMS" >&2
         return 1
     fi
+    if [ -n "$_upd_ver_file" ] && [ -f "$_upd_ver_file" ] && sha256_has_entry "$_upd_dir/SHA256SUMS" "VERSION"; then
+        _upd_ver_exp="$(sha256_expected "$_upd_dir/SHA256SUMS" "VERSION" || true)"
+        if [ -z "$_upd_ver_exp" ]; then
+            echo "psiphon: SHA256SUMS has an invalid or duplicate entry for VERSION" >&2
+            return 1
+        fi
+        if ! _upd_ver_act="$(sha256_file "$_upd_ver_file")"; then
+            echo "psiphon: cannot compute SHA256 for VERSION (need sha256sum, shasum or openssl)" >&2
+            return 1
+        fi
+        _upd_ver_act="$(printf '%s' "$_upd_ver_act" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+        if [ "${#_upd_ver_act}" -ne 64 ] || [ "$_upd_ver_act" != "$_upd_ver_exp" ]; then
+            echo "psiphon: checksum mismatch for VERSION (expected $_upd_ver_exp, got ${_upd_ver_act:-none})" >&2
+            return 1
+        fi
+    fi
     _upd_expected="$(sha256_expected "$_upd_dir/SHA256SUMS" install.sh || true)"
     if [ -z "$_upd_expected" ]; then
-        echo "psiphon: SHA256SUMS has no valid entry for install.sh" >&2
+        echo "psiphon: SHA256SUMS has no valid unique entry for install.sh" >&2
         return 1
     fi
     if ! _upd_actual="$(sha256_file "$_upd_dir/install.sh")"; then

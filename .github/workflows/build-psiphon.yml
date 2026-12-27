@@ -741,6 +741,7 @@ jobs:
               lib/report.sh \
               lib/speedtest.sh \
               lib/notices.sh \
+              lib/proc.sh \
               sbin/psiphon-run \
               sbin/psiphon-supervisor \
               sbin/psiphon-watchdog \
@@ -774,6 +775,13 @@ jobs:
             chmod 644 "$probe_root/LICENSE" "$probe_root/VERSION"
             tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
               --numeric-owner -C build -cf - "$probe_name" | gzip -n -9 > "dist/${probe_name}.tar.gz"
+            tar -tzf "dist/${probe_name}.tar.gz" > "build/${probe_name}.files"
+            for prel in psiphon-probe LICENSE VERSION; do
+              if ! grep -F -x "${probe_name}/${prel}" "build/${probe_name}.files" >/dev/null; then
+                echo "::error::Archive ${probe_name}.tar.gz is missing ${probe_name}/${prel}" >&2
+                exit 1
+              fi
+            done
           done
 
           cp project/install.sh dist/install.sh
@@ -796,7 +804,30 @@ jobs:
               install.sh uninstall.sh VERSION > SHA256SUMS
           )
           chmod 644 dist/SHA256SUMS
-          (cd dist && sha256sum -c SHA256SUMS)
+          (
+            cd dist
+            for f in \
+              "psiphon-keenetic-${PACKAGE_VERSION}-aarch64.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-armv7.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-mipsel.tar.gz" \
+              "psiphon-keenetic-${PACKAGE_VERSION}-mips.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-aarch64.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-armv7.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-mipsel.tar.gz" \
+              "psiphon-probe-${PACKAGE_VERSION}-mips.tar.gz" \
+              install.sh uninstall.sh VERSION
+            do
+              if ! awk -v f="$f" '$2 == f { count++ } END { exit(count == 1 ? 0 : 1) }' SHA256SUMS; then
+                echo "::error::package SHA256SUMS must list ${f} exactly once" >&2
+                exit 1
+              fi
+            done
+            if [ "$(wc -l < SHA256SUMS | tr -d ' \t\r\n')" -ne 11 ]; then
+              echo "::error::package SHA256SUMS has unexpected entry count (expected 11)" >&2
+              exit 1
+            fi
+            sha256sum -c SHA256SUMS
+          )
           cat dist/SHA256SUMS
 
       - name: Attest release artifacts

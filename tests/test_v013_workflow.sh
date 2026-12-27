@@ -221,6 +221,12 @@ assert_file_contains "A-69: probe govulncheck rc=0 without confirmation exits 1"
     "$WF" "govulncheck (psiphon-probe) exited 0 without 'No vulnerabilities found' confirmation"
 assert_file_contains "A-70: SHA256SUMS includes VERSION" \
     "$WF" "install.sh uninstall.sh VERSION > SHA256SUMS"
+assert_file_contains "A-70: package job checks lib/proc.sh in core archives" \
+    "$WF" "lib/proc.sh"
+assert_file_contains "A-70: package job validates psiphon-probe archive entries" \
+    "$WF" 'for prel in psiphon-probe LICENSE VERSION; do'
+assert_file_contains "A-70: package job enforces exact 11-entry SHA256SUMS completeness" \
+    "$WF" 'package SHA256SUMS must list'
 assert_file_contains "A-70: release verification checks exact count == 1 for all 11 assets" \
     "$WF" 'SHA256SUMS must list ${f} exactly once'
 assert_file_contains "A-70: release verification requires 11 lines in SHA256SUMS" \

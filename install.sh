@@ -3826,6 +3826,11 @@ if [ "$HAVE_VERSION_FLAG" = 0 ]; then
     if ! fetch_url_to_file "$RELEASE_BASE_URL/latest/download/VERSION" "$WORK_DIR/VERSION"; then
         die "failed to download latest VERSION from $RELEASE_BASE_URL/latest/download/VERSION"
     fi
+    _ver_lines="$(wc -l < "$WORK_DIR/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
+    case "$_ver_lines" in ''|*[!0-9]*) _ver_lines=99 ;; esac
+    if [ "$_ver_lines" -gt 1 ]; then
+        die "invalid downloaded VERSION file: expected a single line"
+    fi
     _latest="$(sed -n '1p' "$WORK_DIR/VERSION" 2>/dev/null | tr -d ' \t\r')"
     _latest="${_latest#v}"
     valid_version "$_latest" || die "invalid version in downloaded VERSION file: $_latest"
@@ -4292,9 +4297,36 @@ sha256_expected() {
             name = rest
             sub(/^[0-9A-Fa-f]+[ \t]+\*?/, "", name)
             sub(/[ \t]+$/, "", name)
-            if (name == want) { print tolower(hash); exit }
+            if (name == want) {
+                count++
+                found = tolower(hash)
+            }
+        }
+        END {
+            if (count == 1) { print found; exit 0 }
+            exit 1
         }
     ' "$_se_file" 2>/dev/null
+}
+
+sha256_has_entry() {
+    _she_file=$1
+    _she_name=$2
+    [ -r "$_she_file" ] || return 1
+    awk -v want="$_she_name" '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[ \t]*$/) next
+            rest = line
+            sub(/^[ \t]+/, "", rest)
+            name = rest
+            sub(/^[^ \t]+[ \t]+\*?/, "", name)
+            sub(/[ \t]+$/, "", name)
+            if (name == want) { found = 1; exit 0 }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$_she_file" 2>/dev/null
 }
 
 ARCHIVE_NAME="psiphon-keenetic-${TARGET_VERSION}-${ARCH}.tar.gz"
@@ -4303,9 +4335,26 @@ ASSET_BASE="$RELEASE_BASE_URL/download/v${TARGET_VERSION}"
 download_file "$ASSET_BASE/SHA256SUMS" "$WORK_DIR/SHA256SUMS" || exit 1
 download_file "$ASSET_BASE/$ARCHIVE_NAME" "$WORK_DIR/$ARCHIVE_NAME" || exit 1
 
+VERSION_EXPECTED_SHA=""
+if sha256_has_entry "$WORK_DIR/SHA256SUMS" "VERSION"; then
+    VERSION_EXPECTED_SHA="$(sha256_expected "$WORK_DIR/SHA256SUMS" "VERSION" || true)"
+    if [ -z "$VERSION_EXPECTED_SHA" ]; then
+        die "SHA256SUMS has an invalid or duplicate entry for VERSION"
+    fi
+    if [ -f "$WORK_DIR/VERSION" ]; then
+        if ! _ver_actual="$(sha256_file "$WORK_DIR/VERSION")"; then
+            die "cannot compute SHA256 for VERSION (need sha256sum, shasum or openssl)"
+        fi
+        _ver_actual="$(printf '%s' "$_ver_actual" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+        if [ "${#_ver_actual}" -ne 64 ] || [ "$_ver_actual" != "$VERSION_EXPECTED_SHA" ]; then
+            die "checksum mismatch for VERSION (expected $VERSION_EXPECTED_SHA, got ${_ver_actual:-none})"
+        fi
+    fi
+fi
+
 _expected="$(sha256_expected "$WORK_DIR/SHA256SUMS" "$ARCHIVE_NAME" || true)"
 if [ -z "$_expected" ]; then
-    die "SHA256SUMS has no valid entry for $ARCHIVE_NAME"
+    die "SHA256SUMS has no valid unique entry for $ARCHIVE_NAME"
 fi
 if ! _actual="$(sha256_file "$WORK_DIR/$ARCHIVE_NAME")"; then
     die "cannot compute SHA256 (need sha256sum, shasum or openssl)"
@@ -4495,6 +4544,26 @@ if [ "$_mf_pkg" != "$TARGET_VERSION" ]; then
 fi
 if [ "$_mf_arch" != "$ARCH" ]; then
     die "invalid archive manifest: ARCH '${_mf_arch}' does not match $ARCH"
+fi
+
+_ar_ver_lines="$(wc -l < "$NEW_ROOT/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
+case "$_ar_ver_lines" in ''|*[!0-9]*) _ar_ver_lines=99 ;; esac
+if [ "$_ar_ver_lines" -gt 1 ]; then
+    die "invalid archive VERSION file: expected a single line"
+fi
+_ar_ver="$(sed -n '1p' "$NEW_ROOT/VERSION" 2>/dev/null | tr -d ' \t\r')"
+_ar_ver="${_ar_ver#v}"
+if [ "$_ar_ver" != "$TARGET_VERSION" ]; then
+    die "invalid archive VERSION file: '${_ar_ver}' does not match $TARGET_VERSION"
+fi
+if [ -n "${VERSION_EXPECTED_SHA:-}" ]; then
+    if ! _ar_ver_sha="$(sha256_file "$NEW_ROOT/VERSION")"; then
+        die "cannot compute SHA256 for archive VERSION"
+    fi
+    _ar_ver_sha="$(printf '%s' "$_ar_ver_sha" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+    if [ "${#_ar_ver_sha}" -ne 64 ] || [ "$_ar_ver_sha" != "$VERSION_EXPECTED_SHA" ]; then
+        die "checksum mismatch for archive VERSION (expected $VERSION_EXPECTED_SHA, got ${_ar_ver_sha:-none})"
+    fi
 fi
 
 # --- Service verification and rollback helpers ------------------------------

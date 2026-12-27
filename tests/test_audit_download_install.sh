@@ -213,4 +213,70 @@ assert_rc "A-73 case4: failing opkg with missing curl exits 1" 1 "$WD_RC"
 assert_contains "A-73 case4: opkg update failure surfaced on stderr" "$(combined_output)" "opkg update failed"
 assert_contains "A-73 case4: opkg install failure surfaced on stderr" "$(combined_output)" "opkg install curl ca-certificates failed"
 
+# ---------------------------------------------------------------------------
+# A-70 (targeted): installer and CLI update verify VERSION and reject duplicate SHA256SUMS
+# ---------------------------------------------------------------------------
+printf '\n--- A-70 (targeted): installer & CLI update VERSION verification and SHA256SUMS integrity ---\n'
+
+# Case 1a: tampered latest/VERSION (extra line) rejected
+p3_root_new
+p3_make_release 0.4.0 working
+p3_set_latest 0.4.0
+printf '0.4.0\ntampered-extra-line\n' > "$P3_RELEASE_DIR/latest/VERSION"
+p3_run_install
+assert_ne "A-70 case1a: install.sh rejects multi-line latest/VERSION" "0" "$WD_RC"
+assert_contains "A-70 case1a: stderr reports VERSION error" "$(combined_output)" "VERSION"
+assert_path_gone "A-70 case1a: no current pointer written" "$P3_CURRENT_FILE"
+
+# Case 1b: single-line latest/VERSION with leading 'v' (different bytes -> SHA256 mismatch against SHA256SUMS)
+printf 'v0.4.0\n' > "$P3_RELEASE_DIR/latest/VERSION"
+p3_run_install
+assert_ne "A-70 case1b: install.sh rejects single-line latest/VERSION with SHA256 mismatch" "0" "$WD_RC"
+assert_contains "A-70 case1b: stderr reports checksum mismatch for VERSION" "$(combined_output)" "checksum mismatch for VERSION"
+assert_path_gone "A-70 case1b: no current pointer written on VERSION SHA256 mismatch" "$P3_CURRENT_FILE"
+
+# Case 2: archive internal VERSION file content mismatch rejected even with valid archive SHA-256
+p3_root_new
+p3_make_release 0.4.0 working
+p3_set_latest 0.4.0
+_a70_ar="$P3_RELEASE_DIR/v0.4.0/psiphon-keenetic-0.4.0-aarch64.tar.gz"
+_a70_td=$(mktemp -d "${TMPDIR:-/tmp}/a70v.XXXXXX")
+tar -xzf "$_a70_ar" -C "$_a70_td"
+printf '0.3.9\n' > "$_a70_td/psiphon-keenetic-0.4.0-aarch64/VERSION"
+COPYFILE_DISABLE=1 tar -czf "$_a70_ar" -C "$_a70_td" "psiphon-keenetic-0.4.0-aarch64"
+rm -rf "$_a70_td"
+_a70_h=$(p3_sha256_file "$_a70_ar")
+awk -v h="$_a70_h" -v n="psiphon-keenetic-0.4.0-aarch64.tar.gz" '
+    $2 == n { print h "  " n; next } { print }
+' "$P3_RELEASE_DIR/v0.4.0/SHA256SUMS" > "$P3_RELEASE_DIR/v0.4.0/SHA256SUMS.tmp"
+mv -f "$P3_RELEASE_DIR/v0.4.0/SHA256SUMS.tmp" "$P3_RELEASE_DIR/v0.4.0/SHA256SUMS"
+p3_run_install --version 0.4.0
+assert_ne "A-70 case2: install.sh rejects archive with mismatched internal VERSION" "0" "$WD_RC"
+assert_contains "A-70 case2: stderr reports VERSION mismatch" "$(combined_output)" "VERSION"
+assert_path_gone "A-70 case2: no current pointer written" "$P3_CURRENT_FILE"
+
+# Case 3: duplicate conflicting SHA256SUMS entry rejected by install.sh
+p3_root_new
+p3_make_release 0.4.0 working
+p3_set_latest 0.4.0
+printf '0000000000000000000000000000000000000000000000000000000000000000  psiphon-keenetic-0.4.0-aarch64.tar.gz\n' \
+    >> "$P3_RELEASE_DIR/v0.4.0/SHA256SUMS"
+p3_run_install --version 0.4.0
+assert_ne "A-70 case3: install.sh rejects duplicate SHA256SUMS entry for archive" "0" "$WD_RC"
+assert_path_gone "A-70 case3: no current pointer written" "$P3_CURRENT_FILE"
+
+# Case 4: psiphon update (latest) rejects single-line latest/VERSION with SHA256 mismatch against SHA256SUMS
+p3_root_new
+p3_make_release 0.4.0 working
+p3_make_release 0.4.1 working
+p3_set_latest 0.4.0
+p3_run_install --version 0.4.0 --no-watchdog
+assert_rc "A-70 case4 prep: install 0.4.0 exits 0" 0 "$WD_RC"
+printf 'v0.4.1\n' > "$P3_RELEASE_DIR/latest/VERSION"
+p3_run_cli update
+assert_ne "A-70 case4: psiphon update rejects tampered latest/VERSION against SHA256SUMS" "0" "$WD_RC"
+assert_contains "A-70 case4: stderr reports checksum mismatch for VERSION" "$(combined_output)" "checksum mismatch for VERSION"
+assert_eq "A-70 case4: current stayed at 0.4.0" "0.4.0" "$(cat "$P3_CURRENT_FILE")"
+p3_stop_service
+
 finish_tests

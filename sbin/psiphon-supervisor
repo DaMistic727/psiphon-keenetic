@@ -1310,7 +1310,9 @@ cleanup() {
             kill -KILL "$CHILD_PID" 2>/dev/null || true
             _cl_kwait=0
             while pid_alive "$CHILD_PID" && [ "$_cl_kwait" -lt 3 ]; do
-                sleep 1 2>/dev/null || true
+                sleep 1 &
+                _cl_sp=$!
+                wait "$_cl_sp" 2>/dev/null || true
                 _cl_kwait=$((_cl_kwait + 1))
             done
         fi

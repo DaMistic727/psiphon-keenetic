@@ -108,20 +108,80 @@ assert_rc "A-01: -i test rollback exits 2" 2 "$WD_RC"
 assert_both_intact "A-01 after -i test rollback"
 
 # ---------------------------------------------------------------------------
-# A-74: Package-wide uninstall --keep-config refuses when named instances exist
+# A-74: Package-wide uninstall --keep-config preserves ALL profiles cleanly
 # ---------------------------------------------------------------------------
-printf '\n--- A-74: package uninstall --keep-config refuses when named instances exist ---\n'
+printf '\n--- A-74: package uninstall --keep-config preserves default, named, and archived profiles ---\n'
+# Create a second named instance and archive it so .saved-instances/ is also tested
+p3_run_cli instance create arch --socks-port 10830 --region NL
+assert_rc "A-74 prep: instance create arch exits 0" 0 "$WD_RC"
+printf 'arch-sentinel\n' > "$P3_PREFIX/var/lib/psiphon/instances/arch/data/sentinel.txt"
+cp "$P3_PREFIX/etc/psiphon/instances/arch/settings.conf" "$ROOT/arch.settings.expected"
+cp "$P3_PREFIX/var/lib/psiphon/instances/arch/data/sentinel.txt" "$ROOT/arch.data.expected"
+p3_run_cli instance delete arch --yes --keep-config
+assert_rc "A-74 prep: archive arch via instance delete --keep-config exits 0" 0 "$WD_RC"
+
+# Unsafe symlink inside instances/ must still fail closed before stopping anything!
+ln -s "/tmp/nonexistent-target" "$P3_PREFIX/etc/psiphon/instances/badlink"
 p3_run_cli uninstall --yes --keep-config
-assert_rc "A-74: CLI uninstall --yes --keep-config with named instance exits 2" 2 "$WD_RC"
-assert_both_intact "A-74 after CLI uninstall --keep-config"
-
-p3_run_cli remove --yes --keep-config
-assert_rc "A-74: CLI remove --yes --keep-config with named instance exits 2" 2 "$WD_RC"
-assert_both_intact "A-74 after CLI remove --keep-config"
-
+assert_rc "A-74 safety: CLI uninstall --keep-config refuses unsafe symlink inside instances/" 2 "$WD_RC"
+assert_both_intact "A-74 safety after CLI symlink refusal"
 run_standalone_un --yes --keep-config
-assert_rc "A-74: standalone uninstall.sh --yes --keep-config with named instance exits 2" 2 "$WD_RC"
-assert_both_intact "A-74 after standalone uninstall.sh --keep-config"
+assert_rc "A-74 safety: standalone uninstall.sh --keep-config refuses unsafe symlink inside instances/" 2 "$WD_RC"
+assert_both_intact "A-74 safety after standalone symlink refusal"
+rm -f "$P3_PREFIX/etc/psiphon/instances/badlink"
+
+# Standalone uninstall.sh --yes --keep-config MUST succeed and preserve default + test + arch!
+run_standalone_un --yes --keep-config
+assert_rc "A-74: standalone uninstall.sh --yes --keep-config preserves all profiles (rc 0)" 0 "$WD_RC"
+assert_path_gone "A-74 (standalone): /opt/bin/psiphon removed" "$P3_PREFIX/bin/psiphon"
+assert_path_gone "A-74 (standalone): /opt/lib/psiphon removed" "$P3_LIB_DIR"
+assert_path_gone "A-74 (standalone): default generated psiphon.config removed" "$P3_PREFIX/etc/psiphon/psiphon.config"
+assert_path_gone "A-74 (standalone): test generated psiphon.config removed" "$P3_PREFIX/etc/psiphon/instances/test/psiphon.config"
+assert_path_gone "A-74 (standalone): /tmp/psiphon runtime removed" "$ROOT/tmp/psiphon"
+assert_files_equal "A-74 (standalone): default settings preserved" "$ROOT/def.settings.expected" "$P3_SETTINGS"
+assert_files_equal "A-74 (standalone): default data preserved" "$ROOT/def.data.expected" "$P3_DATA_DIR/sentinel.txt"
+assert_files_equal "A-74 (standalone): named test settings preserved" \
+    "$ROOT/test.settings.expected" "$P3_PREFIX/etc/psiphon/instances/test/settings.conf"
+assert_files_equal "A-74 (standalone): named test data preserved" \
+    "$ROOT/test.data.expected" "$P3_PREFIX/var/lib/psiphon/instances/test/data/sentinel.txt"
+assert_files_equal "A-74 (standalone): archived arch settings preserved" \
+    "$ROOT/arch.settings.expected" "$P3_PREFIX/etc/psiphon/.saved-instances/arch/settings.conf"
+assert_files_equal "A-74 (standalone): archived arch data preserved" \
+    "$ROOT/arch.data.expected" "$P3_PREFIX/var/lib/psiphon/.saved-instances/arch/data/sentinel.txt"
+
+# Reinstall after --keep-config MUST preserve all profiles and allow starting 'test' immediately!
+p3_run_install --version 0.4.0
+assert_rc "A-74 reinstall: install 0.4.0 over preserved multi-profile root exits 0" 0 "$WD_RC"
+p3_prepare_cli_copy || exit 1
+p3_run_cli instance list
+assert_rc "A-74 reinstall: instance list exits 0" 0 "$WD_RC"
+assert_file_contains "A-74 reinstall: named instance test still listed after reinstall" "$ROOT/out" "test"
+p3_run_cli -i test start
+assert_rc "A-74 reinstall: preserved instance test starts cleanly after reinstall" 0 "$WD_RC"
+assert_files_equal "A-74 reinstall: test settings intact" \
+    "$ROOT/test.settings.expected" "$P3_PREFIX/etc/psiphon/instances/test/settings.conf"
+assert_files_equal "A-74 reinstall: test data intact" \
+    "$ROOT/test.data.expected" "$P3_PREFIX/var/lib/psiphon/instances/test/data/sentinel.txt"
+
+# CLI uninstall --yes --keep-config MUST also succeed and preserve all profiles!
+p3_run_cli uninstall --yes --keep-config
+assert_rc "A-74: CLI uninstall --yes --keep-config preserves all profiles (rc 0)" 0 "$WD_RC"
+assert_path_gone "A-74 (CLI): /opt/bin/psiphon removed" "$P3_PREFIX/bin/psiphon"
+assert_path_gone "A-74 (CLI): default generated psiphon.config removed" "$P3_PREFIX/etc/psiphon/psiphon.config"
+assert_path_gone "A-74 (CLI): test generated psiphon.config removed" "$P3_PREFIX/etc/psiphon/instances/test/psiphon.config"
+assert_files_equal "A-74 (CLI): default settings preserved" "$ROOT/def.settings.expected" "$P3_SETTINGS"
+assert_files_equal "A-74 (CLI): default data preserved" "$ROOT/def.data.expected" "$P3_DATA_DIR/sentinel.txt"
+assert_files_equal "A-74 (CLI): named test settings preserved" \
+    "$ROOT/test.settings.expected" "$P3_PREFIX/etc/psiphon/instances/test/settings.conf"
+assert_files_equal "A-74 (CLI): named test data preserved" \
+    "$ROOT/test.data.expected" "$P3_PREFIX/var/lib/psiphon/instances/test/data/sentinel.txt"
+assert_files_equal "A-74 (CLI): archived arch settings preserved" \
+    "$ROOT/arch.settings.expected" "$P3_PREFIX/etc/psiphon/.saved-instances/arch/settings.conf"
+assert_files_equal "A-74 (CLI): archived arch data preserved" \
+    "$ROOT/arch.data.expected" "$P3_PREFIX/var/lib/psiphon/.saved-instances/arch/data/sentinel.txt"
+
+# Re-prepare fresh two-instance environment for A-14 and A-60 tests below
+prepare_two_instances
 
 # ---------------------------------------------------------------------------
 # A-14: instance delete rejects missing instance and aborts on stop failure

@@ -245,5 +245,59 @@ assert_path_gone "A-25: default ndm.interface marker removed" "$P3_PREFIX/etc/ps
 p3_run_cli uninstall --yes
 assert_rc "A-25: CLI uninstall succeeds after all NDM bindings removed" 0 "$WD_RC"
 
+# ---------------------------------------------------------------------------
+# A-25 (targeted): Legacy NDM binding WITHOUT ndm.interface marker is detected
+# ---------------------------------------------------------------------------
+printf '\n--- A-25 (targeted): legacy NDM ProxyN without ndm.interface blocks delete/uninstall ---\n'
+prepare_ndm_root
+p3_run_cli instance create ai --socks-port 10820
+assert_rc "A-25 (legacy) prep: create ai exits 0" 0 "$WD_RC"
+
+# Inject legacy v0.4.0 NDM Proxy0 (default) and Proxy1 (ai) directly into running-config WITHOUT ndm.interface!
+cat >> "$ROOT/ndmc.running" <<'EOF'
+interface Proxy0
+    description "psiphon-keenetic (default)"
+    proxy protocol socks5
+    proxy upstream 127.0.0.1 10810
+    up
+!
+interface Proxy1
+    description "psiphon-keenetic (ai)"
+    proxy protocol socks5
+    proxy upstream 127.0.0.1 10820
+    up
+!
+EOF
+assert_path_gone "A-25 (legacy) prep: no default ndm.interface marker" "$P3_PREFIX/etc/psiphon/ndm.interface"
+assert_path_gone "A-25 (legacy) prep: no ai ndm.interface marker" "$P3_PREFIX/etc/psiphon/instances/ai/ndm.interface"
+
+# instance delete ai MUST refuse via live ndmc scan even without ndm.interface
+p3_run_cli instance delete ai --yes
+assert_ne "A-25 (legacy): instance delete ai refused on legacy NDM binding without marker" "0" "$WD_RC"
+assert_file_exists "A-25 (legacy): ai settings intact after refused delete" \
+    "$P3_PREFIX/etc/psiphon/instances/ai/settings.conf"
+
+# CLI uninstall MUST refuse via live ndmc scan even without ndm.interface
+p3_run_cli uninstall --yes
+assert_ne "A-25 (legacy): CLI uninstall refused on legacy NDM binding without marker" "0" "$WD_RC"
+assert_file_exists "A-25 (legacy): default settings intact after refused CLI uninstall" "$P3_SETTINGS"
+
+# Standalone uninstall.sh MUST refuse via live ndmc scan even without ndm.interface
+PSIPHON_ROOT="$ROOT" PSIPHON_NDMC_BIN="$MOCK_NDMC" PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH" \
+    "$TEST_SHELL_BIN" "$REPO_DIR/uninstall.sh" --yes < /dev/null > "$ROOT/out" 2> "$ROOT/err"
+assert_ne "A-25 (legacy): standalone uninstall.sh refused on legacy NDM binding without marker" "0" "$?"
+assert_file_exists "A-25 (legacy): default settings intact after refused standalone uninstall" "$P3_SETTINGS"
+
+# Removing legacy bindings via psiphon-ndm remove --yes works without marker and unblocks delete/uninstall
+p3_run_cli -i ai ndm remove --yes
+assert_rc "A-25 (legacy): ai ndm remove --yes succeeds on legacy binding" 0 "$WD_RC"
+p3_run_cli instance delete ai --yes
+assert_rc "A-25 (legacy): instance delete ai succeeds after legacy NDM removed" 0 "$WD_RC"
+
+p3_run_cli ndm remove --yes
+assert_rc "A-25 (legacy): default ndm remove --yes succeeds on legacy binding" 0 "$WD_RC"
+p3_run_cli uninstall --yes
+assert_rc "A-25 (legacy): CLI uninstall succeeds after all legacy NDM bindings removed" 0 "$WD_RC"
+
 unset PSIPHON_NDMC_BIN
 finish_tests

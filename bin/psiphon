@@ -2952,34 +2952,211 @@ un_remove_temp_leftovers() {
     done
 }
 
-un_can_keep_all_configs() {
-    for _uck_base in \
-        "$PREFIX/etc/psiphon/instances" \
-        "$PREFIX/var/lib/psiphon/instances" \
-        "$PREFIX/etc/psiphon/.saved-instances" \
-        "$PREFIX/var/lib/psiphon/.saved-instances"; do
-        [ ! -L "$_uck_base" ] || {
-            echo "psiphon: cannot preserve named instances with --keep-config (unexpected symlink $_uck_base); uninstall cancelled" >&2
+un_valid_profile_dir() {
+    _uvpd_base=$1
+    _uvpd_kind=$2
+    [ ! -L "$_uvpd_base" ] || {
+        echo "psiphon: cannot preserve profiles with --keep-config (unexpected symlink $_uvpd_base); uninstall cancelled" >&2
+        return 1
+    }
+    if [ ! -d "$_uvpd_base" ]; then
+        if [ -e "$_uvpd_base" ]; then
+            echo "psiphon: cannot preserve profiles with --keep-config (unexpected path $_uvpd_base); uninstall cancelled" >&2
             return 1
-        }
-        if [ ! -d "$_uck_base" ]; then
-            if [ -e "$_uck_base" ]; then
-                echo "psiphon: cannot preserve named instances with --keep-config (unexpected path $_uck_base); uninstall cancelled" >&2
+        fi
+        return 0
+    fi
+    if [ ! -r "$_uvpd_base" ] || [ ! -x "$_uvpd_base" ]; then
+        echo "psiphon: cannot inspect $_uvpd_base for --keep-config; uninstall cancelled" >&2
+        return 1
+    fi
+    for _uvpd_item in "$_uvpd_base"/* "$_uvpd_base"/.[!.]* "$_uvpd_base"/..?*; do
+        [ -e "$_uvpd_item" ] || [ -L "$_uvpd_item" ] || continue
+        _uvpd_name=${_uvpd_item##*/}
+        if [ -L "$_uvpd_item" ] || [ ! -d "$_uvpd_item" ]; then
+            echo "psiphon: cannot preserve profiles with --keep-config (unsafe entry $_uvpd_item); uninstall cancelled" >&2
+            return 1
+        fi
+        if [ "$_uvpd_name" = "default" ] || ! cli_valid_instance_name "$_uvpd_name"; then
+            echo "psiphon: cannot preserve profiles with --keep-config (invalid profile directory $_uvpd_item); uninstall cancelled" >&2
+            return 1
+        fi
+        if [ ! -r "$_uvpd_item" ] || [ ! -x "$_uvpd_item" ]; then
+            echo "psiphon: cannot inspect $_uvpd_item for --keep-config; uninstall cancelled" >&2
+            return 1
+        fi
+        if [ "$_uvpd_kind" = "etc" ]; then
+            if [ -L "$_uvpd_item/settings.conf" ] || { [ -e "$_uvpd_item/settings.conf" ] && [ ! -f "$_uvpd_item/settings.conf" ]; }; then
+                echo "psiphon: cannot preserve profiles with --keep-config (unsafe settings $_uvpd_item/settings.conf); uninstall cancelled" >&2
                 return 1
             fi
+        else
+            if [ -L "$_uvpd_item/data" ] || { [ -e "$_uvpd_item/data" ] && [ ! -d "$_uvpd_item/data" ]; }; then
+                echo "psiphon: cannot preserve profiles with --keep-config (unsafe datastore $_uvpd_item/data); uninstall cancelled" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+un_can_keep_all_configs() {
+    if [ -L "$PREFIX/etc/psiphon" ] || [ -L "$PREFIX/var/lib/psiphon" ] || \
+       [ -L "$SETTINGS" ] || [ -L "$DATA_DIR" ]; then
+        echo "psiphon: cannot preserve profiles with --keep-config (unexpected symlink in config/data path); uninstall cancelled" >&2
+        return 1
+    fi
+    un_valid_profile_dir "$PREFIX/etc/psiphon/instances" "etc" || return 1
+    un_valid_profile_dir "$PREFIX/etc/psiphon/.saved-instances" "etc" || return 1
+    un_valid_profile_dir "$PREFIX/var/lib/psiphon/instances" "var" || return 1
+    un_valid_profile_dir "$PREFIX/var/lib/psiphon/.saved-instances" "var" || return 1
+    return 0
+}
+
+un_prune_preserved_container() {
+    _uppc_base=$1
+    _uppc_kind=$2
+    [ -d "$_uppc_base" ] && [ ! -L "$_uppc_base" ] || return 0
+    for _uppc_dir in "$_uppc_base"/* "$_uppc_base"/.[!.]* "$_uppc_base"/..?*; do
+        [ -e "$_uppc_dir" ] || [ -L "$_uppc_dir" ] || continue
+        if [ -L "$_uppc_dir" ] || [ ! -d "$_uppc_dir" ]; then
+            rm -rf "$_uppc_dir" 2>/dev/null || true
             continue
         fi
-        if [ ! -r "$_uck_base" ] || [ ! -x "$_uck_base" ]; then
-            echo "psiphon: cannot inspect $_uck_base for --keep-config; uninstall cancelled" >&2
-            return 1
-        fi
-        for _uck_item in "$_uck_base"/* "$_uck_base"/.[!.]* "$_uck_base"/..?*; do
-            if [ -e "$_uck_item" ] || [ -L "$_uck_item" ]; then
-                echo "psiphon: cannot preserve named/archived instances with package --keep-config (found $_uck_item); delete them explicitly or run full uninstall without --keep-config" >&2
-                return 1
+        for _uppc_f in "$_uppc_dir"/* "$_uppc_dir"/.[!.]* "$_uppc_dir"/..?*; do
+            [ -e "$_uppc_f" ] || [ -L "$_uppc_f" ] || continue
+            if [ "$_uppc_kind" = "etc" ]; then
+                if [ "$_uppc_f" = "$_uppc_dir/settings.conf" ] && [ -f "$_uppc_f" ] && [ ! -L "$_uppc_f" ]; then
+                    continue
+                fi
+            else
+                if [ "$_uppc_f" = "$_uppc_dir/data" ] && [ -d "$_uppc_f" ] && [ ! -L "$_uppc_f" ]; then
+                    continue
+                fi
             fi
+            rm -rf "$_uppc_f" 2>/dev/null || true
         done
+        rmdir "$_uppc_dir" 2>/dev/null || true
     done
+    rmdir "$_uppc_base" 2>/dev/null || true
+    return 0
+}
+
+cli_find_ndmc() {
+    CLI_NDMC_BIN=""
+    if [ -n "${PSIPHON_NDMC_BIN:-}" ]; then
+        if [ -x "$PSIPHON_NDMC_BIN" ]; then
+            CLI_NDMC_BIN="$PSIPHON_NDMC_BIN"
+            return 0
+        fi
+        return 1
+    fi
+    if _cfn_b="$(command -v ndmc 2>/dev/null)" && [ -x "$_cfn_b" ]; then
+        CLI_NDMC_BIN="$_cfn_b"
+        return 0
+    fi
+    for _cfn_p in /usr/bin/ndmc /bin/ndmc /sbin/ndmc; do
+        if [ -x "$_cfn_p" ]; then
+            CLI_NDMC_BIN="$_cfn_p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Bounded-timeout live NDM running-config check for legacy ProxyN bindings
+# created before ndm.interface markers existed.
+# $1 = specific instance name, or empty for package-wide uninstall.
+cli_check_live_ndm_bindings() {
+    _clnb_inst=${1:-}
+    cli_find_ndmc || return 0
+    _clnb_to="${PSIPHON_NDMC_TIMEOUT:-15}"
+    case "$_clnb_to" in ''|*[!0-9]*|0*) _clnb_to=15 ;; esac
+    [ "$_clnb_to" -le 120 ] 2>/dev/null || _clnb_to=120
+    mkdir -p "$TMPBASE" 2>/dev/null || true
+    _clnb_tmp="$(umask 077; mktemp "$TMPBASE/psiphon-ndm-chk.XXXXXX" 2>/dev/null)" || {
+        echo "psiphon: cannot create temp file to inspect Keenetic NDM running-config" >&2
+        return 1
+    }
+    _clnb_rc=0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_clnb_to" "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null || _clnb_rc=$?
+    else
+        "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null &
+        _clnb_pid=$!
+        _clnb_w=0
+        while pid_alive "$_clnb_pid" && [ "$_clnb_w" -lt "$_clnb_to" ]; do
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            _clnb_w=$((_clnb_w + 1))
+        done
+        if pid_alive "$_clnb_pid"; then
+            kill -TERM "$_clnb_pid" 2>/dev/null || true
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            kill -KILL "$_clnb_pid" 2>/dev/null || true
+            wait "$_clnb_pid" 2>/dev/null || true
+            _clnb_rc=124
+        else
+            wait "$_clnb_pid" 2>/dev/null || _clnb_rc=$?
+        fi
+    fi
+    if [ "$_clnb_rc" -ne 0 ] || [ ! -s "$_clnb_tmp" ]; then
+        rm -f "$_clnb_tmp" 2>/dev/null || true
+        echo "psiphon: cannot inspect Keenetic NDM running-config via $CLI_NDMC_BIN (rc=$_clnb_rc); refusing operation to avoid orphaning a legacy ProxyN binding" >&2
+        return 1
+    fi
+    _clnb_res="$(awk -v want="$_clnb_inst" '
+        BEGIN { cur = ""; bad = 0; hits = "" }
+        /Command::Base error|Network::Interface::Base error|cannot connect to ndm|Unable to connect/ { bad = 1 }
+        /^interface Proxy[0-9]+[[:space:]]*$/ {
+            cur = $2
+            next
+        }
+        /^[^[:space:]]/ {
+            cur = ""
+            next
+        }
+        cur != "" && /^[[:space:]]+description[[:space:]]+/ {
+            line = $0
+            sub(/^[[:space:]]+description[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (substr(line, 1, 1) == "\"" && substr(line, length(line), 1) == "\"" && length(line) >= 2) {
+                line = substr(line, 2, length(line) - 2)
+            }
+            if (want != "") {
+                if (line == "psiphon-keenetic (" want ")") {
+                    hits = (hits == "" ? cur "(" want ")" : hits " " cur "(" want ")")
+                }
+            } else {
+                if (index(line, "psiphon-keenetic (") == 1 && substr(line, length(line), 1) == ")") {
+                    iname = substr(line, 19, length(line) - 19)
+                    if (iname ~ /^[a-z0-9_-]+$/) {
+                        hits = (hits == "" ? cur "(" iname ")" : hits " " cur "(" iname ")")
+                    }
+                }
+            }
+        }
+        END {
+            if (bad) { print "ERR"; exit 2 }
+            if (hits != "") { print hits; exit 3 }
+            exit 0
+        }
+    ' "$_clnb_tmp" 2>/dev/null)"
+    _clnb_arc=$?
+    rm -f "$_clnb_tmp" 2>/dev/null || true
+    if [ "$_clnb_arc" -eq 3 ]; then
+        if [ -n "$_clnb_inst" ]; then
+            echo "psiphon: instance '$_clnb_inst' has an active Keenetic NDM Proxy binding in running-config ($_clnb_res); detach routing policy and run 'psiphon -i $_clnb_inst ndm remove --yes' first" >&2
+        else
+            echo "psiphon: active Keenetic NDM Proxy binding detected in running-config ($_clnb_res); detach any Keenetic routing policy and run 'psiphon [-i <name>] ndm remove --yes' first" >&2
+        fi
+        return 1
+    fi
+    if [ "$_clnb_arc" -ne 0 ]; then
+        echo "psiphon: Keenetic NDM running-config scan returned an error; refusing operation to avoid orphaning a legacy ProxyN binding" >&2
+        return 1
+    fi
     return 0
 }
 
@@ -2993,6 +3170,7 @@ un_check_ndm_bindings() {
             return 1
         fi
     done
+    cli_check_live_ndm_bindings "" || return 1
     return 0
 }
 
@@ -3070,9 +3248,17 @@ do_uninstall() {
 
     if [ "$_un_keep" = 1 ]; then
         if [ -d "$PREFIX/etc/psiphon" ]; then
+            un_prune_preserved_container "$PREFIX/etc/psiphon/instances" "etc"
+            un_prune_preserved_container "$PREFIX/etc/psiphon/.saved-instances" "etc"
             for _un_e in "$PREFIX/etc/psiphon"/* "$PREFIX/etc/psiphon"/.[!.]* "$PREFIX/etc/psiphon"/..?*; do
                 if [ -e "$_un_e" ] || [ -L "$_un_e" ]; then
                     if [ "$_un_e" = "$SETTINGS" ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/etc/psiphon/instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/etc/psiphon/.saved-instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
                         continue
                     fi
                     rm -rf "$_un_e" 2>/dev/null || true
@@ -3080,9 +3266,17 @@ do_uninstall() {
             done
         fi
         if [ -d "$PREFIX/var/lib/psiphon" ]; then
+            un_prune_preserved_container "$PREFIX/var/lib/psiphon/instances" "var"
+            un_prune_preserved_container "$PREFIX/var/lib/psiphon/.saved-instances" "var"
             for _un_e in "$PREFIX/var/lib/psiphon"/* "$PREFIX/var/lib/psiphon"/.[!.]* "$PREFIX/var/lib/psiphon"/..?*; do
                 if [ -e "$_un_e" ] || [ -L "$_un_e" ]; then
                     if [ "$_un_e" = "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/var/lib/psiphon/instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/var/lib/psiphon/.saved-instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
                         continue
                     fi
                     rm -rf "$_un_e" 2>/dev/null || true
@@ -3113,7 +3307,11 @@ do_uninstall() {
     un_remove_temp_leftovers
 
     if [ "$_un_keep" = 1 ]; then
-        echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS and $DATA_DIR)"
+        if [ -d "$PREFIX/etc/psiphon/instances" ] || [ -d "$PREFIX/etc/psiphon/.saved-instances" ]; then
+            echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS, $DATA_DIR, and all named/archived instance configs and datastores)"
+        else
+            echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS and $DATA_DIR)"
+        fi
     else
         echo "psiphon: uninstalled psiphon-keenetic"
     fi
@@ -6307,6 +6505,7 @@ ${_dic_egm}"
                 echo "psiphon: instance '$_did_name' has an active Keenetic NDM Proxy binding ($_did_etc/ndm.interface); detach policy and run 'psiphon -i $_did_name ndm remove --yes' first" >&2
                 return 1
             fi
+            cli_check_live_ndm_bindings "$_did_name" || return 1
             _did_etc_arch_dir="$PREFIX/etc/psiphon/.saved-instances"
             _did_var_arch_dir="$PREFIX/var/lib/psiphon/.saved-instances"
             _did_etc_arch="$_did_etc_arch_dir/$_did_name"

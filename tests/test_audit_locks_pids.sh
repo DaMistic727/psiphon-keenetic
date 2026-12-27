@@ -441,4 +441,268 @@ kill -KILL "$_def_sup2" "$_def_cli_old" "$_def_cli_new" "$_ai_cli" 2>/dev/null |
 wait "$_def_sup2" 2>/dev/null || true
 rm -rf "$_a75b_root"
 
+# ---------------------------------------------------------------------------
+# PR16-1: supervisor orphan recovery preserves PID/token on failed TERM/KILL
+#         across consecutive starts, prevents duplicate clients, isolates
+#         instances, respects PID reuse, and closes launch_client() PID window
+# ---------------------------------------------------------------------------
+printf '\n--- PR16-1: supervisor orphan recovery fails closed across consecutive starts ---\n'
+_pr1_root=$(mktemp -d "${TMPDIR:-/tmp}/pr16sup.XXXXXX")
+mkdir -p "$_pr1_root/opt/etc/psiphon" "$_pr1_root/opt/etc/psiphon/instances/ai" \
+         "$_pr1_root/opt/sbin" \
+         "$_pr1_root/tmp/psiphon/run" "$_pr1_root/tmp/psiphon/log" \
+         "$_pr1_root/tmp/psiphon/instances/ai/run" "$_pr1_root/tmp/psiphon/instances/ai/log"
+cp "$REPO_DIR/etc/psiphon/settings.conf" "$_pr1_root/opt/etc/psiphon/settings.conf"
+cp "$REPO_DIR/etc/psiphon/settings.conf" "$_pr1_root/opt/etc/psiphon/instances/ai/settings.conf"
+cp "$REPO_DIR/sbin/psiphon-supervisor" "$_pr1_root/opt/sbin/psiphon-supervisor"
+chmod 755 "$_pr1_root/opt/sbin/psiphon-supervisor"
+
+cat > "$_pr1_root/opt/sbin/psiphon-run" <<'EOF'
+#!/bin/sh
+_inst="${PSIPHON_INSTANCE:-default}"
+if [ "$_inst" = "default" ]; then
+    _rdir="$PSIPHON_ROOT/tmp/psiphon/run"
+else
+    _rdir="$PSIPHON_ROOT/tmp/psiphon/instances/$_inst/run"
+fi
+_seen_pid="$(cat "$_rdir/client.pid" 2>/dev/null || true)"
+_seen_tok="$(cat "$_rdir/client.pid.start" 2>/dev/null || true)"
+printf '%s %s seen_pid=%s seen_tok=%s\n' "$_inst" "$$" "$_seen_pid" "${_seen_tok:+yes}" >> "$PR1_LOG"
+trap 'exit 0' TERM INT
+while :; do
+    sleep 10 &
+    wait $! 2>/dev/null || true
+done
+EOF
+chmod 755 "$_pr1_root/opt/sbin/psiphon-run"
+PR1_LOG="$_pr1_root/launches.log"
+export PR1_LOG
+
+# Start both default and ai supervisors
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_pr1_root/def.out" 2>"$_pr1_root/def.err" &
+_pr1_def_sup=$!
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=ai \
+    "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_pr1_root/ai.out" 2>"$_pr1_root/ai.err" &
+_pr1_ai_sup=$!
+
+wait_for_file "$_pr1_root/tmp/psiphon/run/client.pid" 50 || true
+wait_for_file "$_pr1_root/tmp/psiphon/instances/ai/run/client.pid" 50 || true
+_pr1_def_cli=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+_pr1_def_tok=$(cat "$_pr1_root/tmp/psiphon/run/client.pid.start" 2>/dev/null || true)
+_pr1_ai_cli=$(cat "$_pr1_root/tmp/psiphon/instances/ai/run/client.pid" 2>/dev/null || true)
+assert_ne "PR16-1 prep: default client PID recorded" "" "$_pr1_def_cli"
+assert_ne "PR16-1 prep: default client start token recorded" "" "$_pr1_def_tok"
+assert_ne "PR16-1 prep: ai client PID recorded" "" "$_pr1_ai_cli"
+
+# Crash default supervisor with SIGKILL so default client becomes a live orphan
+kill -KILL "$_pr1_def_sup" 2>/dev/null || true
+wait "$_pr1_def_sup" 2>/dev/null || true
+if test_pid_alive "$_pr1_def_cli"; then
+    pass "PR16-1 prep: default orphan client survived supervisor SIGKILL"
+else
+    fail "PR16-1 prep: default orphan client unexpectedly died"
+fi
+
+# Harness simulating failed TERM and KILL against $_pr1_def_cli (e.g., D-state process)
+_pr1_harness="$_pr1_root/unkillable_sup.sh"
+cat > "$_pr1_harness" <<EOF
+#!/bin/sh
+kill() {
+    for _ka in "\$@"; do
+        if [ "\$_ka" = "$_pr1_def_cli" ]; then
+            case "\$*" in
+                *-0*) command kill "\$@"; return \$? ;;
+                *) return 1 ;;
+            esac
+        fi
+    done
+    command kill "\$@"
+}
+. "$_pr1_root/opt/sbin/psiphon-supervisor"
+EOF
+chmod 755 "$_pr1_harness"
+
+# Consecutive start #1 with unkillable orphan MUST fail closed AND preserve client.pid + .start
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_pr1_harness" \
+    </dev/null >"$_pr1_root/try1.out" 2>"$_pr1_root/try1.err" &
+_pr1_s1=$!
+_pr1_w=0
+while test_pid_alive "$_pr1_s1" && [ "$_pr1_w" -lt 220 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    _pr1_w=$((_pr1_w + 1))
+done
+if test_pid_alive "$_pr1_s1"; then
+    kill -KILL "$_pr1_s1" 2>/dev/null || true
+    wait "$_pr1_s1" 2>/dev/null || true
+    fail "PR16-1 start #1: supervisor stayed running instead of aborting on surviving orphan"
+else
+    _pr1_rc1=0
+    wait "$_pr1_s1" || _pr1_rc1=$?
+    assert_ne "PR16-1 start #1: exits non-zero when orphan survives TERM/KILL" "0" "$_pr1_rc1"
+fi
+assert_file_exists "PR16-1 start #1: client.pid preserved while orphan alive" \
+    "$_pr1_root/tmp/psiphon/run/client.pid"
+assert_file_exists "PR16-1 start #1: client.pid.start preserved while orphan alive" \
+    "$_pr1_root/tmp/psiphon/run/client.pid.start"
+assert_eq "PR16-1 start #1: client.pid still holds orphan PID" "$_pr1_def_cli" \
+    "$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)"
+assert_eq "PR16-1 start #1: client.pid.start still holds original token" "$_pr1_def_tok" \
+    "$(cat "$_pr1_root/tmp/psiphon/run/client.pid.start" 2>/dev/null || true)"
+assert_eq "PR16-1 start #1: no duplicate default client launched" "1" \
+    "$(grep -c '^default ' "$PR1_LOG" 2>/dev/null || true)"
+if test_pid_alive "$_pr1_ai_sup" && test_pid_alive "$_pr1_ai_cli"; then
+    pass "PR16-1 start #1: ai instance remained untouched"
+else
+    fail "PR16-1 start #1: ai instance affected (sup=$_pr1_ai_sup cli=$_pr1_ai_cli)"
+fi
+
+# Consecutive start #2 with the SAME unkillable orphan MUST STILL fail closed and NOT spawn a duplicate!
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_pr1_harness" \
+    </dev/null >"$_pr1_root/try2.out" 2>"$_pr1_root/try2.err" &
+_pr1_s2=$!
+_pr1_w=0
+while test_pid_alive "$_pr1_s2" && [ "$_pr1_w" -lt 220 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    _pr1_w=$((_pr1_w + 1))
+done
+if test_pid_alive "$_pr1_s2"; then
+    kill -KILL "$_pr1_s2" 2>/dev/null || true
+    wait "$_pr1_s2" 2>/dev/null || true
+    # Clean any leaked duplicate client spawned during RED verification
+    _pr1_dup=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+    if [ -n "$_pr1_dup" ] && [ "$_pr1_dup" != "$_pr1_def_cli" ]; then
+        kill -KILL "$_pr1_dup" 2>/dev/null || true
+    fi
+    fail "PR16-1 start #2: consecutive supervisor started running (duplicate client!)"
+else
+    _pr1_rc2=0
+    wait "$_pr1_s2" || _pr1_rc2=$?
+    assert_ne "PR16-1 start #2: consecutive start also exits non-zero" "0" "$_pr1_rc2"
+fi
+assert_file_exists "PR16-1 start #2: client.pid still preserved" \
+    "$_pr1_root/tmp/psiphon/run/client.pid"
+assert_file_exists "PR16-1 start #2: client.pid.start still preserved" \
+    "$_pr1_root/tmp/psiphon/run/client.pid.start"
+assert_eq "PR16-1 start #2: client.pid still holds orphan PID" "$_pr1_def_cli" \
+    "$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)"
+assert_eq "PR16-1 start #2: client.pid.start still holds original token" "$_pr1_def_tok" \
+    "$(cat "$_pr1_root/tmp/psiphon/run/client.pid.start" 2>/dev/null || true)"
+assert_eq "PR16-1 start #2: still no duplicate default client launched" "1" \
+    "$(grep -c '^default ' "$PR1_LOG" 2>/dev/null || true)"
+if test_pid_alive "$_pr1_ai_sup" && test_pid_alive "$_pr1_ai_cli"; then
+    pass "PR16-1 start #2: ai instance still untouched"
+else
+    fail "PR16-1 start #2: ai instance affected"
+fi
+
+# Consecutive start #3 (real kill succeeds): reaps original orphan and launches fresh client
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_pr1_root/try3.out" 2>"$_pr1_root/try3.err" &
+_pr1_def_sup3=$!
+if wait_pid_gone "$_pr1_def_cli" 50; then
+    pass "PR16-1 start #3: normal restart reaped surviving orphan ($_pr1_def_cli)"
+else
+    fail "PR16-1 start #3: orphan $_pr1_def_cli still alive after normal restart"
+fi
+_pr1_w=0
+_pr1_def_cli3=""
+while [ "$_pr1_w" -lt 50 ]; do
+    _pr1_def_cli3=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+    if [ -n "$_pr1_def_cli3" ] && [ "$_pr1_def_cli3" != "$_pr1_def_cli" ] && test_pid_alive "$_pr1_def_cli3"; then
+        break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _pr1_w=$((_pr1_w + 1))
+done
+assert_ne "PR16-1 start #3: fresh default client started" "$_pr1_def_cli" "$_pr1_def_cli3"
+assert_eq "PR16-1 start #3: exactly 2 default launches total" "2" \
+    "$(grep -c '^default ' "$PR1_LOG" 2>/dev/null || true)"
+if test_pid_alive "$_pr1_ai_sup" && test_pid_alive "$_pr1_ai_cli"; then
+    pass "PR16-1 start #3: ai instance remained untouched across full recovery"
+else
+    fail "PR16-1 start #3: ai instance affected"
+fi
+
+# Check launch_client() fork-to-PID-publish window: psiphon-run MUST observe
+# client.pid == $$ and non-empty client.pid.start ALREADY published at entry!
+_pr1_last_line="$(grep '^default ' "$PR1_LOG" | tail -n 1)"
+assert_contains "PR16-1 launch window: client.pid already matched child PID at psiphon-run entry" \
+    "$_pr1_last_line" "seen_pid=$_pr1_def_cli3"
+assert_contains "PR16-1 launch window: client.pid.start already present at psiphon-run entry" \
+    "$_pr1_last_line" "seen_tok=yes"
+
+# Stop default supervisor cleanly before PID reuse test
+kill -TERM "$_pr1_def_sup3" 2>/dev/null || true
+wait "$_pr1_def_sup3" 2>/dev/null || true
+
+# On Linux (/proc), even if client.pid was missing/deleted, supervisor detects
+# and reaps THIS instance's untracked orphan client without touching 'ai'.
+if [ -d /proc ]; then
+    PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+        "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+        </dev/null >"$_pr1_root/untr1.out" 2>"$_pr1_root/untr1.err" &
+    _pr1_usup=$!
+    wait_for_file "$_pr1_root/tmp/psiphon/run/client.pid" 50 || true
+    _pr1_ucli=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+    kill -KILL "$_pr1_usup" 2>/dev/null || true
+    wait "$_pr1_usup" 2>/dev/null || true
+    rm -f "$_pr1_root/tmp/psiphon/run/client.pid" "$_pr1_root/tmp/psiphon/run/client.pid.start"
+    PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+        "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+        </dev/null >"$_pr1_root/untr2.out" 2>"$_pr1_root/untr2.err" &
+    _pr1_usup2=$!
+    if wait_pid_gone "$_pr1_ucli" 50; then
+        pass "PR16-1 procfs: untracked own orphan client ($_pr1_ucli) reaped when client.pid missing"
+    else
+        fail "PR16-1 procfs: untracked own orphan client ($_pr1_ucli) leaked"
+        kill -KILL "$_pr1_ucli" 2>/dev/null || true
+    fi
+    if test_pid_alive "$_pr1_ai_sup" && test_pid_alive "$_pr1_ai_cli"; then
+        pass "PR16-1 procfs: ai instance untouched by default untracked orphan sweep"
+    else
+        fail "PR16-1 procfs: ai instance affected by default untracked orphan sweep"
+    fi
+    kill -TERM "$_pr1_usup2" 2>/dev/null || true
+    wait "$_pr1_usup2" 2>/dev/null || true
+fi
+
+# PID reuse protection: stale client.pid pointing to a live foreign process MUST NOT kill it
+sleep 30 &
+_pr1_foreign=$!
+printf '%s\n' "$_pr1_foreign" > "$_pr1_root/tmp/psiphon/run/client.pid"
+printf 'linux:1\n' > "$_pr1_root/tmp/psiphon/run/client.pid.start"
+PSIPHON_ROOT="$_pr1_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_pr1_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_pr1_root/reuse.out" 2>"$_pr1_root/reuse.err" &
+_pr1_def_sup4=$!
+_pr1_w=0
+_pr1_def_cli4=""
+while [ "$_pr1_w" -lt 50 ]; do
+    _pr1_def_cli4=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+    if [ -n "$_pr1_def_cli4" ] && [ "$_pr1_def_cli4" != "$_pr1_foreign" ] && test_pid_alive "$_pr1_def_cli4"; then
+        break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _pr1_w=$((_pr1_w + 1))
+done
+if test_pid_alive "$_pr1_foreign"; then
+    pass "PR16-1 PID reuse: live foreign process ($_pr1_foreign) was NOT killed"
+else
+    fail "PR16-1 PID reuse: foreign process ($_pr1_foreign) was killed!"
+fi
+assert_ne "PR16-1 PID reuse: supervisor replaced stale PID record with own client" "$_pr1_foreign" "$_pr1_def_cli4"
+
+# Clean up PR16-1 processes
+kill -TERM "$_pr1_def_sup4" "$_pr1_ai_sup" "$_pr1_foreign" "$_pr1_def_cli" "$_pr1_def_cli3" "$_pr1_def_cli4" "$_pr1_ai_cli" 2>/dev/null || true
+sleep 1
+kill -KILL "$_pr1_def_sup4" "$_pr1_ai_sup" "$_pr1_foreign" "$_pr1_def_cli" "$_pr1_def_cli3" "$_pr1_def_cli4" "$_pr1_ai_cli" 2>/dev/null || true
+wait "$_pr1_def_sup4" "$_pr1_ai_sup" "$_pr1_foreign" 2>/dev/null || true
+rm -rf "$_pr1_root"
+
 finish_tests

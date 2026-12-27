@@ -35,11 +35,13 @@ export PSIPHON_INSTANCE
 RUN_CMD="$PREFIX/sbin/psiphon-run"
 if [ "$INSTANCE" = "default" ]; then
     SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    CONFIG_FILE="$PREFIX/etc/psiphon/psiphon.config"
     RUN_DIR="$ROOT/tmp/psiphon/run"
     LOG_DIR="$ROOT/tmp/psiphon/log"
     DATA_DIR="$PREFIX/var/lib/psiphon/data"
 else
     SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    CONFIG_FILE="$PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config"
     RUN_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/run"
     LOG_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/log"
     DATA_DIR="$PREFIX/var/lib/psiphon/instances/$INSTANCE/data"
@@ -92,6 +94,7 @@ LAST_EXIT=""
 STATE="starting"
 WIPE_NEXT=0
 WAIT_RC=0
+PRESERVE_CLIENT_PID=0
 
 log_msg() {
     printf '%s psiphon-supervisor[%s]: %s\n' \
@@ -623,7 +626,161 @@ wipe_datastore() {
     return 0
 }
 
+# Returns 0 when CLIENT_PID_FILE still names a live psiphon-tunnel-core or
+# psiphon-run process whose start token matches CLIENT_PID_FILE.start (when present).
+client_pid_record_live() {
+    pid_record_read "$CLIENT_PID_FILE" || return 1
+    if cmd_matches_name "$REC_PID" "psiphon-tunnel-core" || \
+       cmd_matches_name "$REC_PID" "psiphon-run"; then
+        return 0
+    fi
+    return 1
+}
+
+# Remove CLIENT_PID_FILE and its start token only when no tracked client
+# process is known to remain alive.
+clear_client_pid_record() {
+    if [ "$PRESERVE_CLIENT_PID" = 1 ]; then
+        return 0
+    fi
+    if [ -n "$CHILD_PID" ] && pid_alive "$CHILD_PID"; then
+        PRESERVE_CLIENT_PID=1
+        return 0
+    fi
+    if client_pid_record_live; then
+        PRESERVE_CLIENT_PID=1
+        return 0
+    fi
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+    return 0
+}
+
+# Collect PIDs currently recorded by OTHER instances so procfs orphan scans
+# never touch another instance's processes.
+collect_other_instance_pids() {
+    _coi_pids=""
+    _coi_add_link_pid() {
+        [ -L "$1" ] || return 0
+        _coi_l="$(readlink "$1" 2>/dev/null || true)"
+        _coi_lp=${_coi_l%%|*}
+        _coi_lp=${_coi_lp%%:*}
+        case "$_coi_lp" in
+            ''|*[!0-9]*) ;;
+            *) pid_alive "$_coi_lp" && _coi_pids="$_coi_pids $_coi_lp" ;;
+        esac
+    }
+    if [ "$INSTANCE" != "default" ]; then
+        for _coi_pf in "$ROOT/tmp/psiphon/run/supervisor.pid" \
+                       "$ROOT/tmp/psiphon/run/client.pid"; do
+            if pid_record_read "$_coi_pf"; then
+                _coi_pids="$_coi_pids $REC_PID"
+            fi
+        done
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/supervisor.lock"
+    fi
+    if [ -d "$ROOT/tmp/psiphon/instances" ]; then
+        for _coi_dir in "$ROOT/tmp/psiphon/instances"/*; do
+            [ -d "$_coi_dir" ] || continue
+            _coi_name=${_coi_dir##*/}
+            [ "$_coi_name" = "$INSTANCE" ] && continue
+            for _coi_pf in "$_coi_dir/run/supervisor.pid" \
+                           "$_coi_dir/run/client.pid"; do
+                if pid_record_read "$_coi_pf"; then
+                    _coi_pids="$_coi_pids $REC_PID"
+                fi
+            done
+            _coi_add_link_pid "$_coi_dir/run/supervisor.lock"
+        done
+    fi
+    printf '%s\n' "$_coi_pids"
+}
+
+# Instance-scoped Linux procfs check: returns 0 only if pid is provably a live
+# psiphon-tunnel-core or psiphon-run process belonging to THIS instance.
+client_pid_belongs_to_instance() {
+    _cpbi_pid=$1
+    case "$_cpbi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if ! cmd_matches_name "$_cpbi_pid" "psiphon-tunnel-core" && \
+       ! cmd_matches_name "$_cpbi_pid" "psiphon-run"; then
+        return 1
+    fi
+    if [ -r "/proc/$_cpbi_pid/cmdline" ]; then
+        _cpbi_rc=0
+        tr '\0' '\n' < "/proc/$_cpbi_pid/cmdline" 2>/dev/null | awk \
+            -v cfg="$CONFIG_FILE" -v p="$PREFIX" -v rp="$REAL_PREFIX" -v inst="$INSTANCE" '
+            prev == "-config" {
+                c = $0
+                if (c == cfg) exit 0
+                if (c == p "/etc/psiphon/psiphon.config" || c == rp "/etc/psiphon/psiphon.config") {
+                    exit (inst == "default" ? 0 : 1)
+                }
+                if (c == p "/etc/psiphon/instances/" inst "/psiphon.config" || c == rp "/etc/psiphon/instances/" inst "/psiphon.config") {
+                    exit 0
+                }
+                if (index(c, p "/etc/psiphon/instances/") == 1 || index(c, rp "/etc/psiphon/instances/") == 1) {
+                    exit 1
+                }
+                exit 2
+            }
+            { prev = $0 }
+            END { exit 2 }
+        ' >/dev/null 2>&1 || _cpbi_rc=$?
+        [ "$_cpbi_rc" -eq 0 ] && return 0
+        [ "$_cpbi_rc" -eq 1 ] && return 1
+    fi
+    if [ -r "/proc/$_cpbi_pid/environ" ]; then
+        _cpbi_inst="$(tr '\0' '\n' < "/proc/$_cpbi_pid/environ" 2>/dev/null | sed -n 's/^PSIPHON_INSTANCE=//p' | head -n 1)"
+        if [ -n "$_cpbi_inst" ]; then
+            [ "$_cpbi_inst" = "$INSTANCE" ] && return 0
+            return 1
+        fi
+    fi
+    return 1
+}
+
+# On Linux (/proc), find any live client process of THIS instance (even if
+# CLIENT_PID_FILE was missing or deleted), strictly excluding other instances.
+collect_untracked_instance_client_pids() {
+    [ -d /proc ] || return 0
+    _cuic_other=" $(collect_other_instance_pids) "
+    for _cuic_dir in /proc/[0-9]*; do
+        [ -d "$_cuic_dir" ] || continue
+        _cuic_pid=${_cuic_dir#/proc/}
+        case "$_cuic_pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$_cuic_pid" = "$$" ] && continue
+        [ -n "$CHILD_PID" ] && [ "$_cuic_pid" = "$CHILD_PID" ] && continue
+        case "$_cuic_other" in *" $_cuic_pid "*) continue ;; esac
+        pid_alive "$_cuic_pid" || continue
+        if client_pid_belongs_to_instance "$_cuic_pid"; then
+            printf '%s\n' "$_cuic_pid"
+        fi
+    done | sort -u
+}
+
 launch_client() {
+    if client_pid_record_live; then
+        log_msg "refusing to launch duplicate client while tracked pid=$REC_PID is still alive"
+        PRESERVE_CLIENT_PID=1
+        STATE="error"
+        write_state
+        return 1
+    fi
+    _lc_untracked="$(collect_untracked_instance_client_pids)"
+    if [ -n "$_lc_untracked" ]; then
+        log_msg "refusing to launch duplicate client while instance client pid(s) still alive: $(printf '%s' "$_lc_untracked" | tr '\n' ' ')"
+        PRESERVE_CLIENT_PID=1
+        STATE="error"
+        write_state
+        return 1
+    fi
+    if [ -d "$CLIENT_PID_FILE" ] || [ -L "$CLIENT_PID_FILE" ] || \
+       [ -d "$CLIENT_PID_FILE.start" ] || [ -L "$CLIENT_PID_FILE.start" ]; then
+        log_msg "refusing to launch client: unsafe PID record path $CLIENT_PID_FILE"
+        STATE="error"
+        write_state
+        return 1
+    fi
+
     if [ "$WIPE_NEXT" = 1 ]; then
         wipe_datastore || log_msg "datastore cleanup failed; starting with existing data"
         WIPE_NEXT=0
@@ -647,14 +804,64 @@ launch_client() {
     STATE="starting"
     write_state
 
-    "$RUN_CMD" </dev/null >> "$CLIENT_LOG" 2>&1 &
+    # Publish CLIENT_PID_FILE and CLIENT_PID_FILE.start inside the child BEFORE
+    # exec "$RUN_CMD" and verify the parent supervisor still owns SUP_LOCK.
+    # This eliminates the fork-to-PID-publish window if the supervisor is
+    # SIGKILLed right after forking.
+    sh -c '
+        _p=$$
+        _pf=$2
+        _sup=$3
+        _lk=$4
+        _lkv=$5
+        if [ -d "$_pf" ] || [ -L "$_pf" ] || [ -d "$_pf.start" ] || [ -L "$_pf.start" ]; then
+            exit 126
+        fi
+        _tok=""
+        if [ -r "/proc/$_p/stat" ]; then
+            _st="$(sed "s/^.*) //" "/proc/$_p/stat" 2>/dev/null | awk "{print \$20}")"
+            case "$_st" in ""|*[!0-9]*) ;; *) _tok="linux:$_st" ;; esac
+        elif command -v ps >/dev/null 2>&1; then
+            _st="$(ps -o lstart= -p "$_p" 2>/dev/null | tr -d " \t\r\n")"
+            [ -n "$_st" ] || _st="alive"
+            _tok="ps:$_st"
+        else
+            _tok="alive"
+        fi
+        if [ -n "$_tok" ]; then
+            if ! { printf "%s\n" "$_tok" > "$_pf.start.c.$_p" 2>/dev/null && mv -f "$_pf.start.c.$_p" "$_pf.start" 2>/dev/null; }; then
+                rm -f "$_pf.start.c.$_p" 2>/dev/null || true
+                exit 126
+            fi
+        fi
+        if ! { printf "%s\n" "$_p" > "$_pf.c.$_p" 2>/dev/null && mv -f "$_pf.c.$_p" "$_pf" 2>/dev/null; }; then
+            rm -f "$_pf.c.$_p" 2>/dev/null || true
+            exit 126
+        fi
+        if ! kill -0 "$_sup" 2>/dev/null || [ ! -L "$_lk" ] || [ "$(readlink "$_lk" 2>/dev/null || true)" != "$_lkv" ]; then
+            if [ -r "$_pf" ] && [ "$(cat "$_pf" 2>/dev/null || true)" = "$_p" ]; then
+                rm -f "$_pf" "$_pf.start" 2>/dev/null || true
+            fi
+            exit 125
+        fi
+        exec "$1"
+    ' _ "$RUN_CMD" "$CLIENT_PID_FILE" "$SUPERVISOR_SELF_PID" "$SUP_LOCK" "$SUP_LOCK_VAL" </dev/null >> "$CLIENT_LOG" 2>&1 &
     CHILD_PID=$!
-    if ! write_pid_record "$CLIENT_PID_FILE" "$CHILD_PID"; then
-        log_msg "failed to persist client pid=$CHILD_PID; terminating child"
-        reap_interrupted_child
-        STATE="error"
-        write_state
-        return 1
+
+    # Also ensure the PID record exists synchronously before STATE=running even
+    # if the child has not yet been scheduled.
+    _lc_have_pub=0
+    if read_pid "$CLIENT_PID_FILE" && [ "$_rp" = "$CHILD_PID" ] && [ -s "$CLIENT_PID_FILE.start" ]; then
+        _lc_have_pub=1
+    fi
+    if [ "$_lc_have_pub" != 1 ]; then
+        if ! write_pid_record "$CLIENT_PID_FILE" "$CHILD_PID"; then
+            log_msg "failed to persist client pid=$CHILD_PID; terminating child"
+            reap_interrupted_child || PRESERVE_CLIENT_PID=1
+            STATE="error"
+            write_state
+            return 1
+        fi
     fi
 
     STATE="running"
@@ -687,11 +894,25 @@ terminate_child() {
     if pid_alive "$_t_pid"; then
         log_msg "client $_t_pid did not stop within ${TERM_TIMEOUT}s; sending SIGKILL"
         kill -KILL "$_t_pid" 2>/dev/null || true
-        _t_wait=0
-        while pid_alive "$_t_pid" && [ "$_t_wait" -lt 50 ]; do
-            wait "$_t_pid" 2>/dev/null || true
-            _t_wait=$((_t_wait + 1))
+        _t_kdeadline=$(( $(mono_now) + 3 ))
+        while pid_alive "$_t_pid" && [ "$(mono_now)" -lt "$_t_kdeadline" ]; do
+            sleep 1 &
+            SLEEP_PID=$!
+            wait "$SLEEP_PID" 2>/dev/null || true
+            if [ -n "$SLEEP_PID" ]; then
+                kill "$SLEEP_PID" 2>/dev/null || true
+                wait "$SLEEP_PID" 2>/dev/null || true
+            fi
+            SLEEP_PID=""
         done
+    fi
+
+    if pid_alive "$_t_pid"; then
+        log_msg "client $_t_pid survived SIGKILL; preserving PID record"
+        PRESERVE_CLIENT_PID=1
+        SLEEP_PID=""
+        CHILD_PID=""
+        return 1
     fi
 
     wait "$_t_pid" 2>/dev/null || true
@@ -703,14 +924,18 @@ terminate_child() {
 reap_interrupted_child() {
     _ric_pid=$CHILD_PID
     if [ -n "$_ric_pid" ] && pid_alive "$_ric_pid"; then
-        terminate_child
+        if ! terminate_child; then
+            PRESERVE_CLIENT_PID=1
+            return 1
+        fi
     else
         if [ -n "$_ric_pid" ]; then
             wait "$_ric_pid" 2>/dev/null || true
         fi
         CHILD_PID=""
     fi
-    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
+    clear_client_pid_record
+    return 0
 }
 
 wait_for_child() {
@@ -963,37 +1188,34 @@ acquire_supervisor_lock() {
     return 1
 }
 
-reap_orphan_client() {
-    if ! pid_record_read "$CLIENT_PID_FILE"; then
-        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
-        return 0
+stop_orphan_pid() {
+    _sop_pid=$1
+    _sop_name=$2
+    _sop_init="$(proc_identity "$_sop_pid" 2>/dev/null || true)"
+    if [ -z "$_sop_init" ]; then
+        log_msg "orphan client pid=$_sop_pid identity unavailable; preserving PID record and aborting startup"
+        PRESERVE_CLIENT_PID=1
+        return 1
     fi
-    _roc_pid=$REC_PID
-    _roc_name=""
-    if cmd_matches_name "$_roc_pid" "psiphon-tunnel-core"; then
-        _roc_name="psiphon-tunnel-core"
-    elif cmd_matches_name "$_roc_pid" "psiphon-run"; then
-        _roc_name="psiphon-run"
-    else
-        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
-        return 0
-    fi
-    _roc_init="$(proc_identity "$_roc_pid" 2>/dev/null || true)"
-    [ -n "$_roc_init" ] || return 1
-    log_msg "found surviving orphan client pid=$_roc_pid ($INSTANCE); stopping before restart"
-    for _roc_sig in TERM KILL; do
-        pid_alive "$_roc_pid" || break
-        _roc_cur="$(proc_identity "$_roc_pid" 2>/dev/null || true)"
-        if [ "$_roc_cur" != "$_roc_init" ] || ! cmd_matches_name "$_roc_pid" "$_roc_name"; then
-            pid_alive "$_roc_pid" || break
-            log_msg "orphan client pid=$_roc_pid identity changed; refusing SIG$_roc_sig"
+    log_msg "found surviving orphan client pid=$_sop_pid ($INSTANCE); stopping before restart"
+    for _sop_sig in TERM KILL; do
+        pid_alive "$_sop_pid" || break
+        _sop_cur="$(proc_identity "$_sop_pid" 2>/dev/null || true)"
+        if [ "$_sop_cur" != "$_sop_init" ] || ! cmd_matches_name "$_sop_pid" "$_sop_name"; then
+            pid_alive "$_sop_pid" || break
+            if [ -n "$_sop_cur" ] && [ "$_sop_cur" != "$_sop_init" ]; then
+                # Original orphan died and kernel reused PID for another process; never signal it.
+                return 0
+            fi
+            log_msg "orphan client pid=$_sop_pid identity could not be verified; refusing SIG$_sop_sig"
+            PRESERVE_CLIENT_PID=1
             return 1
         fi
-        kill "-$_roc_sig" "$_roc_pid" 2>/dev/null || true
-        _roc_limit=$TERM_TIMEOUT
-        [ "$_roc_sig" = "KILL" ] && _roc_limit=3
-        _roc_deadline=$(( $(mono_now) + _roc_limit ))
-        while pid_alive "$_roc_pid" && [ "$(mono_now)" -lt "$_roc_deadline" ]; do
+        kill "-$_sop_sig" "$_sop_pid" 2>/dev/null || true
+        _sop_limit=$TERM_TIMEOUT
+        [ "$_sop_sig" = "KILL" ] && _sop_limit=3
+        _sop_deadline=$(( $(mono_now) + _sop_limit ))
+        while pid_alive "$_sop_pid" && [ "$(mono_now)" -lt "$_sop_deadline" ]; do
             sleep 1 &
             SLEEP_PID=$!
             wait "$SLEEP_PID" 2>/dev/null || true
@@ -1004,11 +1226,65 @@ reap_orphan_client() {
             SLEEP_PID=""
         done
     done
-    if pid_alive "$_roc_pid" && [ "$(proc_identity "$_roc_pid" 2>/dev/null || true)" = "$_roc_init" ]; then
-        log_msg "orphan client pid=$_roc_pid did not exit after SIGKILL; aborting startup"
-        return 1
+    if pid_alive "$_sop_pid"; then
+        _sop_after="$(proc_identity "$_sop_pid" 2>/dev/null || true)"
+        if [ -z "$_sop_after" ] || [ "$_sop_after" = "$_sop_init" ]; then
+            log_msg "orphan client pid=$_sop_pid did not exit after SIGKILL; preserving PID record and aborting startup"
+            PRESERVE_CLIENT_PID=1
+            return 1
+        fi
     fi
-    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+    return 0
+}
+
+reap_orphan_client() {
+    if pid_record_read "$CLIENT_PID_FILE"; then
+        _roc_pid=$REC_PID
+        _roc_name=""
+        if cmd_matches_name "$_roc_pid" "psiphon-tunnel-core"; then
+            _roc_name="psiphon-tunnel-core"
+        elif cmd_matches_name "$_roc_pid" "psiphon-run"; then
+            _roc_name="psiphon-run"
+        fi
+        if [ -n "$_roc_name" ]; then
+            if ! stop_orphan_pid "$_roc_pid" "$_roc_name"; then
+                PRESERVE_CLIENT_PID=1
+                return 1
+            fi
+        fi
+        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+    elif read_pid "$CLIENT_PID_FILE" && pid_alive "$_rp" && \
+         { cmd_matches_name "$_rp" "psiphon-tunnel-core" || cmd_matches_name "$_rp" "psiphon-run"; } && \
+         [ -z "$(proc_identity "$_rp" 2>/dev/null || true)" ]; then
+        log_msg "tracked client pid=$_rp is alive but identity unreadable; preserving PID record and aborting startup"
+        PRESERVE_CLIENT_PID=1
+        return 1
+    else
+        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+    fi
+
+    # Secondary defense on Linux (/proc): stop any untracked orphan client
+    # belonging specifically to THIS instance (never touch other instances).
+    _roc_untracked="$(collect_untracked_instance_client_pids)"
+    if [ -n "$_roc_untracked" ]; then
+        for _roc_upid in $_roc_untracked; do
+            _roc_uname=""
+            if cmd_matches_name "$_roc_upid" "psiphon-tunnel-core"; then
+                _roc_uname="psiphon-tunnel-core"
+            elif cmd_matches_name "$_roc_upid" "psiphon-run"; then
+                _roc_uname="psiphon-run"
+            else
+                continue
+            fi
+            if ! stop_orphan_pid "$_roc_upid" "$_roc_uname"; then
+                if [ ! -e "$CLIENT_PID_FILE" ] && [ ! -L "$CLIENT_PID_FILE" ]; then
+                    write_pid_record "$CLIENT_PID_FILE" "$_roc_upid" 2>/dev/null || true
+                fi
+                PRESERVE_CLIENT_PID=1
+                return 1
+            fi
+        done
+    fi
     return 0
 }
 
@@ -1029,12 +1305,26 @@ cleanup() {
         kill "$SLEEP_PID" 2>/dev/null || true
     fi
     SLEEP_PID=""
-    if [ -n "$CHILD_PID" ] && pid_alive "$CHILD_PID"; then
-        kill -KILL "$CHILD_PID" 2>/dev/null || true
-        wait "$CHILD_PID" 2>/dev/null || true
+    if [ -n "$CHILD_PID" ]; then
+        if pid_alive "$CHILD_PID"; then
+            kill -KILL "$CHILD_PID" 2>/dev/null || true
+            _cl_kwait=0
+            while pid_alive "$CHILD_PID" && [ "$_cl_kwait" -lt 3 ]; do
+                sleep 1 2>/dev/null || true
+                _cl_kwait=$((_cl_kwait + 1))
+            done
+        fi
+        if pid_alive "$CHILD_PID"; then
+            log_msg "client $CHILD_PID survived SIGKILL during cleanup; preserving PID record"
+            PRESERVE_CLIENT_PID=1
+            [ "$_cl_rc" = 0 ] && _cl_rc=1
+        else
+            wait "$CHILD_PID" 2>/dev/null || true
+        fi
     fi
     CHILD_PID=""
-    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ" \
+    clear_client_pid_record
+    rm -f "$ROTATE_REQ" \
           "$CLIENT_LOG.1.tmp.$$" "$SUPERVISOR_LOG.1.tmp.$$" "$WATCHDOG_LOG.1.tmp.$$" 2>/dev/null || true
     if [ "$_cl_rc" = 0 ]; then
         STATE="stopped"
@@ -1144,7 +1434,9 @@ while [ "$STOP" = 0 ]; do
     # A signal may have arrived during launch_client before CHILD_PID was
     # recorded; check before blocking in wait.
     if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
-        reap_interrupted_child
+        if ! reap_interrupted_child; then
+            cleanup 1
+        fi
         if [ "$STOP" = 1 ]; then
             break
         fi
@@ -1154,7 +1446,9 @@ while [ "$STOP" = 0 ]; do
     wait_for_child
 
     if [ "$STOP" = 1 ] || [ "$ROTATE" = 1 ] || [ -f "$ROTATE_REQ" ]; then
-        reap_interrupted_child
+        if ! reap_interrupted_child; then
+            cleanup 1
+        fi
         if [ "$STOP" = 1 ]; then
             break
         fi
@@ -1163,7 +1457,7 @@ while [ "$STOP" = 0 ]; do
 
     # No stop/rotate request: wait_for_child returned because the client exited.
     CHILD_PID=""
-    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
+    clear_client_pid_record
     LAST_EXIT="$WAIT_RC"
     RESTARTS=$((RESTARTS + 1))
 

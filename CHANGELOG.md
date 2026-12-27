@@ -2,6 +2,42 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.4.1 — 2026-12-27
+
+Stabilization and security hardening release (PR #16) addressing all 80 findings
+(`A-01`–`A-80`) from the `v0.4.0` (`fc2e470`) technical audit plus independent
+code-review fixes (`B-01`–`B-07`) and pre-merge stabilization. Maintains full
+backward compatibility with `v0.4.0` (`settings.conf`, `default` layout,
+`schema_version=1` JSON/KV API, transactional `update`/`rollback`), adds no new
+features, and keeps Keenetic NDM Proxy in `experimental` status pending real
+hardware testing.
+
+### Fixed
+
+- **Process lifecycle, locks & PID safety (`A-11`, `A-27`, `A-37`–`A-39`, `A-56`, `A-57`, `A-75`):**
+  - Replaced single-symlink lock gates in `sbin/psiphon-supervisor`, `sbin/psiphon-watchdogd`, and `sbin/psiphon-ndm` with Lamport bakery gates; switched `watchdogd` `LOCK_DIR` creation to atomic staging (`mkdir` -> `pid`/`start` -> `mv`) while failing closed on external incomplete lock directories.
+  - Preserved `client.pid` and `client.pid.start` whenever a child or orphan client survives `SIGTERM`/`SIGKILL`, preventing duplicate client launches on consecutive supervisor starts; closed the `launch_client()` fork-to-PID-publish window via child-side pre-exec PID publication with parent lock verification, and added instance-scoped Linux `/proc` orphan recovery.
+  - Enforced `proc_identity` re-verification before `SIGKILL`, monotonic uptime timers immune to wall-clock jumps, interruptible background sleeps in supervisor cleanup, clean `129`/`130`/`143` signal exits in check helpers and `psiphon-run`, and centralized `lib/proc.sh` synchronization via `tools/sync-proc.sh`.
+- **Fail-closed uninstall & multi-instance isolation (`A-01`, `A-14`, `A-16`, `A-17`, `A-51`, `A-60`, `A-74`):**
+  - Made CLI `psiphon uninstall` and standalone `uninstall.sh` fail closed **before removing any files** (for both normal uninstall and `--keep-config`) if any project process survives `SIGTERM`/`SIGKILL`, preserving binaries, configs, datastores, and PID records and printing surviving PIDs on stderr without false success.
+  - Updated `uninstall --keep-config` (CLI and standalone) to pre-validate paths/symlinks and preserve `settings.conf` and `data/` for `default`, all named `instances/<name>/`, and archived `.saved-instances/<name>/` profiles.
+  - Rejected package-wide `uninstall`/`remove`/`update`/`rollback` from `-i <instance>` context (`exit 2`), enforced atomic `instance create` staging, validated `PSIPHON_INSTANCE` and missing profiles, failed closed on `instance delete` stop errors, and archived `--keep-config` deleted instances outside the active registry.
+- **Update, rollback, download & readiness integrity (`A-02`, `A-06`, `A-08`–`A-10`, `A-30`, `A-33`–`A-36`, `A-48`–`A-50`, `A-70`, `A-73`):**
+  - Enforced `curl -q --proto '=https' --proto-redir '=https'` across installer/CLI downloads, verified `VERSION` (single-line + SHA-256 against `SHA256SUMS` while deferring temp-dir creation until past `already up to date`), rejected duplicate `SHA256SUMS` entries, required executable `opkg` with surfaced stderr, and updated `README.md` to verified download-then-run snippets (no pipe-to-sh).
+  - Isolated transaction recovery, added settings snapshots on reinstall, persisted running-instance lists across updates/rollbacks, deferred settings reads safely, aligned `S99psiphon` autostart/recovery completeness, and added exact kernel socket-inode ownership + offline-safe RFC 1928 SOCKS5 greeting checks in both `install.sh` and `bin/psiphon`.
+- **Configuration safety, ports & datastore isolation (`A-05`, `A-07`, `A-12`, `A-13`, `A-15`, `A-18`, `A-19`, `A-31`, `A-32`, `A-52`):**
+  - Preserved literal backslashes in `set_setting` without `awk -v` expansion, prevented shell globbing on `REGION_POOL`, enforced cross-field validation (`SEEK_GL_RU` vs AI profiles, `--region` clearing stale `REGION_POOL`, `--seek-gl-ru` removing only `RU`), enforced cross-instance and live listener port checks, and fixed named-instance datastore wipe and denied-pool guards.
+- **Watchdog 2.0, service checks, `psiphon-probe` & privacy (`A-20`, `A-21`, `A-26`, `A-28`, `A-29`, `A-40`–`A-47`, `A-54`, `A-55`, `A-58`, `A-59`, `A-61`, `A-71`, `A-72`, `A-79`):**
+  - Serialized `psiphon-watchdogd --once`, enforced disabled/mode guards, gated `STABLE_CHECK_INTERVAL_SEC` freshness expansion strictly to active stable mode, failed closed on daemon state persistence, and added config-hash + generation invalidation for cached service verdicts.
+  - Sanitized proxy environment variables in check helpers, redacted sensitive custom-check secrets/URLs in diagnostic reports, bounded trace probes, enforced Entware `PATH`, forwarded `--stalled-check` to `psiphon-probe`, added curl fallback for YouTube captcha/comments, enforced response-body/redirect limits (2 MiB Gemini cap) and PSL cookie jar in `cmd/psiphon-probe`, and validated Gemini tokens.
+- **Keenetic NDM Proxy (`experimental`, `A-03`, `A-04`, `A-22`–`A-25`, `A-53`, `A-62`, `A-63`):**
+  - Enforced fail-closed `ndmc` running-config scans with bounded timeouts, exact `psiphon-keenetic (<instance>)` slot ownership matching, `--yes` confirmation, serialized setup/remove via Lamport bakery lock, strict `system configuration save` verification, persisted `ndm.interface` markers, live `ndmc` legacy-binding detection during `uninstall` and `instance delete`, and safe bare `psiphon-ndm` default to `status`.
+  - Remains marked `experimental` pending physical Keenetic/Netcraze router verification.
+- **Resources, USB wear & CI reproducibility (`A-64`–`A-70`, `A-76`–`A-78`, `A-80`):**
+  - Summed real `GOMEMLIMIT` budgets, serialized concurrent log rotation, avoided redundant `/opt` JSON rewrites and hardened tmpfs→USB `psiphon.config` publication with `chmod 600` fail-closed + `cmp -s` + `sync`.
+  - Enforced mandatory core and probe `.sha256` verification, strict 11-entry `SHA256SUMS` validation in PR `package` and `release` jobs, isolated `GOCACHE` reproducibility rebuilds, strict `govulncheck` output/exit verification, dead-code removal, and unified `tests/run.sh` wrapper.
+  - Added Netcraze Ultra NC-1812 hardware field-test guide (`docs/hardware-field-test-nc1812.md`, scenarios `T-01`–`T-25`).
+
 ## 0.4.0 — 2026-12-26
 
 Advanced Networking milestone (Stage P2: PR #11, #12, #15, #14). Adds

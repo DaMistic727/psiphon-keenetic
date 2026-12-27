@@ -222,6 +222,41 @@ PSIPHON_ROOT="$S18_ROOT" "$TEST_SHELL_BIN" "$S18_PREFIX/sbin/psiphon-run" \
     >"$S18_ROOT/a66_4.out" 2>"$S18_ROOT/a66_4.err"
 assert_rc "A-66: refuses symlink at psiphon.config" 1 "$?"
 assert_eq "A-66: symlink target untouched" "keep-me" "$(cat "$S18_ROOT/target")"
+
+# A-66 (targeted): failed chmod on staged USB temp file fails closed, preserves existing config, leaves no .tmp
+rm -f "$S18_PREFIX/etc/psiphon/psiphon.config"
+s18_set SOCKS_PORT 10810
+PSIPHON_ROOT="$S18_ROOT" "$TEST_SHELL_BIN" "$S18_PREFIX/sbin/psiphon-run" \
+    >"$S18_ROOT/a66_5.out" 2>"$S18_ROOT/a66_5.err"
+assert_rc "A-66 (targeted) prep: baseline psiphon.config created" 0 "$?"
+cp "$S18_PREFIX/etc/psiphon/psiphon.config" "$S18_ROOT/cfg.orig"
+_ino_orig="$(stat -c '%i' "$S18_PREFIX/etc/psiphon/psiphon.config" 2>/dev/null || stat -f '%i' "$S18_PREFIX/etc/psiphon/psiphon.config")"
+
+# Inject a mock chmod that fails ONLY on .psiphon.config.tmp.*
+_a66_mbin="$S18_ROOT/mbin"
+mkdir -p "$_a66_mbin"
+_real_chmod="$(command -v chmod)"
+cat > "$_a66_mbin/chmod" <<EOF
+#!/bin/sh
+for _a in "\$@"; do
+    case "\$_a" in
+        *.psiphon.config.tmp.*) exit 1 ;;
+    esac
+done
+exec "$_real_chmod" "\$@"
+EOF
+chmod 755 "$_a66_mbin/chmod"
+
+s18_set SOCKS_PORT 10888
+PATH="$_a66_mbin:$PATH" PSIPHON_ROOT="$S18_ROOT" "$TEST_SHELL_BIN" "$S18_PREFIX/sbin/psiphon-run" \
+    >"$S18_ROOT/a66_6.out" 2>"$S18_ROOT/a66_6.err"
+assert_ne "A-66 (targeted): chmod failure on staged config aborts publish" "0" "$?"
+assert_files_equal "A-66 (targeted): existing psiphon.config preserved byte-for-byte on staging error" \
+    "$S18_ROOT/cfg.orig" "$S18_PREFIX/etc/psiphon/psiphon.config"
+_ino_after="$(stat -c '%i' "$S18_PREFIX/etc/psiphon/psiphon.config" 2>/dev/null || stat -f '%i' "$S18_PREFIX/etc/psiphon/psiphon.config")"
+assert_eq "A-66 (targeted): existing psiphon.config inode untouched on staging error" "$_ino_orig" "$_ino_after"
+_leftover_tmp="$(find "$S18_PREFIX/etc/psiphon" -name '.psiphon.config.tmp.*' 2>/dev/null)"
+assert_eq "A-66 (targeted): no .psiphon.config.tmp.* left behind after staging failure" "" "$_leftover_tmp"
 rm -rf "$S18_ROOT"
 
 finish_tests

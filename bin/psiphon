@@ -1239,12 +1239,21 @@ compute_status() {
     case "$_cs_grace_sec" in ''|*[!0-9]*|0*) _cs_grace_sec=90 ;; esac
     _cs_window=$((_cs_check_interval * 2 + _cs_retry_interval))
     [ "$_cs_window" -ge 60 ] 2>/dev/null || _cs_window=120
-    if [ "$STATUS_CORE_STATE" = "OK" ] && [ -n "$STATUS_GENERATION" ] && daemon_live_pid; then
+    _cs_stable_interval=$STABLE_CHECK_INTERVAL_SEC
+    case "$_cs_stable_interval" in ''|*[!0-9]*) _cs_stable_interval=0 ;; esac
+    if [ "$STATUS_CORE_STATE" = "OK" ] && [ -n "$STATUS_GENERATION" ] && \
+       [ "$_cs_stable_interval" -gt "$_cs_check_interval" ] 2>/dev/null && \
+       daemon_live_pid; then
         _cs_ok_gen="$(file_num "$WD_STATE_FILE" ok_gen 0)"
+        _cs_ok_streak="$(file_num "$WD_STATE_FILE" ok_streak 0)"
+        _cs_last_core_rc="$(file_num "$WD_STATE_FILE" last_core_exit 1)"
         _cs_last_dly="$(file_num "$WD_STATE_FILE" last_delay_sec 0)"
         if [ "$_cs_ok_gen" = "$STATUS_GENERATION" ] && \
+           [ "$_cs_ok_streak" -ge 6 ] 2>/dev/null && \
+           [ "$_cs_last_core_rc" -eq 0 ] 2>/dev/null && \
            uint_in_range "$_cs_last_dly" 1 86400 && \
            [ "$_cs_last_dly" -gt "$_cs_check_interval" ]; then
+            [ "$_cs_last_dly" -le "$_cs_stable_interval" ] || _cs_last_dly=$_cs_stable_interval
             _cs_ext=$((_cs_last_dly + _cs_retry_interval))
             [ "$_cs_ext" -le "$_cs_window" ] || _cs_window=$_cs_ext
         fi
@@ -4355,7 +4364,130 @@ cli_backup_valid() {
     return 1
 }
 
+CLI_SV_PID=""
+CLI_SV_ID=""
+CLI_SV_GEN=""
+
+cli_own_client_owns_inode() {
+    _coci_pid=$1
+    _coci_ino=$2
+    [ -n "$_coci_pid" ] && [ -n "$_coci_ino" ] && [ "$_coci_ino" != "0" ] || return 1
+    [ -d "/proc/$_coci_pid/fd" ] && [ -r "/proc/$_coci_pid/fd" ] || return 2
+    for _coci_fd in "/proc/$_coci_pid/fd"/*; do
+        [ -L "$_coci_fd" ] || continue
+        if [ "$(readlink "$_coci_fd" 2>/dev/null || true)" = "socket:[$_coci_ino]" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cli_check_loopback_listener_owned() {
+    _cclo_port=$1
+    _cclo_pid=$2
+    _cclo_hex="$(printf '%04X' "$_cclo_port" 2>/dev/null)" || return 1
+    _cclo_inos=""
+    _cclo_wild=0
+    _cclo_table_read=0
+    if [ -r "$NET_TCP_FILE" ]; then
+        if _cclo_r4="$(awk -v p="$_cclo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000") print "W"
+                    else if (addr == "0100007F" || addr == "7F000001") print ino
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _cclo_table_read=1
+            for _cclo_tok in $_cclo_r4; do
+                if [ "$_cclo_tok" = "W" ]; then
+                    _cclo_wild=1
+                else
+                    _cclo_inos="$_cclo_inos $_cclo_tok"
+                fi
+            done
+        fi
+    fi
+    if [ -r "$NET_TCP6_FILE" ]; then
+        if _cclo_r6="$(awk -v p="$_cclo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000000000000000000000000000" ||
+                        addr == "0000000000000000FFFF000000000000" ||
+                        addr == "00000000000000000000FFFF00000000") print "W"
+                    else if (addr == "0000000000000000FFFF00000100007F" ||
+                             addr == "00000000000000000000FFFF7F000001" ||
+                             addr == "00000000000000000000000001000000" ||
+                             addr == "00000000000000000000000000000001") print ino
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            _cclo_table_read=1
+            for _cclo_tok in $_cclo_r6; do
+                if [ "$_cclo_tok" = "W" ]; then
+                    _cclo_wild=1
+                else
+                    _cclo_inos="$_cclo_inos $_cclo_tok"
+                fi
+            done
+        fi
+    fi
+    [ "$_cclo_wild" = 0 ] || return 1
+    if [ "$_cclo_table_read" != 1 ]; then
+        if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "$_cclo_inos" ] || return 1
+    for _cclo_ino in $_cclo_inos; do
+        _cclo_rc=0
+        cli_own_client_owns_inode "$_cclo_pid" "$_cclo_ino" || _cclo_rc=$?
+        if [ "$_cclo_rc" = 0 ] || [ "$_cclo_rc" = 2 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cli_socks5_greeting_ok() {
+    _csgo_port=$1
+    if [ "${PSIPHON_VERIFY_SOCKS5_HANDSHAKE:-0}" != "1" ]; then
+        if [ "$NET_TCP_FILE" != "/proc/net/tcp" ] || [ "$NET_TCP6_FILE" != "/proc/net/tcp6" ]; then
+            return 0
+        fi
+    fi
+    if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        _csgo_hex=""
+        if command -v timeout >/dev/null 2>&1; then
+            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        else
+            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        fi
+        [ "$_csgo_hex" = "0500" ]
+        return $?
+    fi
+    if [ -r "$CLIENT_LOG" ]; then
+        awk -v port="$_csgo_port" '
+            index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
+            index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 && index($0, "\"port\":" port) > 0 { ok = 1; next }
+            END { exit(ok ? 0 : 1) }
+        ' "$CLIENT_LOG" 2>/dev/null
+        return $?
+    fi
+    return 0
+}
+
 cli_service_viable() {
+    CLI_SV_PID=""
+    CLI_SV_ID=""
+    CLI_SV_GEN=""
     pid_record_read "$SUP_PID_FILE" || return 1
     _csv_sup=$REC_PID
     cmd_matches_name "$_csv_sup" "psiphon-supervisor" || return 1
@@ -4365,17 +4497,21 @@ cli_service_viable() {
     [ -r "$STATE_FILE" ] || return 1
     [ "$(state_value state)" = "running" ] || return 1
     [ -z "$(state_value last_exit)" ] || return 1
+    _csv_id="$(proc_identity "$_csv_cli" 2>/dev/null || true)"
+    [ -n "$_csv_id" ] || return 1
+    _csv_gen=""
+    if [ -r "$GEN_FILE" ]; then
+        _csv_gen="$(tr -d ' \t\r\n' < "$GEN_FILE" 2>/dev/null || true)"
+    fi
+    [ -n "$_csv_gen" ] || return 1
     load_settings 2>/dev/null || true
-    doctor_port_state "${SOCKS_PORT:-10810}"
-    case "$DOC_LISTEN_STATE" in
-        loopback) ;;
-        unknown)
-            if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
-                return 1
-            fi
-            ;;
-        *) return 1 ;;
-    esac
+    cli_check_loopback_listener_owned "${SOCKS_PORT:-10810}" "$_csv_cli" || return 1
+    if [ "${HTTP_ENABLED:-0}" = "1" ] && valid_port "${HTTP_PORT:-}"; then
+        cli_check_loopback_listener_owned "$HTTP_PORT" "$_csv_cli" || return 1
+    fi
+    CLI_SV_PID="$_csv_cli"
+    CLI_SV_ID="$_csv_id"
+    CLI_SV_GEN="$_csv_gen"
     return 0
 }
 
@@ -4384,17 +4520,41 @@ cli_start_and_verify() {
     if ! PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
         return 1
     fi
-    sleep 1 &
-    wait $! 2>/dev/null || true
     _csav_i=0
-    while [ "$_csav_i" -lt 5 ]; do
-        if cli_service_viable; then
-            return 0
-        fi
+    _csav_ok=0
+    _csav_pid=""
+    _csav_id=""
+    _csav_gen=""
+    while [ "$_csav_i" -lt 8 ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
         _csav_i=$((_csav_i + 1))
-        if [ "$_csav_i" -lt 5 ]; then
-            sleep 1 &
-            wait $! 2>/dev/null || true
+        if cli_service_viable; then
+            if [ "$_csav_ok" -eq 0 ]; then
+                _csav_pid="$CLI_SV_PID"
+                _csav_id="$CLI_SV_ID"
+                _csav_gen="$CLI_SV_GEN"
+                _csav_ok=1
+            elif [ "$CLI_SV_PID" = "$_csav_pid" ] && [ "$CLI_SV_ID" = "$_csav_id" ] && [ "$CLI_SV_GEN" = "$_csav_gen" ]; then
+                _csav_ok=$((_csav_ok + 1))
+            else
+                _csav_pid="$CLI_SV_PID"
+                _csav_id="$CLI_SV_ID"
+                _csav_gen="$CLI_SV_GEN"
+                _csav_ok=1
+            fi
+            if [ "$_csav_ok" -ge 3 ]; then
+                if cli_socks5_greeting_ok "${SOCKS_PORT:-10810}" && cli_service_viable && \
+                   [ "$CLI_SV_PID" = "$_csav_pid" ] && [ "$CLI_SV_ID" = "$_csav_id" ] && [ "$CLI_SV_GEN" = "$_csav_gen" ]; then
+                    return 0
+                fi
+                _csav_ok=0
+            fi
+        else
+            _csav_ok=0
+            _csav_pid=""
+            _csav_id=""
+            _csav_gen=""
         fi
     done
     return 1

@@ -367,7 +367,7 @@ if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] && cmp -s "$TMP_CFG" "$CONFIG" 2>/dev/
         esac
     fi
     if [ "$_cfg_mode" != "600" ]; then
-        chmod 600 "$CONFIG" 2>/dev/null || true
+        chmod 600 "$CONFIG" 2>/dev/null || die "cannot enforce mode 600 on $CONFIG"
     fi
 fi
 if [ "$_need_publish" = 1 ]; then
@@ -379,10 +379,19 @@ if [ "$_need_publish" = 1 ]; then
     mkdir -p "$_cfg_dir" || die "cannot create config directory: $_cfg_dir"
     PUBLISH_TMP="$(mktemp "${_cfg_dir}/.psiphon.config.tmp.XXXXXX" 2>/dev/null)" || \
         die "cannot create temp config under $_cfg_dir"
+    [ -f "$PUBLISH_TMP" ] && [ ! -L "$PUBLISH_TMP" ] || \
+        die "unexpected staged config path: $PUBLISH_TMP"
     cp "$TMP_CFG" "$PUBLISH_TMP" || die "cannot stage rendered config: $PUBLISH_TMP"
-    chmod 600 "$PUBLISH_TMP" 2>/dev/null || true
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$TMP_CFG" "$PUBLISH_TMP" || die "staged config verification failed: $PUBLISH_TMP"
+    else
+        [ -s "$PUBLISH_TMP" ] || die "staged config is empty: $PUBLISH_TMP"
+    fi
+    chmod 600 "$PUBLISH_TMP" 2>/dev/null || die "cannot set mode 600 on staged config: $PUBLISH_TMP"
+    sync 2>/dev/null || true
     mv -f "$PUBLISH_TMP" "$CONFIG" || die "cannot install rendered config: $CONFIG"
     PUBLISH_TMP=""
+    sync 2>/dev/null || true
 fi
 cleanup_render
 trap - 0 HUP INT TERM

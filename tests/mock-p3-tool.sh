@@ -69,6 +69,13 @@ case "$TOOL" in
         exit 0
         ;;
     od)
+        case " $* " in
+            *" -j5 "*) ;;
+            *)
+                _od_real=${P3_REAL_OD:-/usr/bin/od}
+                exec "$_od_real" "$@"
+                ;;
+        esac
         log_call "args=$*"
         if [ "$(conf_get od_fail 0)" = "1" ]; then
             exit 1

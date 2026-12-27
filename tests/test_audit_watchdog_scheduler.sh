@@ -244,6 +244,7 @@ EOF
 cat > "$S12_STATE/watchdogd.state" <<EOF
 ok_streak=6
 ok_gen=5
+last_core_exit=0
 last_delay_sec=1800
 next_run=$((_now + 800))
 updated=$((_now - 1000))
@@ -258,6 +259,64 @@ assert_eq "A-29: state is CONNECTED (not UNKNOWN) during 1800s stable interval" 
 PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --strict \
     >"$S12_ROOT/a29_st.out" 2>"$S12_ROOT/a29_st.err"
 assert_rc "A-29: status --strict exits 0 during 1800s stable interval" 0 "$?"
+
+# Negative A-29 cases: stable mode INACTIVE must NOT widen freshness window!
+# Case 1: STABLE_CHECK_INTERVAL_SEC=0 (disabled), stale last_delay_sec=1800 in watchdogd.state
+s12_set STABLE_CHECK_INTERVAL_SEC 0
+PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --kv \
+    >"$S12_ROOT/a29_off_kv.out" 2>"$S12_ROOT/a29_off_kv.err"
+assert_eq "A-29 (inactive): STABLE_CHECK_INTERVAL_SEC=0 treats 1000s-old check as UNKNOWN" \
+    "UNKNOWN" "$(kv_get "$S12_ROOT/a29_off_kv.out" state)"
+PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --strict \
+    >"$S12_ROOT/a29_off_st.out" 2>"$S12_ROOT/a29_off_st.err"
+assert_ne "A-29 (inactive): status --strict fails when STABLE_CHECK_INTERVAL_SEC=0" "0" "$?"
+
+# Case 2: STABLE_CHECK_INTERVAL_SEC=1800, but ok_streak=3 (< 6, stable mode not active yet)
+s12_set STABLE_CHECK_INTERVAL_SEC 1800
+cat > "$S12_STATE/watchdogd.state" <<EOF
+ok_streak=3
+ok_gen=5
+last_core_exit=0
+last_delay_sec=1800
+next_run=$((_now + 800))
+updated=$((_now - 1000))
+EOF
+PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --kv \
+    >"$S12_ROOT/a29_low_kv.out" 2>"$S12_ROOT/a29_low_kv.err"
+assert_eq "A-29 (inactive): ok_streak=3 (<6) treats 1000s-old check as UNKNOWN" \
+    "UNKNOWN" "$(kv_get "$S12_ROOT/a29_low_kv.out" state)"
+
+# Case 3: STABLE_CHECK_INTERVAL_SEC=1800, ok_streak=6, but last_core_exit=1 (not OK)
+cat > "$S12_STATE/watchdogd.state" <<EOF
+ok_streak=6
+ok_gen=5
+last_core_exit=1
+last_delay_sec=1800
+next_run=$((_now + 800))
+updated=$((_now - 1000))
+EOF
+PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --kv \
+    >"$S12_ROOT/a29_err_kv.out" 2>"$S12_ROOT/a29_err_kv.err"
+assert_eq "A-29 (inactive): last_core_exit=1 treats 1000s-old check as UNKNOWN" \
+    "UNKNOWN" "$(kv_get "$S12_ROOT/a29_err_kv.out" state)"
+
+# Case 4: STABLE_CHECK_INTERVAL_SEC lowered to 900 (< 1000s age, window 900+60=960s)
+s12_set STABLE_CHECK_INTERVAL_SEC 900
+cat > "$S12_STATE/watchdogd.state" <<EOF
+ok_streak=6
+ok_gen=5
+last_core_exit=0
+last_delay_sec=1800
+next_run=$((_now + 800))
+updated=$((_now - 1000))
+EOF
+PSIPHON_ROOT="$S12_ROOT" "$TEST_SHELL_BIN" "$S12_PREFIX/bin/psiphon" status --kv \
+    >"$S12_ROOT/a29_cap_kv.out" 2>"$S12_ROOT/a29_cap_kv.err"
+assert_eq "A-29 (cap): lowered STABLE_CHECK_INTERVAL_SEC=900 caps window so 1000s-old check is UNKNOWN" \
+    "UNKNOWN" "$(kv_get "$S12_ROOT/a29_cap_kv.out" state)"
+
+# Restore active stable mode (STABLE_CHECK_INTERVAL_SEC=1800) for subsequent checks
+s12_set STABLE_CHECK_INTERVAL_SEC 1800
 
 # Wrong ok_gen (4 != 5) must NOT extend window -> UNKNOWN
 sed 's/^ok_gen=5$/ok_gen=4/' "$S12_STATE/watchdogd.state" > "$S12_STATE/watchdogd.state.tmp"

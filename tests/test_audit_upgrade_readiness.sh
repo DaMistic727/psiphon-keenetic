@@ -240,5 +240,185 @@ PSIPHON_FAKE_NO_LISTEN=1 p3_run_install --update --version 0.4.1
 assert_ne "A-36: update fails when new core stays alive without binding SOCKS port" "0" "$WD_RC"
 assert_eq "A-36: current rolled back to 0.4.0 after non-listening core" "0.4.0" "$(cat "$P3_CURRENT_FILE")"
 
+# ---------------------------------------------------------------------------
+# A-36 (targeted): SOCKS5 protocol readiness & foreign-listener rejection
+# ---------------------------------------------------------------------------
+printf '\n--- A-36 (targeted): real SOCKS5 greeting readiness & rollback ownership ---\n'
+if command -v nc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    _a36_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    a36_make_core_release() {
+        _a36_ver=$1
+        _a36_mode=$2
+        p3_make_release "$_a36_ver" working
+        _a36_ar="$P3_RELEASE_DIR/v${_a36_ver}/psiphon-keenetic-${_a36_ver}-aarch64.tar.gz"
+        _a36_td=$(mktemp -d "${TMPDIR:-/tmp}/a36r.XXXXXX")
+        tar -xzf "$_a36_ar" -C "$_a36_td"
+        _a36_core="$_a36_td/psiphon-keenetic-${_a36_ver}-aarch64/sbin/psiphon-tunnel-core"
+        cat > "$_a36_core" <<EOF
+#!/bin/sh
+_mode="$_a36_mode"
+_port="$_a36_port"
+_bound_ino=""
+_srv_pid=""
+if [ "\${1:-}" = "--a36-bound" ] && [ "\$#" -ge 3 ]; then
+    _bound_ino=\$2
+    _srv_pid=\$3
+    shift 3
+fi
+if [ -z "\$_bound_ino" ]; then
+    exec python3 -c '
+import os, socket, sys, threading, time
+script, mode, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+orig_args = sys.argv[4:]
+tcp_file = os.environ.get("PSIPHON_NET_TCP_FILE", "")
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+fd = s.fileno()
+os.set_inheritable(fd, True)
+ino = os.fstat(fd).st_ino or (os.getpid() * 1000 + 7)
+ppid = os.getpid()
+child = os.fork()
+if child == 0:
+    os.setsid()
+    s.settimeout(0.5)
+    while True:
+        try:
+            os.kill(ppid, 0)
+        except OSError:
+            break
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        except Exception:
+            break
+        def handle(conn):
+            try:
+                if mode == "socks5":
+                    d = conn.recv(3)
+                    if d == b"\x05\x01\x00":
+                        conn.sendall(b"\x05\x00")
+                    time.sleep(2)
+                elif mode == "http":
+                    conn.recv(3)
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                else:
+                    time.sleep(5)
+            except Exception:
+                pass
+            finally:
+                try: conn.close()
+                except Exception: pass
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+    os._exit(0)
+if tcp_file and tcp_file != "/proc/net/tcp":
+    if not os.path.exists(tcp_file):
+        with open(tcp_file, "w") as f:
+            f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+    with open(tcp_file, "a") as f:
+        f.write(f"  99: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {ino}\n")
+os.execv("/bin/sh", ["/bin/sh", script, "--a36-bound", str(ino), str(child)] + orig_args)
+' "\$0" "\$_mode" "\$_port" "\$@"
+fi
+_sleep_pid=""
+cleanup_srv() {
+    [ -n "\$_sleep_pid" ] && kill "\$_sleep_pid" 2>/dev/null || true
+    [ -n "\$_srv_pid" ] && kill -KILL "\$_srv_pid" 2>/dev/null || true
+    if [ -n "\$_bound_ino" ] && [ -n "\${PSIPHON_NET_TCP_FILE:-}" ] && [ "\$PSIPHON_NET_TCP_FILE" != "/proc/net/tcp" ] && [ -f "\$PSIPHON_NET_TCP_FILE" ]; then
+        awk -v ino="\$_bound_ino" '\$10 != ino { print }' "\$PSIPHON_NET_TCP_FILE" > "\$PSIPHON_NET_TCP_FILE.tmp.\$\$" 2>/dev/null && mv -f "\$PSIPHON_NET_TCP_FILE.tmp.\$\$" "\$PSIPHON_NET_TCP_FILE" 2>/dev/null || true
+    fi
+    exit 0
+}
+trap 'cleanup_srv' TERM INT
+while :; do
+    sleep 10 &
+    _sleep_pid=\$!
+    wait "\$_sleep_pid" 2>/dev/null || true
+done
+EOF
+        chmod 755 "$_a36_core"
+        COPYFILE_DISABLE=1 tar -czf "$_a36_ar" -C "$_a36_td" "psiphon-keenetic-${_a36_ver}-aarch64"
+        rm -rf "$_a36_td"
+        _a36_h=$(p3_sha256_file "$_a36_ar")
+        awk -v h="$_a36_h" -v n="psiphon-keenetic-${_a36_ver}-aarch64.tar.gz" '
+            $2 == n { print h "  " n; next } { print }
+        ' "$P3_RELEASE_DIR/v${_a36_ver}/SHA256SUMS" > "$P3_RELEASE_DIR/v${_a36_ver}/SHA256SUMS.tmp"
+        mv -f "$P3_RELEASE_DIR/v${_a36_ver}/SHA256SUMS.tmp" "$P3_RELEASE_DIR/v${_a36_ver}/SHA256SUMS"
+    }
+
+    p3_root_new
+    a36_make_core_release 0.4.0 socks5
+    a36_make_core_release 0.4.1 http
+    a36_make_core_release 0.4.2 hang
+    a36_make_core_release 0.4.3 socks5
+    p3_set_latest 0.4.3
+
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 p3_run_install --version 0.4.0 --socks-port "$_a36_port" --no-watchdog
+    assert_rc "A-36 (targeted): real SOCKS5 core 0.4.0 installs cleanly" 0 "$WD_RC"
+    assert_eq "A-36 (targeted): current is 0.4.0" "0.4.0" "$(cat "$P3_CURRENT_FILE")"
+
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 p3_run_install --update --version 0.4.1
+    assert_ne "A-36 (targeted): update rejects non-SOCKS5 HTTP listener on SOCKS port" "0" "$WD_RC"
+    assert_eq "A-36 (targeted): rolled back to 0.4.0 after non-SOCKS5 listener" "0.4.0" "$(cat "$P3_CURRENT_FILE")"
+
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 p3_run_install --update --version 0.4.2
+    assert_ne "A-36 (targeted): update rejects hung TCP listener on SOCKS port" "0" "$WD_RC"
+    assert_eq "A-36 (targeted): rolled back to 0.4.0 after hung listener" "0.4.0" "$(cat "$P3_CURRENT_FILE")"
+
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 p3_run_install --update --version 0.4.3
+    assert_rc "A-36 (targeted): update succeeds with real SOCKS5 responder 0.4.3" 0 "$WD_RC"
+    assert_eq "A-36 (targeted): current advanced to 0.4.3" "0.4.3" "$(cat "$P3_CURRENT_FILE")"
+    p3_stop_service
+elif command -v nc >/dev/null 2>&1 && nc --help 2>&1 | grep -q BusyBox; then
+    # Direct BusyBox nc SOCKS5 greeting unit verification when python3 is unavailable
+    _a36_fn="$(mktemp "${TMPDIR:-/tmp}/a36fn.XXXXXX")"
+    awk '/^socks5_greeting_ok\(\)/,/^}/ { print }' "$REPO_DIR/install.sh" > "$_a36_fn"
+    (printf '\005\000'; sleep 1) | nc -l -p 18942 >/dev/null 2>&1 &
+    _ncp=$!
+    sleep 1
+    # shellcheck disable=SC2016  # $1 expands inside subshell
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18942' sh "$_a36_fn"
+    assert_rc "A-36 (BusyBox nc): socks5_greeting_ok accepts 0500 reply" 0 "$?"
+    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
+
+    (printf 'HTTP/1.1 400\r\n'; sleep 1) | nc -l -p 18943 >/dev/null 2>&1 &
+    _ncp=$!
+    sleep 1
+    # shellcheck disable=SC2016  # $1 expands inside subshell
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18943' sh "$_a36_fn"
+    assert_ne "A-36 (BusyBox nc): socks5_greeting_ok rejects HTTP reply" "0" "$?"
+    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
+
+    sleep 5 | nc -l -p 18944 >/dev/null 2>&1 &
+    _ncp=$!
+    sleep 1
+    # shellcheck disable=SC2016  # $1 expands inside subshell
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18944' sh "$_a36_fn"
+    assert_ne "A-36 (BusyBox nc): socks5_greeting_ok rejects hung TCP listener" "0" "$?"
+    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
+    rm -f "$_a36_fn"
+fi
+
+# Rollback viability check (bin/psiphon cli_service_viable) rejects foreign loopback listener on Linux
+if [ -d /proc/self/fd ]; then
+    p3_root_new
+    p3_make_release 0.4.0 working
+    p3_run_install --version 0.4.0 --no-watchdog
+    assert_rc "A-36 (rollback) prep: install 0.4.0 exits 0" 0 "$WD_RC"
+    # Replace net_tcp with ONLY a foreign loopback inode (999888777) NOT owned by client.pid!
+    printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' > "$PSIPHON_NET_TCP_FILE"
+    printf '  99: 0100007F:2A3A 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999888777\n' >> "$PSIPHON_NET_TCP_FILE"
+    _a36_bfn="$(mktemp "${TMPDIR:-/tmp}/a36bfn.XXXXXX")"
+    awk '/^case "\$\{1:-status\}" in/ { exit } { print }' "$P3_PREFIX/bin/psiphon" > "$_a36_bfn"
+    # shellcheck disable=SC2016  # $1 expands inside subshell
+    PSIPHON_ROOT="$ROOT" PSIPHON_NET_TCP_FILE="$PSIPHON_NET_TCP_FILE" PSIPHON_NET_TCP6_FILE="$PSIPHON_NET_TCP6_FILE" \
+        "$TEST_SHELL_BIN" -c '. "$1"; cli_apply_instance_paths default; cli_service_viable' sh "$_a36_bfn"
+    assert_ne "A-36 (rollback): cli_service_viable rejects foreign-owned loopback listener" "0" "$?"
+    rm -f "$_a36_bfn"
+    p3_stop_service
+fi
+
 p3_stop_service
 finish_tests

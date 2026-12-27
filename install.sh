@@ -4508,6 +4508,7 @@ check_loopback_listener_owned() {
     _cllo_pid=$2
     _cllo_hex="$(printf '%04X' "$_cllo_port" 2>/dev/null)" || return 1
     _cllo_inos=""
+    _cllo_wild=0
     _cllo_table_read=0
     if [ -r "$NET_TCP_FILE" ]; then
         if _cllo_r4="$(awk -v p="$_cllo_hex" '
@@ -4515,14 +4516,20 @@ check_loopback_listener_owned() {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
                     addr = toupper(a[1])
-                    if (addr == "0100007F" || addr == "7F000001") {
-                        print ($10 ~ /^[0-9]+$/) ? $10 : "0"
-                    }
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000") print "W"
+                    else if (addr == "0100007F" || addr == "7F000001") print ino
                 }
             }
         ' "$NET_TCP_FILE" 2>/dev/null)"; then
             _cllo_table_read=1
-            [ -n "$_cllo_r4" ] && _cllo_inos="$_cllo_r4"
+            for _cllo_tok in $_cllo_r4; do
+                if [ "$_cllo_tok" = "W" ]; then
+                    _cllo_wild=1
+                else
+                    _cllo_inos="$_cllo_inos $_cllo_tok"
+                fi
+            done
         fi
     fi
     if [ -r "$NET_TCP6_FILE" ]; then
@@ -4531,19 +4538,28 @@ check_loopback_listener_owned() {
                 split($2, a, ":")
                 if (toupper(a[2]) == p && toupper($4) == "0A") {
                     addr = toupper(a[1])
-                    if (addr == "0000000000000000FFFF00000100007F" ||
-                        addr == "00000000000000000000FFFF7F000001" ||
-                        addr == "00000000000000000000000001000000" ||
-                        addr == "00000000000000000000000000000001") {
-                        print ($10 ~ /^[0-9]+$/) ? $10 : "0"
-                    }
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000000000000000000000000000" ||
+                        addr == "0000000000000000FFFF000000000000" ||
+                        addr == "00000000000000000000FFFF00000000") print "W"
+                    else if (addr == "0000000000000000FFFF00000100007F" ||
+                             addr == "00000000000000000000FFFF7F000001" ||
+                             addr == "00000000000000000000000001000000" ||
+                             addr == "00000000000000000000000000000001") print ino
                 }
             }
         ' "$NET_TCP6_FILE" 2>/dev/null)"; then
             _cllo_table_read=1
-            [ -n "$_cllo_r6" ] && _cllo_inos="$_cllo_inos $_cllo_r6"
+            for _cllo_tok in $_cllo_r6; do
+                if [ "$_cllo_tok" = "W" ]; then
+                    _cllo_wild=1
+                else
+                    _cllo_inos="$_cllo_inos $_cllo_tok"
+                fi
+            done
         fi
     fi
+    [ "$_cllo_wild" = 0 ] || return 1
     if [ "$_cllo_table_read" != 1 ]; then
         if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
             return 1
@@ -4559,6 +4575,43 @@ check_loopback_listener_owned() {
         fi
     done
     return 1
+}
+
+# Offline-safe local RFC 1928 SOCKS5 method negotiation check (\x05\x01\x00 ->
+# \x05\x00) on 127.0.0.1:<port>. Never issues CONNECT so it works with WAN down.
+# Skipped only on synthetic mock TCP tables unless PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1.
+socks5_greeting_ok() {
+    _sgo_inst=$1
+    _sgo_port=$2
+    if [ "${PSIPHON_VERIFY_SOCKS5_HANDSHAKE:-0}" != "1" ]; then
+        if [ "$NET_TCP_FILE" != "/proc/net/tcp" ] || [ "$NET_TCP6_FILE" != "/proc/net/tcp6" ]; then
+            return 0
+        fi
+    fi
+    if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        _sgo_hex=""
+        if command -v timeout >/dev/null 2>&1; then
+            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        else
+            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        fi
+        [ "$_sgo_hex" = "0500" ]
+        return $?
+    fi
+    if [ "$_sgo_inst" = "default" ]; then
+        _sgo_log="$TMPBASE/psiphon/log/client.log"
+    else
+        _sgo_log="$TMPBASE/psiphon/instances/$_sgo_inst/log/client.log"
+    fi
+    if [ -r "$_sgo_log" ]; then
+        awk -v port="$_sgo_port" '
+            index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
+            index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 && index($0, "\"port\":" port) > 0 { ok = 1; next }
+            END { exit(ok ? 0 : 1) }
+        ' "$_sgo_log" 2>/dev/null
+        return $?
+    fi
+    return 0
 }
 
 read_instance_ports() {
@@ -4664,7 +4717,12 @@ verify_service_instance() {
                 _vs_ok=1
             fi
             if [ "$_vs_ok" -ge 3 ]; then
-                return 0
+                if socks5_greeting_ok "$_vsi_inst" "$RIP_SOCKS" && \
+                   service_viable_for_instance "$_vsi_inst" "$RIP_SOCKS" "$RIP_HTTP_ENABLED" "$RIP_HTTP_PORT" && \
+                   [ "$SV_CLI_PID" = "$_vs_pid" ] && [ "$SV_CLI_ID" = "$_vs_id" ] && [ "$SV_GEN" = "$_vs_gen" ]; then
+                    return 0
+                fi
+                _vs_ok=0
             fi
         else
             _vs_ok=0

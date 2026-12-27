@@ -204,4 +204,36 @@ assert_file_contains "v0.2.1 release notes thank reporter" \
 assert_file_contains "SECURITY documents reporting process" "$REPO_DIR/SECURITY.md" \
     "Report"
 
+printf '\n--- audit CI integrity & reproducibility invariants (A-67..A-70, A-77) ---\n'
+assert_file_contains "A-67: package job requires non-empty binary and .sha256 for core and probe" \
+    "$WF" 'for component in psiphon-tunnel-core psiphon-probe; do'
+assert_file_contains "A-67: package job byte-compares sha256sum output against .sha256" \
+    "$WF" 'cmp -s "$actual_sum" "${asset}.sha256"'
+assert_file_not_contains "A-67: no optional if [ -f ... .sha256 ] skip" \
+    "$WF" 'if [ -f "binaries/psiphon-tunnel-core-linux-${arch}.sha256" ]'
+assert_file_contains "A-68: core reproducibility rebuild uses isolated GOCACHE and -a" \
+    "$WF" 'GOCACHE="$repro_cache" go build -a -mod=vendor'
+assert_file_contains "A-68: probe reproducibility rebuild uses isolated GOCACHE and -a" \
+    "$WF" 'GOCACHE="$repro_cache" go build -a "$@" -o "$repro"'
+assert_file_contains "A-69: govulncheck rc=0 without confirmation exits 1" \
+    "$WF" "govulncheck exited 0 without 'No vulnerabilities found' confirmation"
+assert_file_contains "A-69: probe govulncheck rc=0 without confirmation exits 1" \
+    "$WF" "govulncheck (psiphon-probe) exited 0 without 'No vulnerabilities found' confirmation"
+assert_file_contains "A-70: SHA256SUMS includes VERSION" \
+    "$WF" "install.sh uninstall.sh VERSION > SHA256SUMS"
+assert_file_contains "A-70: package job checks lib/proc.sh in core archives" \
+    "$WF" "lib/proc.sh"
+assert_file_contains "A-70: package job validates psiphon-probe archive entries" \
+    "$WF" 'for prel in psiphon-probe LICENSE VERSION; do'
+assert_file_contains "A-70: package job enforces exact 11-entry SHA256SUMS completeness" \
+    "$WF" 'package SHA256SUMS must list'
+assert_file_contains "A-70: release verification checks exact count == 1 for all 11 assets" \
+    "$WF" 'SHA256SUMS must list ${f} exactly once'
+assert_file_contains "A-70: release verification requires 11 lines in SHA256SUMS" \
+    "$WF" 'expected 11'
+assert_file_contains "A-77: upstream_tag workflow_dispatch description reflects pinned commit" \
+    "$WF" 'empty = pinned default, matching pinned commit required'
+assert_file_not_contains "A-77: upstream_tag description does not claim latest upstream release" \
+    "$WF" 'empty = latest upstream release'
+
 finish_tests

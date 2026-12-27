@@ -126,12 +126,6 @@ init_autostart_enabled() {
     printf '%s' "$_iae_val"
 }
 
-if [ "${1:-}" = "start" ] && [ "${PSIPHON_MANUAL_START:-0}" != "1" ] && [ "${0##*/}" = "rc.unslung" ]; then
-    if [ "$(init_autostart_enabled)" = "0" ]; then
-        return 0 2>/dev/null || exit 0
-    fi
-fi
-
 read_pid() {
     _rp=""
     [ -r "$1" ] || return 1
@@ -168,31 +162,6 @@ pid_alive() {
     return 0
 }
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_token_file() {
     _rtf_val=""
     [ -r "$1" ] || return 1
@@ -223,6 +192,43 @@ pid_record_read() {
     return 0
 }
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -287,6 +293,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 cmd_matches_any_project() {
     _cmap_pid=$1
@@ -898,6 +905,20 @@ function is_shell(t) {
 
 collect_other_instance_pids() {
     _coi_pids=""
+    _coi_add_link_pid() {
+        _calp_path=$1
+        if [ -L "$_calp_path" ]; then
+            _calp_val="$(readlink "$_calp_path" 2>/dev/null || true)"
+            _calp_pid=${_calp_val%%|*}
+            _calp_pid=${_calp_pid%%:*}
+            case "$_calp_pid" in
+                ''|*[!0-9]*) ;;
+                *) _coi_pids="$_coi_pids $_calp_pid" ;;
+            esac
+        elif [ -d "$_calp_path" ] && read_pid "$_calp_path/pid"; then
+            _coi_pids="$_coi_pids $_rp"
+        fi
+    }
     if [ "$INSTANCE" != "default" ]; then
         for _coi_pf in "$ROOT/tmp/psiphon/run/supervisor.pid" \
                        "$ROOT/tmp/psiphon/run/client.pid" \
@@ -906,6 +927,12 @@ collect_other_instance_pids() {
                 _coi_pids="$_coi_pids $REC_PID"
             fi
         done
+        if read_pid "$ROOT/tmp/psiphon/run/watchdog.lock/pid"; then
+            _coi_pids="$_coi_pids $_rp"
+        fi
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/watchdog.check.lock"
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/watchdog.lock.arbiter"
+        _coi_add_link_pid "$ROOT/tmp/psiphon/run/supervisor.lock"
     fi
     if [ -d "$ROOT/tmp/psiphon/instances" ]; then
         for _coi_dir in "$ROOT/tmp/psiphon/instances"/*; do
@@ -919,9 +946,107 @@ collect_other_instance_pids() {
                     _coi_pids="$_coi_pids $REC_PID"
                 fi
             done
+            if read_pid "$_coi_dir/run/watchdog.lock/pid"; then
+                _coi_pids="$_coi_pids $_rp"
+            fi
+            _coi_add_link_pid "$_coi_dir/run/watchdog.check.lock"
+            _coi_add_link_pid "$_coi_dir/run/watchdog.lock.arbiter"
+            _coi_add_link_pid "$_coi_dir/run/supervisor.lock"
         done
     fi
     printf '%s\n' "$_coi_pids"
+}
+
+pid_belongs_to_instance() {
+    _pbi_pid=$1
+    case "$_pbi_pid" in ''|*[!0-9]*) return 1 ;; esac
+
+    # 1. Check explicit -config path in argv (exact match for psiphon-tunnel-core).
+    if [ -r "/proc/$_pbi_pid/cmdline" ]; then
+        _pbi_rc=0
+        tr '\0' '\n' < "/proc/$_pbi_pid/cmdline" 2>/dev/null | awk \
+            -v cfg="$CONFIG_FILE" -v p="$PREFIX" -v rp="$REAL_PREFIX" -v inst="$INSTANCE" '
+            prev == "-config" {
+                c = $0
+                if (c == cfg) exit 0
+                if (c == p "/etc/psiphon/psiphon.config" || c == rp "/etc/psiphon/psiphon.config") {
+                    exit (inst == "default" ? 0 : 1)
+                }
+                if (c == p "/etc/psiphon/instances/" inst "/psiphon.config" || c == rp "/etc/psiphon/instances/" inst "/psiphon.config") {
+                    exit 0
+                }
+                if (index(c, p "/etc/psiphon/instances/") == 1 || index(c, rp "/etc/psiphon/instances/") == 1) {
+                    exit 1
+                }
+                exit 2
+            }
+            { prev = $0 }
+            END { exit 2 }
+        ' >/dev/null 2>&1 || _pbi_rc=$?
+        [ "$_pbi_rc" -eq 0 ] && return 0
+        [ "$_pbi_rc" -eq 1 ] && return 1
+    else
+        _pbi_cfg="$(ps -p "$_pbi_pid" -o args= 2>/dev/null | awk '
+            { for (i = 1; i < NF; i++) if ($i == "-config") { print $(i + 1); exit } }
+        ')"
+        if [ -n "$_pbi_cfg" ]; then
+            case "$_pbi_cfg" in
+                "$CONFIG_FILE") return 0 ;;
+                "$REAL_PREFIX/etc/psiphon/psiphon.config"|"$PREFIX/etc/psiphon/psiphon.config")
+                    [ "$INSTANCE" = "default" ] && return 0
+                    return 1
+                    ;;
+                "$PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config"|"$REAL_PREFIX/etc/psiphon/instances/$INSTANCE/psiphon.config")
+                    return 0
+                    ;;
+                "$PREFIX/etc/psiphon/instances/"*/psiphon.config|"$REAL_PREFIX/etc/psiphon/instances/"*/psiphon.config)
+                    return 1
+                    ;;
+            esac
+        fi
+    fi
+
+    # 2. On Linux/Entware (/proc/<pid>/environ), check PSIPHON_INSTANCE directly.
+    if [ -r "/proc/$_pbi_pid/environ" ]; then
+        _pbi_env_inst="$(tr '\0' '\n' < "/proc/$_pbi_pid/environ" 2>/dev/null | sed -n 's/^PSIPHON_INSTANCE=//p' | head -n 1)"
+        if [ -n "$_pbi_env_inst" ]; then
+            [ "$_pbi_env_inst" = "$INSTANCE" ] && return 0
+            return 1
+        fi
+        [ "$INSTANCE" = "default" ] && return 0
+        return 1
+    fi
+
+    # 3. Fallback without /proc/<pid>/environ (e.g. macOS): match explicit
+    # per-instance lock/PID records first, and never blindly kill an
+    # unidentifiable project process during single-instance operations when
+    # named instances exist.
+    if [ -L "$RUN_DIR/watchdog.check.lock" ]; then
+        _pbi_wl="$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
+        [ "${_pbi_wl%%|*}" = "$_pbi_pid" ] && return 0
+    elif [ -d "$RUN_DIR/watchdog.check.lock" ] && read_pid "$RUN_DIR/watchdog.check.lock/pid"; then
+        [ "$_rp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ -L "$RUN_DIR/supervisor.lock" ]; then
+        _pbi_sl="$(readlink "$RUN_DIR/supervisor.lock" 2>/dev/null || true)"
+        _pbi_sp=${_pbi_sl%%|*}
+        _pbi_sp=${_pbi_sp%%:*}
+        [ "$_pbi_sp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ -L "$RUN_DIR/watchdog.lock.arbiter" ]; then
+        _pbi_wa="$(readlink "$RUN_DIR/watchdog.lock.arbiter" 2>/dev/null || true)"
+        _pbi_wp=${_pbi_wa%%|*}
+        _pbi_wp=${_pbi_wp%%:*}
+        [ "$_pbi_wp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ "$INIT_ALL_INSTANCES" != "1" ]; then
+        if [ "$INSTANCE" != "default" ] || [ -d "$PREFIX/etc/psiphon/instances" ]; then
+            return 1
+        fi
+    fi
+
+    [ "$INSTANCE" = "default" ] && return 0
+    return 1
 }
 
 stop_orphans() {
@@ -934,6 +1059,7 @@ stop_orphans() {
     for _so_pid in $(collect_project_pids); do
         [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
         case "$_so_other" in *" $_so_pid "*) continue ;; esac
+        pid_belongs_to_instance "$_so_pid" || continue
         _so_pids="$_so_pids $_so_pid"
     done
     [ -n "$_so_pids" ] || return 0
@@ -951,6 +1077,7 @@ stop_orphans() {
         for _so_pid in $(collect_project_pids); do
             [ -n "$_so_exclude" ] && [ "$_so_pid" = "$_so_exclude" ] && continue
             case "$_so_other" in *" $_so_pid "*) continue ;; esac
+            pid_belongs_to_instance "$_so_pid" || continue
             _so_pids="$_so_pids $_so_pid"
         done
         [ -n "$_so_pids" ] || return 0
@@ -964,7 +1091,9 @@ stop_orphans() {
 }
 
 # Stop a process only if its PID file still names a live process whose start
-# token and exact argv token belong to this installation.
+# token and exact argv token belong to this installation. Re-verifies process
+# identity before SIGKILL and fails closed (preserving PID files) if the
+# process does not exit.
 stop_process() {
     _sp_pidfile=$1
     _sp_name=$2
@@ -981,24 +1110,53 @@ stop_process() {
         return 0
     fi
 
-    kill -TERM "$_sp_pid" 2>/dev/null || true
-    _sp_i=0
-    while pid_alive "$_sp_pid" && [ "$_sp_i" -lt "$_sp_grace" ]; do
-        sleep 1
-        _sp_i=$((_sp_i + 1))
-    done
+    _sp_init="$(proc_identity "$_sp_pid" 2>/dev/null || true)"
+    if [ -z "$_sp_init" ]; then
+        if ! pid_alive "$_sp_pid"; then
+            rm -f "$_sp_pidfile" "$_sp_pidfile.start" 2>/dev/null || true
+            return 0
+        fi
+        echo "psiphon: cannot verify identity of $_sp_label (PID $_sp_pid); refusing signal" >&2
+        return 1
+    fi
 
-    if pid_alive "$_sp_pid"; then
-        echo "psiphon: $_sp_label (PID $_sp_pid) did not stop in ${_sp_grace}s; sending SIGKILL" >&2
-        kill -KILL "$_sp_pid" 2>/dev/null || true
+    for _sp_sig in TERM KILL; do
+        pid_alive "$_sp_pid" || break
+        _sp_cur="$(proc_identity "$_sp_pid" 2>/dev/null || true)"
+        if [ "$_sp_cur" != "$_sp_init" ]; then
+            pid_alive "$_sp_pid" || break
+            echo "psiphon: $_sp_label (PID $_sp_pid) identity changed; refusing SIG$_sp_sig" >&2
+            return 1
+        fi
+        if ! cmd_matches_name "$_sp_pid" "$_sp_name"; then
+            pid_alive "$_sp_pid" || break
+            echo "psiphon: $_sp_label (PID $_sp_pid) argv changed; refusing SIG$_sp_sig" >&2
+            return 1
+        fi
+        if [ "$_sp_sig" = "KILL" ]; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) did not stop in ${_sp_grace}s; sending SIGKILL" >&2
+        fi
+        if ! kill "-$_sp_sig" "$_sp_pid" 2>/dev/null; then
+            pid_alive "$_sp_pid" && return 1
+            break
+        fi
+        _sp_limit=$_sp_grace
+        [ "$_sp_sig" = "KILL" ] && _sp_limit=3
         _sp_i=0
-        while pid_alive "$_sp_pid" && [ "$_sp_i" -lt 3 ]; do
+        while pid_alive "$_sp_pid" && [ "$_sp_i" -lt "$_sp_limit" ]; do
             sleep 1
             _sp_i=$((_sp_i + 1))
         done
+    done
+
+    if pid_alive "$_sp_pid"; then
+        if [ "$(proc_identity "$_sp_pid" 2>/dev/null || true)" = "$_sp_init" ]; then
+            echo "psiphon: $_sp_label (PID $_sp_pid) did not stop after SIGKILL" >&2
+            return 1
+        fi
     fi
 
-    rm -f "$_sp_pidfile" "$_sp_pidfile.start"
+    rm -f "$_sp_pidfile" "$_sp_pidfile.start" || return 1
     return 0
 }
 
@@ -1074,21 +1232,27 @@ do_watchdog_stop() {
     fi
 
     if [ -n "$WD_PID" ]; then
+        _wd_init="$(proc_identity "$WD_PID" 2>/dev/null || true)"
         echo "psiphon: stopping watchdogd (PID $WD_PID)"
-        kill -TERM "$WD_PID" 2>/dev/null || true
-        _wd_i=0
-        while pid_alive "$WD_PID" && [ "$_wd_i" -lt 15 ]; do
-            sleep 1
-            _wd_i=$((_wd_i + 1))
-        done
-        if pid_alive "$WD_PID"; then
-            echo "psiphon: watchdogd (PID $WD_PID) did not stop in 15s; sending SIGKILL" >&2
-            kill -KILL "$WD_PID" 2>/dev/null || true
+        if [ -n "$_wd_init" ]; then
+            kill -TERM "$WD_PID" 2>/dev/null || true
             _wd_i=0
-            while pid_alive "$WD_PID" && [ "$_wd_i" -lt 3 ]; do
+            while pid_alive "$WD_PID" && [ "$_wd_i" -lt 15 ]; do
                 sleep 1
                 _wd_i=$((_wd_i + 1))
             done
+            if pid_alive "$WD_PID"; then
+                if [ "$(proc_identity "$WD_PID" 2>/dev/null || true)" = "$_wd_init" ] && \
+                   cmd_matches_name "$WD_PID" "psiphon-watchdogd"; then
+                    echo "psiphon: watchdogd (PID $WD_PID) did not stop in 15s; sending SIGKILL" >&2
+                    kill -KILL "$WD_PID" 2>/dev/null || true
+                    _wd_i=0
+                    while pid_alive "$WD_PID" && [ "$_wd_i" -lt 3 ]; do
+                        sleep 1
+                        _wd_i=$((_wd_i + 1))
+                    done
+                fi
+            fi
         fi
     else
         echo "psiphon: watchdogd not running"
@@ -1144,15 +1308,19 @@ do_start() {
         # a valid client.pid. Stop that orphan before starting a fresh supervisor.
         if pid_record_read "$CLIENT_PID_FILE"; then
             _cli=$REC_PID
-            if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
-               cmd_matches_name "$_cli" "psiphon-run"; then
+            if cmd_matches_name "$_cli" "psiphon-tunnel-core"; then
                 echo "psiphon: found orphan client (PID $_cli); stopping it"
-                stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
+                stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client" || return 1
+            elif cmd_matches_name "$_cli" "psiphon-run"; then
+                echo "psiphon: found orphan client (PID $_cli); stopping it"
+                stop_process "$CLIENT_PID_FILE" "psiphon-run" 10 "client" || return 1
             else
                 rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
             fi
+        else
+            rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
         fi
-        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" "$ROTATE_REQ"
+        rm -f "$ROTATE_REQ"
         stop_orphans
 
         [ -x "$SUPERVISOR_BIN" ] || {
@@ -1280,7 +1448,7 @@ do_stop() {
         _sup=$REC_PID
         if cmd_matches_name "$_sup" "psiphon-supervisor"; then
             echo "psiphon: stopping (supervisor PID $_sup)"
-            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 15 "supervisor"
+            stop_process "$SUP_PID_FILE" "psiphon-supervisor" 15 "supervisor" || _stop_rc=1
         else
             rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
         fi
@@ -1290,19 +1458,25 @@ do_stop() {
     # the case where the supervisor had already died or was killed on timeout.
     if pid_record_read "$CLIENT_PID_FILE"; then
         _cli=$REC_PID
-        if cmd_matches_name "$_cli" "psiphon-tunnel-core" || \
-           cmd_matches_name "$_cli" "psiphon-run"; then
+        if cmd_matches_name "$_cli" "psiphon-tunnel-core"; then
             echo "psiphon: stopping orphan client (PID $_cli)"
-            stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client"
+            stop_process "$CLIENT_PID_FILE" "psiphon-tunnel-core" 10 "client" || _stop_rc=1
+        elif cmd_matches_name "$_cli" "psiphon-run"; then
+            echo "psiphon: stopping orphan client wrapper (PID $_cli)"
+            stop_process "$CLIENT_PID_FILE" "psiphon-run" 10 "client" || _stop_rc=1
         else
             rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
         fi
     fi
 
-    stop_orphans
-    rm -f "$ROTATE_REQ" "$SUP_PID_FILE" "$SUP_PID_FILE.start" \
-        "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start"
-    echo "psiphon: stopped"
+    if [ "$_stop_rc" = 0 ]; then
+        stop_orphans
+        rm -f "$ROTATE_REQ"
+        echo "psiphon: stopped"
+    else
+        rm -f "$ROTATE_REQ"
+        echo "psiphon: failed to stop service cleanly" >&2
+    fi
     return "$_stop_rc"
 }
 
@@ -1369,6 +1543,23 @@ init_link_links_for() {
     init_link_one "$SBIN_DIR/psiphon-supervisor" "$_ill_base/sbin/psiphon-supervisor" || return 1
     init_link_one "$SBIN_DIR/psiphon-watchdog" "$_ill_base/sbin/psiphon-watchdog" || return 1
     init_link_one "$SBIN_DIR/psiphon-watchdogd" "$_ill_base/sbin/psiphon-watchdogd" || return 1
+    for _ill_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
+        _ill_dst="$SBIN_DIR/$_ill_opt"
+        _ill_src="$_ill_base/sbin/$_ill_opt"
+        if [ -f "$_ill_src" ]; then
+            init_link_one "$_ill_dst" "$_ill_src" || return 1
+        elif [ -L "$_ill_dst" ]; then
+            _ill_old="$(readlink "$_ill_dst" 2>/dev/null || true)"
+            case "$_ill_old" in
+                "$LIB_DIR"/*/sbin/"$_ill_opt")
+                    rm -f "$_ill_dst" || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+        fi
+    done
     init_link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ill_base/sbin/psiphon-tunnel-core" || return 1
     init_link_one "$INIT_DEST" "$_ill_base/etc/init.d/S99psiphon" || return 1
     init_link_one "$TEMPLATE_LINK" "$_ill_base/etc/psiphon/psiphon.config.in" || return 1
@@ -1378,9 +1569,22 @@ init_link_links_for() {
 init_valid_version() {
     _ivv_ver=$1
     case "$_ivv_ver" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
-    [ -d "$LIB_DIR/$_ivv_ver" ] || return 1
-    [ -f "$LIB_DIR/$_ivv_ver/manifest" ] || return 1
-    [ -f "$LIB_DIR/$_ivv_ver/bin/psiphon" ] || return 1
+    _ivv_base="$LIB_DIR/$_ivv_ver"
+    [ -d "$_ivv_base" ] && [ ! -L "$_ivv_base" ] || return 1
+    for _ivv_rel in \
+        bin/psiphon \
+        sbin/psiphon-run \
+        sbin/psiphon-supervisor \
+        sbin/psiphon-watchdog \
+        sbin/psiphon-watchdogd \
+        sbin/psiphon-tunnel-core \
+        etc/init.d/S99psiphon
+    do
+        [ -f "$_ivv_base/$_ivv_rel" ] && [ -x "$_ivv_base/$_ivv_rel" ] || return 1
+    done
+    [ -s "$_ivv_base/manifest" ] && [ -s "$_ivv_base/etc/psiphon/psiphon.config.in" ] || return 1
+    _ivv_pkg="$(sed -n 's/^PACKAGE_VERSION=//p' "$_ivv_base/manifest" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_ivv_pkg" ] || [ "$_ivv_pkg" = "$_ivv_ver" ] || return 1
     return 0
 }
 
@@ -1479,6 +1683,7 @@ init_recover_transaction() {
     _irt_from=""
     _irt_to=""
     _irt_backup=""
+    _irt_running_instances=""
     _irt_settings_existed="1"
     _irt_data_existed="1"
     _irt_settings_snapshot="0"
@@ -1490,12 +1695,25 @@ init_recover_transaction() {
             from=*) _irt_from=${_irt_line#from=} ;;
             to=*) _irt_to=${_irt_line#to=} ;;
             backup=*) _irt_backup=${_irt_line#backup=} ;;
+            running_instances=*) _irt_running_instances=${_irt_line#running_instances=} ;;
             settings_existed=*) _irt_settings_existed=${_irt_line#settings_existed=} ;;
             data_existed=*) _irt_data_existed=${_irt_line#data_existed=} ;;
             settings_snapshot=*) _irt_settings_snapshot=${_irt_line#settings_snapshot=} ;;
             *) ;;
         esac
     done < "$TRANSACTION_FILE"
+    case "$_irt_running_instances" in
+        '') ;;
+        *[!a-z0-9_\ -]*) _irt_bad=1 ;;
+        *)
+            for _irt_in in $_irt_running_instances; do
+                case "$_irt_in" in
+                    ''|default|all|current|tmp|instances|-*|_*|.*) _irt_bad=1 ;;
+                    *) [ "${#_irt_in}" -le 24 ] || _irt_bad=1 ;;
+                esac
+            done
+            ;;
+    esac
     case "$_irt_from" in
         '') ;;
         .*|*[!0-9A-Za-z._-]*) _irt_bad=1 ;;
@@ -1543,6 +1761,21 @@ init_recover_transaction() {
         return 0
     fi
     if [ -n "$_irt_from" ]; then
+        for _irt_sb in "$PREFIX/etc/psiphon/instances" "$ROOT/tmp/psiphon/instances"; do
+            [ -d "$_irt_sb" ] || continue
+            for _irt_sd in "$_irt_sb"/*; do
+                [ -d "$_irt_sd" ] || continue
+                _irt_sn=${_irt_sd##*/}
+                case "$_irt_sn" in
+                    default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) continue ;;
+                esac
+                if [ -x "$INIT_DEST" ]; then
+                    PSIPHON_INSTANCE="$_irt_sn" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 \
+                        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+                fi
+            done
+        done
+        do_stop >/dev/null 2>&1 || true
         if [ -n "$(collect_project_pids)" ]; then
             stop_orphans >/dev/null 2>&1 || true
         fi
@@ -1577,6 +1810,15 @@ init_recover_transaction() {
             init_cleanup_finished_recovery_artifacts
             echo "psiphon: recovered unfinished ${_irt_op:-update}; restored $_irt_from"
             sync 2>/dev/null || true
+            if [ -n "$_irt_running_instances" ] && [ -x "$INIT_DEST" ]; then
+                for _irt_inst in $_irt_running_instances; do
+                    if [ -r "$PREFIX/etc/psiphon/instances/$_irt_inst/settings.conf" ]; then
+                        PSIPHON_INSTANCE="$_irt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                            "$INIT_DEST" start </dev/null >/dev/null 2>&1 || \
+                            echo "psiphon: recovered $_irt_from; failed to restart instance '$_irt_inst'" >&2
+                    fi
+                done
+            fi
         else
             echo "psiphon: unfinished ${_irt_op:-update} transaction references missing version $_irt_from" >&2
             return 1
@@ -1590,7 +1832,28 @@ init_recover_transaction() {
             return 1
         fi
     fi
-    rm -f "$CURRENT_FILE" "$INIT_DEST" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
+    for _irt_lnk in \
+        "$BIN_DIR/psiphon" \
+        "$SBIN_DIR/psiphon-run" \
+        "$SBIN_DIR/psiphon-supervisor" \
+        "$SBIN_DIR/psiphon-watchdog" \
+        "$SBIN_DIR/psiphon-watchdogd" \
+        "$SBIN_DIR/psiphon-tunnel-core" \
+        "$SBIN_DIR/psiphon-check-youtube" \
+        "$SBIN_DIR/psiphon-check-gemini" \
+        "$SBIN_DIR/psiphon-check-custom" \
+        "$SBIN_DIR/psiphon-ndm" \
+        "$INIT_DEST" \
+        "$TEMPLATE_LINK"
+    do
+        if [ -L "$_irt_lnk" ]; then
+            _irt_tgt="$(readlink "$_irt_lnk" 2>/dev/null || true)"
+            case "$_irt_tgt" in
+                "$LIB_DIR"/*) rm -f "$_irt_lnk" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CURRENT_FILE" "$CONFIG_FILE" 2>/dev/null || true
     if [ "$_irt_settings_existed" = "0" ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
         rmdir "$SETTINGS_DIR" 2>/dev/null || true
@@ -1615,13 +1878,14 @@ trap 'exit 143' TERM
 
 case "${1:-}" in
     start|stop|restart|watchdog-start|watchdog-stop|watchdog-restart)
-        ops_lock_acquire "$1" || exit 1
+        ops_lock_acquire "$1" || { return 1 2>/dev/null || exit 1; }
         ;;
 esac
 
 init_start_named_instances() {
     [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
     [ -d "$PREFIX/etc/psiphon/instances" ] || return 0
+    _isni_rc=0
     for _isni_dir in "$PREFIX/etc/psiphon/instances"/*; do
         [ -d "$_isni_dir" ] && [ -r "$_isni_dir/settings.conf" ] || continue
         _isni_name=${_isni_dir##*/}
@@ -1632,14 +1896,15 @@ init_start_named_instances() {
             _isni_auto=$(SETTINGS="$_isni_dir/settings.conf" init_autostart_enabled)
             [ "$_isni_auto" = "0" ] && continue
         fi
-        PSIPHON_INSTANCE="$_isni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" start || true
+        PSIPHON_INSTANCE="$_isni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" start || _isni_rc=1
     done
-    return 0
+    return "$_isni_rc"
 }
 
 init_stop_named_instances() {
     [ "$INIT_ALL_INSTANCES" = 1 ] || return 0
     _istni_seen=""
+    _istni_rc=0
     for _istni_base in "$PREFIX/etc/psiphon/instances" "$ROOT/tmp/psiphon/instances"; do
         [ -d "$_istni_base" ] || continue
         for _istni_dir in "$_istni_base"/*; do
@@ -1650,31 +1915,48 @@ init_stop_named_instances() {
             esac
             case " $_istni_seen " in *" $_istni_name "*) continue ;; esac
             _istni_seen="$_istni_seen $_istni_name"
-            PSIPHON_INSTANCE="$_istni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" stop || true
+            PSIPHON_INSTANCE="$_istni_name" PSIPHON_LOCK_HELD=0 "$INIT_DEST" stop || _istni_rc=1
         done
     done
-    return 0
+    return "$_istni_rc"
 }
 
 case "${1:-}" in
     start)
-        do_start || exit $?
-        init_start_named_instances
+        _start_all_rc=0
+        if [ "${PSIPHON_MANUAL_START:-0}" = "1" ] || \
+           [ "${0##*/}" != "rc.unslung" ] || \
+           [ "$(init_autostart_enabled)" = "1" ]; then
+            do_start || _start_all_rc=1
+        else
+            init_recover_transaction || { ops_lock_release; return 1 2>/dev/null || exit 1; }
+        fi
+        init_start_named_instances || _start_all_rc=1
+        ops_lock_release
+        return "$_start_all_rc" 2>/dev/null || exit "$_start_all_rc"
         ;;
     stop)
-        init_stop_named_instances
-        do_stop
+        _stop_all_rc=0
+        init_stop_named_instances || _stop_all_rc=1
+        do_stop || _stop_all_rc=1
+        ops_lock_release
+        return "$_stop_all_rc" 2>/dev/null || exit "$_stop_all_rc"
         ;;
     restart)
-        init_stop_named_instances
-        do_stop
-        do_start || exit $?
-        init_start_named_instances
+        if ! init_stop_named_instances || ! do_stop; then
+            ops_lock_release
+            return 1 2>/dev/null || exit 1
+        fi
+        _restart_all_rc=0
+        do_start || _restart_all_rc=1
+        init_start_named_instances || _restart_all_rc=1
+        ops_lock_release
+        return "$_restart_all_rc" 2>/dev/null || exit "$_restart_all_rc"
         ;;
     status) do_status ;;
-    watchdog-start) do_watchdog_start ;;
-    watchdog-stop) do_watchdog_stop ;;
-    watchdog-restart) do_watchdog_restart ;;
+    watchdog-start) _wd_rc=0; do_watchdog_start || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
+    watchdog-stop) _wd_rc=0; do_watchdog_stop || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
+    watchdog-restart) _wd_rc=0; do_watchdog_restart || _wd_rc=$?; ops_lock_release; return "$_wd_rc" 2>/dev/null || exit "$_wd_rc" ;;
     *)
         echo "usage: $0 {start|stop|restart|status|watchdog-start|watchdog-stop|watchdog-restart}" >&2
         exit 1

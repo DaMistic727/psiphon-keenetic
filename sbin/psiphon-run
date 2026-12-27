@@ -11,6 +11,30 @@ set -u
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
 
 CR="$(printf '\r')"
 
@@ -147,16 +171,25 @@ region_in_list() {
 
 # Resolve effective EGRESS_REGION using REGION_POOL + runtime region.state
 # (stored in tmpfs so automatic pool rotation never rewrites settings.conf).
-DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+case "$DENY_REGIONS" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) die "DENY_REGIONS contains invalid characters" ;;
+esac
 _eff_pool=""
 if [ -n "$REGION_POOL" ]; then
-    _rp_norm="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _rp_norm="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_rp_norm" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) die "REGION_POOL contains invalid characters" ;;
+    esac
     for _rp_tok in $_rp_norm; do
         valid_region "$_rp_tok" || die "REGION_POOL contains invalid country code: $_rp_tok"
         if ! region_in_list "$_rp_tok" "$DENY_REGIONS" && ! region_in_list "$_rp_tok" "$_eff_pool"; then
             if [ -n "$_eff_pool" ]; then _eff_pool="$_eff_pool $_rp_tok"; else _eff_pool="$_rp_tok"; fi
         fi
     done
+    if [ -z "$_eff_pool" ]; then
+        die "REGION_POOL contains no allowed country after applying DENY_REGIONS"
+    fi
 fi
 
 EFF_EGRESS_REGION="$EGRESS_REGION"
@@ -173,11 +206,11 @@ if [ -n "$_eff_pool" ]; then
             esac
         done < "$REGION_STATE_FILE"
     fi
-    if [ "$_rs_active" = "__AUTO__" ]; then
+    if [ "$_rs_active" = "__AUTO__" ] && [ "$REGION_POOL_FALLBACK_AUTO" = "1" ]; then
         EFF_EGRESS_REGION=""
-    elif region_in_list "$_rs_active" "$_eff_pool"; then
+    elif [ -n "$_rs_active" ] && valid_region "$_rs_active" && region_in_list "$_rs_active" "$_eff_pool"; then
         EFF_EGRESS_REGION="$_rs_active"
-    elif region_in_list "$_rs_last_good" "$_eff_pool"; then
+    elif [ -n "$_rs_last_good" ] && valid_region "$_rs_last_good" && region_in_list "$_rs_last_good" "$_eff_pool"; then
         EFF_EGRESS_REGION="$_rs_last_good"
     elif region_in_list "$EGRESS_REGION" "$_eff_pool"; then
         EFF_EGRESS_REGION="$EGRESS_REGION"
@@ -230,8 +263,36 @@ umask 077
 mkdir -p "$DATA_DIR" || die "cannot create data directory: $DATA_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
-TMP_CFG="${CONFIG%/*}/.psiphon.config.$$"
-trap 'rm -f "$TMP_CFG"' 0 1 2 15
+if [ -L "$CONFIG" ] || [ -d "$CONFIG" ]; then
+    die "refusing non-regular config path: $CONFIG"
+fi
+
+mkdir -p "$ROOT/tmp" 2>/dev/null || die "cannot create temp root: $ROOT/tmp"
+TMP_RENDER_DIR="$(mktemp -d "$ROOT/tmp/psiphon-render.XXXXXX" 2>/dev/null)" || \
+    die "cannot create temp render dir under $ROOT/tmp"
+chmod 700 "$TMP_RENDER_DIR" 2>/dev/null || true
+TMP_CFG="$TMP_RENDER_DIR/psiphon.config"
+PUBLISH_TMP=""
+RENDER_PID=""
+cleanup_render() {
+    if [ -n "$RENDER_PID" ]; then
+        kill -TERM "$RENDER_PID" 2>/dev/null || true
+        wait "$RENDER_PID" 2>/dev/null || true
+        RENDER_PID=""
+    fi
+    if [ -n "$PUBLISH_TMP" ]; then
+        rm -f "$PUBLISH_TMP" 2>/dev/null || true
+        PUBLISH_TMP=""
+    fi
+    if [ -n "$TMP_RENDER_DIR" ]; then
+        rm -rf "$TMP_RENDER_DIR" 2>/dev/null || true
+        TMP_RENDER_DIR=""
+    fi
+}
+trap 'cleanup_render' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 PSIPHON_DATA_ROOT="$DATA_DIR" \
 PSIPHON_SOCKS_PORT="$SOCKS_PORT" \
@@ -272,19 +333,19 @@ awk '
         }
         print line
     }
-' "$TEMPLATE" > "$TMP_CFG" || {
-    rm -f "$TMP_CFG"
+' "$TEMPLATE" > "$TMP_CFG" &
+RENDER_PID=$!
+_render_rc=0
+wait "$RENDER_PID" || _render_rc=$?
+RENDER_PID=""
+if [ "$_render_rc" -ne 0 ]; then
     die "failed to render config from $TEMPLATE"
-}
+fi
 
-[ -s "$TMP_CFG" ] || {
-    rm -f "$TMP_CFG"
-    die "rendered config is empty"
-}
+[ -s "$TMP_CFG" ] || die "rendered config is empty"
 
 for _token in DATA_ROOT SOCKS_PORT HTTP_PORT HTTP_DISABLED EGRESS_REGION DEVICE_REGION SSH_CHANNEL_WINDOW; do
     if grep -q "@${_token}@" "$TMP_CFG"; then
-        rm -f "$TMP_CFG"
         die "unresolved template placeholder: @${_token}@"
     fi
 done
@@ -292,16 +353,48 @@ done
 # Binding is loopback-only by virtue of omitting ListenInterface (the client
 # defaults to 127.0.0.1). A template that reintroduces it is rejected.
 if grep -q '"ListenInterface"' "$TMP_CFG"; then
-    rm -f "$TMP_CFG"
     die "refusing config with ListenInterface: omit it so the client binds 127.0.0.1"
 fi
 
-chmod 600 "$TMP_CFG" 2>/dev/null || true
-mv -f "$TMP_CFG" "$CONFIG" || {
-    rm -f "$TMP_CFG"
-    die "cannot install rendered config: $CONFIG"
-}
-trap - 0 1 2 15
+# Skip rewriting persistent /opt psiphon.config when content and mode 600 match (A-66).
+_need_publish=1
+if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] && cmp -s "$TMP_CFG" "$CONFIG" 2>/dev/null; then
+    _need_publish=0
+    _cfg_mode="$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || true)"
+    if [ -z "$_cfg_mode" ]; then
+        case "$(ls -ld "$CONFIG" 2>/dev/null || true)" in
+            -rw-------*) _cfg_mode="600" ;;
+        esac
+    fi
+    if [ "$_cfg_mode" != "600" ]; then
+        chmod 600 "$CONFIG" 2>/dev/null || die "cannot enforce mode 600 on $CONFIG"
+    fi
+fi
+if [ "$_need_publish" = 1 ]; then
+    if [ -L "$CONFIG" ] || [ -d "$CONFIG" ]; then
+        die "refusing non-regular config path: $CONFIG"
+    fi
+    _cfg_dir="${CONFIG%/*}"
+    [ "$_cfg_dir" = "$CONFIG" ] && _cfg_dir="."
+    mkdir -p "$_cfg_dir" || die "cannot create config directory: $_cfg_dir"
+    PUBLISH_TMP="$(mktemp "${_cfg_dir}/.psiphon.config.tmp.XXXXXX" 2>/dev/null)" || \
+        die "cannot create temp config under $_cfg_dir"
+    [ -f "$PUBLISH_TMP" ] && [ ! -L "$PUBLISH_TMP" ] || \
+        die "unexpected staged config path: $PUBLISH_TMP"
+    cp "$TMP_CFG" "$PUBLISH_TMP" || die "cannot stage rendered config: $PUBLISH_TMP"
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$TMP_CFG" "$PUBLISH_TMP" || die "staged config verification failed: $PUBLISH_TMP"
+    else
+        [ -s "$PUBLISH_TMP" ] || die "staged config is empty: $PUBLISH_TMP"
+    fi
+    chmod 600 "$PUBLISH_TMP" 2>/dev/null || die "cannot set mode 600 on staged config: $PUBLISH_TMP"
+    sync 2>/dev/null || true
+    mv -f "$PUBLISH_TMP" "$CONFIG" || die "cannot install rendered config: $CONFIG"
+    PUBLISH_TMP=""
+    sync 2>/dev/null || true
+fi
+cleanup_render
+trap - 0 HUP INT TERM
 
 # The Entware curl package and the Go client both need the Entware CA bundle.
 CERT_FILE="$PREFIX/etc/ssl/certs/ca-certificates.crt"

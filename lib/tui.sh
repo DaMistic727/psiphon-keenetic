@@ -2589,6 +2589,29 @@ tui_menu_ndm() {
         esac
         tui_trim_input
         case "$TUI_INPUT" in
+            1|2)
+                _tmn_choice=$TUI_INPUT
+                if [ "$_tmn_choice" = 1 ]; then
+                    ui_t ndm_setup
+                else
+                    ui_t ndm_remove
+                fi
+                printf '\n%s [%s]\n' "$UI_MSG" "${TS_INSTANCE:-default}"
+                ui_t prompt_confirm_yes; ui_prompt_line "$UI_MSG"
+                tui_read_line
+                case "$TUI_READ_STATUS" in
+                    signal) tui_exit_now "$TUI_SIGNAL" ;;
+                    eof) tui_exit_now 0 ;;
+                esac
+                TUI_INPUT=${TUI_INPUT%"$TUI_CR"}
+                tui_trim_input
+                if [ "$TUI_INPUT" != yes ]; then
+                    continue
+                fi
+                TUI_INPUT=$_tmn_choice
+                ;;
+        esac
+        case "$TUI_INPUT" in
             1)
                 tui_backend_capture "$TUI_TMP/ndm.act" "$TUI_TMP/ndm.aerr" ndm setup --yes
                 _tmn_rc=$?

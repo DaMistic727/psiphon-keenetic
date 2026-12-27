@@ -12,6 +12,35 @@
 
 set -u
 
+ROOT="${PSIPHON_ROOT:-}"
+ROOT="${ROOT%/}"
+PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+
 SOCKS="127.0.0.1:10810"
 DENY_REGIONS="RU BY IR SY CU KP CN VE"
 DO_GEMINI="1"
@@ -85,10 +114,35 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psiphon-gem.XXXXXX" 2>/dev/null)" || {
     printf 'verdict=local-error detail=mktemp-failed\n'
     exit 5
 }
+ACTIVE_CURL_PID=""
+CURL_OUT=""
+CURL_RC=0
 cleanup() {
+    if [ -n "$ACTIVE_CURL_PID" ]; then
+        kill -TERM "$ACTIVE_CURL_PID" 2>/dev/null || true
+        wait "$ACTIVE_CURL_PID" 2>/dev/null || true
+        ACTIVE_CURL_PID=""
+    fi
     rm -rf "$WORK_DIR" 2>/dev/null || true
 }
-trap cleanup 0 1 2 15
+trap 'cleanup' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_curl() {
+    CURL_OUT=""
+    CURL_RC=0
+    _rc_f="$WORK_DIR/curl.out"
+    rm -f "$_rc_f" 2>/dev/null || true
+    curl "$@" > "$_rc_f" 2>/dev/null &
+    ACTIVE_CURL_PID=$!
+    wait "$ACTIVE_CURL_PID" 2>/dev/null || CURL_RC=$?
+    ACTIVE_CURL_PID=""
+    if [ -r "$_rc_f" ]; then
+        CURL_OUT="$(tr -d ' \t\r\n' < "$_rc_f" 2>/dev/null || true)"
+    fi
+}
 
 JAR="$WORK_DIR/cookies.txt"
 BODY="$WORK_DIR/body"
@@ -96,11 +150,11 @@ HDR="$WORK_DIR/hdr"
 
 sorry_verdict() {
     rm -f "$BODY" "$HDR" 2>/dev/null || true
-    _sv_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
-        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
-        -o "$BODY" -w '%{http_code}' 'https://www.google.com/?hl=en' 2>/dev/null)"
-    _sv_rc=$?
-    _sv_http="$(printf '%s' "$_sv_http" | tr -d ' \t\r\n')"
+    run_curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" --noproxy "" -H 'Accept-Language: en-US' \
+        -o "$BODY" -w '%{http_code}' 'https://www.google.com/?hl=en'
+    _sv_rc=$CURL_RC
+    _sv_http=$CURL_OUT
     if [ "$_sv_rc" -ne 0 ] || [ "$_sv_http" != "200" ]; then
         printf 'verdict=inconclusive detail=sorry-search-http-%s\n' "${_sv_http:-000}"
         exit 2
@@ -132,12 +186,12 @@ sorry_verdict() {
 
 if [ "$DO_GEMINI" = "1" ]; then
     rm -f "$BODY" "$HDR" "$JAR" 2>/dev/null || true
-    _ga_http="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 2097152 \
-        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+    run_curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 2097152 \
+        --socks5-hostname "$SOCKS" --noproxy "" -H 'Accept-Language: en-US' \
         -c "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' \
-        'https://gemini.google.com/app' 2>/dev/null)"
-    _ga_rc=$?
-    _ga_http="$(printf '%s' "$_ga_http" | tr -d ' \t\r\n')"
+        'https://gemini.google.com/app'
+    _ga_rc=$CURL_RC
+    _ga_http=$CURL_OUT
     if is_local_curl_rc "$_ga_rc"; then
         printf 'verdict=local-error detail=curl-rc-%s\n' "$_ga_rc"
         exit 5
@@ -171,15 +225,24 @@ if [ "$DO_GEMINI" = "1" ]; then
         printf 'verdict=inconclusive detail=app-tokens-missing\n'
         exit 2
     fi
+    if [ "${#_ga_bl}" -gt 256 ] || [ "${#_ga_sid}" -gt 128 ]; then
+        printf 'verdict=inconclusive detail=unsupported-token-format\n'
+        exit 2
+    fi
+    case "${_ga_bl}${_ga_sid}" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-]*)
+            printf 'verdict=inconclusive detail=unsupported-token-format\n'
+            exit 2 ;;
+    esac
 
     rm -f "$BODY" "$HDR" 2>/dev/null || true
     _gs_url="https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=$_ga_bl&f.sid=$_ga_sid&rt=c"
-    _gs_http="$(curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 524288 \
-        --socks5-hostname "$SOCKS" -b "$JAR" -H 'Accept-Language: en-US' \
+    run_curl -q -sS --connect-timeout 5 --max-time "$TIMEOUT" --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" --noproxy "" -b "$JAR" -H 'Accept-Language: en-US' \
         --data-urlencode 'f.req=[null,"[[\"hi\"],null,null]"]' \
-        -D "$HDR" -o "$BODY" -w '%{http_code}' "$_gs_url" 2>/dev/null)"
-    _gs_rc=$?
-    _gs_http="$(printf '%s' "$_gs_http" | tr -d ' \t\r\n')"
+        -D "$HDR" -o "$BODY" -w '%{http_code}' -- "$_gs_url"
+    _gs_rc=$CURL_RC
+    _gs_http=$CURL_OUT
     if is_local_curl_rc "$_gs_rc"; then
         printf 'verdict=local-error detail=curl-rc-%s\n' "$_gs_rc"
         exit 5
@@ -207,12 +270,12 @@ fi
 
 if [ "$DO_AISTUDIO" = "1" ]; then
     rm -f "$BODY" "$HDR" 2>/dev/null || true
-    _ai_http="$(curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
-        --socks5-hostname "$SOCKS" -H 'Accept-Language: en-US' \
+    run_curl -q -sS --connect-timeout 5 --max-time 15 --max-filesize 524288 \
+        --socks5-hostname "$SOCKS" --noproxy "" -H 'Accept-Language: en-US' \
         -D "$HDR" -o "$BODY" -w '%{http_code}' \
-        'https://aistudio.google.com/' 2>/dev/null)"
-    _ai_rc=$?
-    _ai_http="$(printf '%s' "$_ai_http" | tr -d ' \t\r\n')"
+        'https://aistudio.google.com/'
+    _ai_rc=$CURL_RC
+    _ai_http=$CURL_OUT
     if is_local_curl_rc "$_ai_rc"; then
         printf 'verdict=local-error detail=curl-rc-%s\n' "$_ai_rc"
         exit 5

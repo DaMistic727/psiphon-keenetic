@@ -24,6 +24,30 @@ umask 077
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
 
 INSTANCE="${PSIPHON_INSTANCE:-default}"
 [ -n "$INSTANCE" ] || INSTANCE="default"
@@ -195,6 +219,7 @@ CAND_POOL_UNIQUE_IPS="0"
 WD_NOTICES_LOADED=0
 WD_LIB_DIR=""
 WD_PROBE_WARNED=0
+WD_PROBE_PATH=""
 CHK_VERDICT=""
 CHK_DETAIL=""
 CHK_GL=""
@@ -233,6 +258,7 @@ SAVED_ST_AI_CHECK=""
 SAVED_ST_AI_VERDICT=""
 SAVED_ST_CU_CHECK=""
 SAVED_ST_CU_VERDICT=""
+SAVED_ST_CU_SIG=""
 
 # State file fields
 ST_STATE="STARTING"
@@ -252,6 +278,7 @@ ST_LAST_AISTUDIO_CHECK="0"
 ST_LAST_AISTUDIO_VERDICT=""
 ST_LAST_CUSTOM_CHECK="0"
 ST_LAST_CUSTOM_VERDICT=""
+ST_LAST_CUSTOM_SIG=""
 ST_LAST_SERVER_REGION=""
 ST_LAST_TUNNELS_COUNT=""
 ST_LAST_POOL_DEGRADED="0"
@@ -346,31 +373,6 @@ pid_alive() {
     return 0
 }
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_token_file() {
     _rtf_val=""
     [ -r "$1" ] || return 1
@@ -401,6 +403,43 @@ pid_record_read() {
     return 0
 }
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -465,6 +504,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 is_client_proc() {
     _ic_pid=$1
@@ -474,13 +514,25 @@ is_client_proc() {
     cmd_matches_name "$_ic_pid" "psiphon-run"
 }
 
+WD_MONO_MODE="wall"
+WD_MONO_LAST=0
+[ -r /proc/uptime ] && WD_MONO_MODE="uptime"
+
 mono_now() {
-    if [ -r /proc/uptime ]; then
-        _mn_up="$(awk '{print $1; exit}' /proc/uptime 2>/dev/null | cut -d. -f1)"
-        case "$_mn_up" in
-            ''|*[!0-9]*) ;;
-            *) printf '%s\n' "$_mn_up"; return 0 ;;
-        esac
+    if [ "$WD_MONO_MODE" = "uptime" ]; then
+        _mn_up=""
+        if IFS='. ' read -r _mn_up _ < /proc/uptime 2>/dev/null; then
+            case "$_mn_up" in
+                0) WD_MONO_LAST=0; printf '0\n'; return 0 ;;
+                [1-9]*)
+                    case "$_mn_up" in
+                        *[!0-9]*) ;;
+                        *) WD_MONO_LAST=$_mn_up; printf '%s\n' "$_mn_up"; return 0 ;;
+                    esac ;;
+            esac
+        fi
+        printf '%s\n' "$WD_MONO_LAST"
+        return 0
     fi
     date +%s
 }
@@ -769,8 +821,14 @@ validate_settings() {
     if [ "$LOG_KEEP_KB" -gt "$LOG_MAX_KB" ]; then
         LOG_KEEP_KB=$LOG_MAX_KB
     fi
-    DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | tr '[:lower:]' '[:upper:]')"
-    REGION_POOL="$(printf '%s' "$REGION_POOL" | tr '[:lower:],' '[:upper:] ')"
+    DENY_REGIONS="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$DENY_REGIONS" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) DENY_REGIONS="RU BY IR SY CU KP CN VE" ;;
+    esac
+    REGION_POOL="$(printf '%s' "$REGION_POOL" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$REGION_POOL" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) REGION_POOL="" ;;
+    esac
     case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) REGION_POOL_FALLBACK_AUTO=0 ;; esac
     case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) PROTOCOL_POLICY="dpi-auto" ;; esac
     case "$DISABLE_TACTICS" in 0|1) ;; *) DISABLE_TACTICS=0 ;; esac
@@ -846,13 +904,17 @@ wd_check_bin() {
     return 1
 }
 
-wd_probe_bin() {
+# Runs in the parent shell (never via $(...)) so WD_PROBE_WARNED persists
+# across all service checks within one watchdog invocation (A-79).
+select_probe() {
+    WD_PROBE_PATH=""
     [ "$PROBE_ENGINE" = "utls" ] || return 1
     if [ -n "${PSIPHON_PROBE_BIN:-}" ] && [ -x "$PSIPHON_PROBE_BIN" ]; then
-        printf '%s\n' "$PSIPHON_PROBE_BIN"
+        WD_PROBE_PATH=$PSIPHON_PROBE_BIN
         return 0
     fi
-    if wd_check_bin psiphon-probe; then
+    WD_PROBE_PATH="$(wd_check_bin psiphon-probe 2>/dev/null || true)"
+    if [ -n "$WD_PROBE_PATH" ]; then
         return 0
     fi
     if [ "$WD_PROBE_WARNED" = 0 ]; then
@@ -860,6 +922,28 @@ wd_probe_bin() {
         WD_PROBE_WARNED=1
     fi
     return 1
+}
+
+# Non-reversible fingerprint of custom check parameters so URL/code/substr/rotate
+# changes immediately invalidate cached custom verdicts without writing raw URLs
+# or substrings into watchdog.state (A-41).
+custom_config_sig() {
+    _CCS_IN="${CUSTOM_CHECK_URL}|${CUSTOM_CHECK_EXPECT_CODE}|${CUSTOM_CHECK_EXPECT_SUBSTR}|${CUSTOM_CHECK_ROTATE}" \
+    LC_ALL=C awk '
+        BEGIN {
+            s = ENVIRON["_CCS_IN"]
+            n = length(s)
+            h1 = 5381
+            h2 = 2166136261 % 2147483647
+            for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+            for (i = 1; i <= n; i++) {
+                c = ord[substr(s, i, 1)] + 0
+                h1 = (h1 * 33 + c) % 2147483647
+                h2 = (h2 * 131 + c + 1) % 2147483647
+            }
+            printf "%08x%08x-%d\n", h1, h2, n
+        }
+    ' /dev/null 2>/dev/null || printf 'err\n'
 }
 
 resolve_service_checks() {
@@ -1166,11 +1250,15 @@ rotate_one_log() {
     [ "$_ro_size" -gt "$_ro_max" ] || return 0
     _ro_tmp="${_ro_file}.1.tmp.$$"
     if tail -c "$_ro_keep" "$_ro_file" > "$_ro_tmp" 2>/dev/null; then
-        if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
-            : > "$_ro_file" 2>/dev/null || true
+        if [ "$_ro_keep" -eq 0 ] || [ -s "$_ro_tmp" ]; then
+            if cat "$_ro_tmp" > "${_ro_file}.1" 2>/dev/null; then
+                : > "$_ro_file" 2>/dev/null || true
+            else
+                : > "$_ro_file" 2>/dev/null || true
+                rm -f "${_ro_file}.1" 2>/dev/null || true
+            fi
         else
             : > "$_ro_file" 2>/dev/null || true
-            rm -f "${_ro_file}.1" 2>/dev/null || true
         fi
         rm -f "$_ro_tmp" 2>/dev/null || true
     else
@@ -1180,12 +1268,82 @@ rotate_one_log() {
     return 0
 }
 
+ROTATE_LOCK_VAL=""
+
+rotate_lock_acquire() {
+    _rla_lock="$LOG_DIR/.rotate.lock"
+    _rla_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _rla_val="$$:$_rla_self"
+    ROTATE_LOCK_VAL=""
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 2
+    _rla_try=0
+    while [ "$_rla_try" -lt 2 ]; do
+        _rla_try=$((_rla_try + 1))
+        if ln -s "$_rla_val" "$_rla_lock" 2>/dev/null; then
+            ROTATE_LOCK_VAL="$_rla_val"
+            return 0
+        fi
+        if [ ! -e "$_rla_lock" ] && [ ! -L "$_rla_lock" ]; then
+            return 2
+        fi
+        [ -L "$_rla_lock" ] || return 2
+        _rla_cur="$(readlink "$_rla_lock" 2>/dev/null || true)"
+        _rla_pid=${_rla_cur%%:*}
+        _rla_tok=${_rla_cur#*:}
+        [ "$_rla_tok" = "$_rla_cur" ] && _rla_tok=""
+        _rla_live=0
+        case "$_rla_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if pid_alive "$_rla_pid"; then
+                    if [ -n "$_rla_tok" ] && [ "$_rla_tok" != "alive" ]; then
+                        _rla_id="$(proc_identity "$_rla_pid" 2>/dev/null || true)"
+                        [ -n "$_rla_id" ] && [ "$_rla_id" = "$_rla_tok" ] && _rla_live=1
+                    else
+                        _rla_live=1
+                    fi
+                fi
+                ;;
+        esac
+        if [ "$_rla_live" = 1 ]; then
+            return 1
+        fi
+        if [ -L "$_rla_lock" ] && [ "$(readlink "$_rla_lock" 2>/dev/null || true)" = "$_rla_cur" ]; then
+            rm -f "$_rla_lock" 2>/dev/null || return 2
+        fi
+    done
+    return 1
+}
+
+rotate_lock_release() {
+    _rlr_lock="$LOG_DIR/.rotate.lock"
+    if [ -n "${ROTATE_LOCK_VAL:-}" ] && [ -L "$_rlr_lock" ] && \
+       [ "$(readlink "$_rlr_lock" 2>/dev/null || true)" = "$ROTATE_LOCK_VAL" ]; then
+        rm -f "$_rlr_lock" 2>/dev/null || true
+    fi
+    ROTATE_LOCK_VAL=""
+}
+
 rotate_logs() {
     _rl_max=$((LOG_MAX_KB * 1024))
     _rl_keep=$((LOG_KEEP_KB * 1024))
+    _rl_lrc=0
+    rotate_lock_acquire || _rl_lrc=$?
+    if [ "$_rl_lrc" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$_rl_lrc" -eq 2 ]; then
+        for _rl_file in "$CLIENT_LOG" "$SUP_LOG" "$WATCHDOG_LOG"; do
+            [ -f "$_rl_file" ] || continue
+            _rl_sz="$(wc -c < "$_rl_file" 2>/dev/null | tr -d ' \t\r\n')"
+            is_uint_str "$_rl_sz" && [ "$_rl_sz" -gt "$_rl_max" ] && : > "$_rl_file" 2>/dev/null || true
+        done
+        return 0
+    fi
     for _rl_file in "$CLIENT_LOG" "$SUP_LOG" "$WATCHDOG_LOG"; do
         rotate_one_log "$_rl_file" "$_rl_max" "$_rl_keep"
     done
+    rotate_lock_release
     return 0
 }
 
@@ -1211,6 +1369,7 @@ load_state() {
     ST_LAST_AISTUDIO_VERDICT=""
     ST_LAST_CUSTOM_CHECK="0"
     ST_LAST_CUSTOM_VERDICT=""
+    ST_LAST_CUSTOM_SIG=""
     ST_LAST_SERVER_REGION=""
     ST_LAST_TUNNELS_COUNT=""
     ST_LAST_POOL_DEGRADED="0"
@@ -1252,6 +1411,7 @@ load_state() {
                 last_aistudio_verdict) ST_LAST_AISTUDIO_VERDICT=$_st_val ;;
                 last_custom_check) ST_LAST_CUSTOM_CHECK=$_st_val ;;
                 last_custom_verdict) ST_LAST_CUSTOM_VERDICT=$_st_val ;;
+                last_custom_sig) ST_LAST_CUSTOM_SIG=$_st_val ;;
                 last_server_region) ST_LAST_SERVER_REGION=$_st_val ;;
                 last_tunnels_count) ST_LAST_TUNNELS_COUNT=$_st_val ;;
                 last_pool_degraded) ST_LAST_POOL_DEGRADED=$_st_val ;;
@@ -1288,6 +1448,7 @@ load_state() {
     ST_LAST_GEMINI_VERDICT="$(printf '%s' "$ST_LAST_GEMINI_VERDICT" | tr -cd 'A-Za-z0-9._-')"
     ST_LAST_AISTUDIO_VERDICT="$(printf '%s' "$ST_LAST_AISTUDIO_VERDICT" | tr -cd 'A-Za-z0-9._-')"
     ST_LAST_CUSTOM_VERDICT="$(printf '%s' "$ST_LAST_CUSTOM_VERDICT" | tr -cd 'A-Za-z0-9._-')"
+    ST_LAST_CUSTOM_SIG="$(printf '%s' "$ST_LAST_CUSTOM_SIG" | tr -cd 'A-Za-z0-9._-')"
     is_uint_str "$ST_SLOW_FAIL_COUNT" || ST_SLOW_FAIL_COUNT="0"
     is_uint_str "$ST_GENERATION" || ST_GENERATION="0"
     is_uint_str "$ST_ROTATION_COUNT" || ST_ROTATION_COUNT="0"
@@ -1355,6 +1516,7 @@ write_state() {
         printf 'last_aistudio_verdict=%s\n' "$ST_LAST_AISTUDIO_VERDICT"
         printf 'last_custom_check=%s\n' "$ST_LAST_CUSTOM_CHECK"
         printf 'last_custom_verdict=%s\n' "$ST_LAST_CUSTOM_VERDICT"
+        printf 'last_custom_sig=%s\n' "$ST_LAST_CUSTOM_SIG"
         printf 'last_server_region=%s\n' "$ST_LAST_SERVER_REGION"
         printf 'last_tunnels_count=%s\n' "$ST_LAST_TUNNELS_COUNT"
         printf 'last_pool_degraded=%s\n' "$ST_LAST_POOL_DEGRADED"
@@ -1403,6 +1565,15 @@ finish_state() {
     ST_LAST_REASON=$_fs_reason
     ST_LAST_CHECK=$_fs_now
     ST_UPDATED=$_fs_now
+    # Align timestamps of checks executed in this cycle with ST_LAST_CHECK so
+    # *_CHECK_INTERVAL_SEC=0 checks taking >5s are not falsely marked stale.
+    if [ "$_fs_state" = "OK" ] || [ "$_fs_state" = "BACKOFF" ]; then
+        [ "$GOOGLE_RAN" = "1" ] && ST_LAST_GOOGLE_CHECK=$_fs_now
+        [ "$CAND_YT_RAN" = "1" ] && ST_LAST_YOUTUBE_CHECK=$_fs_now
+        [ "$CAND_GM_RAN" = "1" ] && ST_LAST_GEMINI_CHECK=$_fs_now
+        [ "$CAND_AI_RAN" = "1" ] && ST_LAST_AISTUDIO_CHECK=$_fs_now
+        [ "$CAND_CU_RAN" = "1" ] && ST_LAST_CUSTOM_CHECK=$_fs_now
+    fi
     if [ "$_fs_state" = "OK" ]; then
         ST_LAST_SUCCESS=$_fs_now
         ST_LAST_ERROR_CLASS="none"
@@ -1416,7 +1587,11 @@ finish_state() {
         esac
     fi
 
-    write_state || true
+    if ! write_state; then
+        log_msg "error: cannot persist state file: $STATE_FILE"
+        printf 'psiphon-watchdog: cannot persist result to %s\n' "$STATE_FILE" >&2
+        exit 5
+    fi
     log_msg "summary: state=$ST_STATE result=$ST_LAST_RESULT reason=$ST_LAST_REASON error_class=$ST_LAST_ERROR_CLASS exit=$_fs_rc generation=$ST_GENERATION slow_fail_count=$ST_SLOW_FAIL_COUNT rotation_performed=$ST_ROTATION_PERFORMED rotation_suppressed=$ST_ROTATION_SUPPRESSED exit_ip=${ST_LAST_EXIT_IP:-none} country=${ST_LAST_COUNTRY:-none} google_country=${ST_LAST_GOOGLE_COUNTRY:-none}"
     print_summary
     exit "$_fs_rc"
@@ -1452,6 +1627,7 @@ apply_google_commit() {
     if [ "$CAND_CU_RAN" = "1" ]; then
         ST_LAST_CUSTOM_CHECK=$CAND_CU_CHECK
         ST_LAST_CUSTOM_VERDICT=$CAND_CU_VERDICT
+        ST_LAST_CUSTOM_SIG=$CAND_CU_SIG
     fi
 }
 
@@ -1741,6 +1917,7 @@ cleanup() {
         kill "$SLEEP_PID" 2>/dev/null || true
         SLEEP_PID=""
     fi
+    rotate_lock_release 2>/dev/null || true
     if [ "$LOCK_OWNED" = "1" ]; then
         rotate_logs 2>/dev/null || true
         if [ -n "${LOCK_TOKEN:-}" ] && [ -L "$CHECK_LOCK" ] && \
@@ -1748,7 +1925,8 @@ cleanup() {
             rm -f "$CHECK_LOCK" 2>/dev/null || true
         fi
     fi
-    rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" 2>/dev/null || true
+    rm -f "$STATE_TMP" "$ROTATE_TMP" "$TRACE_BODY" "$GOOGLE_BODY" \
+          "$CLIENT_LOG.1.tmp.$$" "$SUP_LOG.1.tmp.$$" "$WATCHDOG_LOG.1.tmp.$$" 2>/dev/null || true
     return 0
 }
 
@@ -1906,6 +2084,7 @@ reset_candidates() {
     CAND_CU_RAN=0
     CAND_CU_CHECK=0
     CAND_CU_VERDICT=""
+    CAND_CU_SIG=""
     NOTICES_PARSED=0
     CAND_SERVER_REGION=""
     CAND_TUNNELS_COUNT=""
@@ -1927,6 +2106,7 @@ restore_eval_generation_reset() {
         ST_LAST_AISTUDIO_VERDICT=$SAVED_ST_AI_VERDICT
         ST_LAST_CUSTOM_CHECK=$SAVED_ST_CU_CHECK
         ST_LAST_CUSTOM_VERDICT=$SAVED_ST_CU_VERDICT
+        ST_LAST_CUSTOM_SIG=$SAVED_ST_CU_SIG
         ST_LAST_SERVER_REGION=$SAVED_ST_SERVER_REGION
         ST_LAST_TUNNELS_COUNT=$SAVED_ST_TUNNELS_COUNT
         ST_LAST_POOL_DEGRADED=$SAVED_ST_POOL_DEGRADED
@@ -1941,16 +2121,24 @@ fetch_trace() {
     TRACE_RC=0
     TRACE_PERR=""
     rm -f "$TRACE_BODY" 2>/dev/null || true
-    curl -q -sS --connect-timeout 5 --max-time 10 \
-        --socks5-hostname "127.0.0.1:$SOCKS_PORT" -o "$TRACE_BODY" \
-        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
+    _ft_http="$(curl -q -sS --connect-timeout 5 --max-time 10 \
+        --max-filesize 16384 \
+        --socks5-hostname "127.0.0.1:$SOCKS_PORT" --noproxy "" \
+        -o "$TRACE_BODY" -w '%{http_code}' \
+        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null)"
     TRACE_RC=$?
+    _ft_http="$(printf '%s' "$_ft_http" | tr -d ' \t\r\n')"
     if is_local_curl_rc "$TRACE_RC"; then
         TRACE_STATUS="local"
         return 0
     fi
     if [ "$TRACE_RC" -ne 0 ]; then
         TRACE_STATUS="failed"
+        return 0
+    fi
+    if [ "$_ft_http" != "200" ]; then
+        TRACE_PERR="http-${_ft_http:-000}"
+        TRACE_STATUS="unparsed"
         return 0
     fi
     _ft_ip=""
@@ -2220,18 +2408,28 @@ evaluate_tunnel() {
             _et_yt_last=$ST_LAST_GOOGLE_CHECK
         fi
         if service_due "$_et_yt_last" "$EFF_YOUTUBE_INTERVAL" "$_et_mode"; then
-            _et_yt_probe="$(wd_probe_bin 2>/dev/null || true)"
+            _et_yt_probe=""
+            if [ "$YOUTUBE_CAPTCHA_CHECK" = "1" ] || [ "$YOUTUBE_COMMENTS_CHECK" = "1" ]; then
+                if [ "$PROBE_ENGINE" = "utls" ]; then
+                    log_msg "PROBE_ENGINE=utls: YouTube captcha/comments check requested; using psiphon-check-youtube helper"
+                fi
+            else
+                select_probe || true
+                _et_yt_probe=$WD_PROBE_PATH
+            fi
             _et_yt_bin=""
             if [ -n "$_et_yt_probe" ]; then
                 _et_yt_seek_flag=""
                 [ "$SEEK_GL_RU" = "1" ] && _et_yt_seek_flag="--seek-gl-ru"
-                # shellcheck disable=SC2086  # optional flag
+                _et_yt_stalled_flag=""
+                [ "$EFF_YOUTUBE_STALLED" = "1" ] && _et_yt_stalled_flag="--stalled-check"
+                # shellcheck disable=SC2086  # optional flags
                 _et_yt_out="$("$_et_yt_probe" --kv --mode youtube \
                     --socks "127.0.0.1:$SOCKS_PORT" \
                     --profile "$PROBE_TLS_PROFILE" \
                     --server-region "$CAND_SERVER_REGION" \
                     --deny "$DENY_REGIONS" \
-                    $_et_yt_seek_flag 2>/dev/null)"
+                    $_et_yt_seek_flag $_et_yt_stalled_flag 2>/dev/null)"
                 _et_yt_rc=$?
                 _et_yt_bin="probe"
             else
@@ -2248,6 +2446,13 @@ evaluate_tunnel() {
                         --stalled-check "$EFF_YOUTUBE_STALLED" 2>/dev/null)"
                     _et_yt_rc=$?
                 fi
+            fi
+            if [ -z "$_et_yt_bin" ]; then
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="youtube-helper-missing"
+                ERROR_CLASS="local"
+                return 0
             fi
             if [ -n "$_et_yt_bin" ]; then
                 parse_check_output "$_et_yt_out"
@@ -2312,7 +2517,8 @@ evaluate_tunnel() {
     # Level 4b: Gemini check
     if [ "$EFF_CHECK_GEMINI" = "1" ]; then
         if service_due "$ST_LAST_GEMINI_CHECK" "$GEMINI_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_gm_probe="$(wd_probe_bin 2>/dev/null || true)"
+            select_probe || true
+            _et_gm_probe=$WD_PROBE_PATH
             _et_gm_bin=""
             if [ -n "$_et_gm_probe" ]; then
                 _et_gm_out="$("$_et_gm_probe" --kv --mode gemini \
@@ -2330,6 +2536,13 @@ evaluate_tunnel() {
                         --gemini 1 --aistudio 0 2>/dev/null)"
                     _et_gm_rc=$?
                 fi
+            fi
+            if [ -z "$_et_gm_bin" ]; then
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="gemini-helper-missing"
+                ERROR_CLASS="local"
+                return 0
             fi
             if [ -n "$_et_gm_bin" ]; then
                 parse_check_output "$_et_gm_out"
@@ -2375,7 +2588,8 @@ evaluate_tunnel() {
     # Level 4c: Google AI Studio check
     if [ "$EFF_CHECK_AISTUDIO" = "1" ]; then
         if service_due "$ST_LAST_AISTUDIO_CHECK" "$AISTUDIO_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_ai_probe="$(wd_probe_bin 2>/dev/null || true)"
+            select_probe || true
+            _et_ai_probe=$WD_PROBE_PATH
             _et_ai_bin=""
             if [ -n "$_et_ai_probe" ]; then
                 _et_ai_out="$("$_et_ai_probe" --kv --mode aistudio \
@@ -2393,6 +2607,13 @@ evaluate_tunnel() {
                         --gemini 0 --aistudio 1 2>/dev/null)"
                     _et_ai_rc=$?
                 fi
+            fi
+            if [ -z "$_et_ai_bin" ]; then
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="aistudio-helper-missing"
+                ERROR_CLASS="local"
+                return 0
             fi
             if [ -n "$_et_ai_bin" ]; then
                 parse_check_output "$_et_ai_out"
@@ -2436,9 +2657,20 @@ evaluate_tunnel() {
     fi
 
     # Level 4d: Custom HTTPS service check
-    if [ "$EFF_CHECK_CUSTOM" = "1" ] && [ -n "$CUSTOM_CHECK_URL" ]; then
-        if service_due "$ST_LAST_CUSTOM_CHECK" "$CUSTOM_CHECK_INTERVAL_SEC" "$_et_mode"; then
-            _et_cu_probe="$(wd_probe_bin 2>/dev/null || true)"
+    if [ "$EFF_CHECK_CUSTOM" = "1" ]; then
+        if [ -z "$CUSTOM_CHECK_URL" ]; then
+            EVAL_OUTCOME="local_error"
+            EVAL_RESULT="custom-url-missing"
+            EVAL_REASON="custom-url-missing"
+            ERROR_CLASS="local"
+            return 0
+        fi
+        _et_cu_sig="$(custom_config_sig)"
+        if [ "$ST_LAST_CUSTOM_VERDICT" = "custom-failed" ] || \
+           [ "$ST_LAST_CUSTOM_SIG" != "$_et_cu_sig" ] || \
+           service_due "$ST_LAST_CUSTOM_CHECK" "$CUSTOM_CHECK_INTERVAL_SEC" "$_et_mode"; then
+            select_probe || true
+            _et_cu_probe=$WD_PROBE_PATH
             _et_cu_bin=""
             if [ -n "$_et_cu_probe" ]; then
                 _et_cu_rot_flag=""
@@ -2467,6 +2699,13 @@ evaluate_tunnel() {
                     _et_cu_rc=$?
                 fi
             fi
+            if [ -z "$_et_cu_bin" ]; then
+                EVAL_OUTCOME="local_error"
+                EVAL_RESULT="local-error"
+                EVAL_REASON="custom-helper-missing"
+                ERROR_CLASS="local"
+                return 0
+            fi
             if [ -n "$_et_cu_bin" ]; then
                 parse_check_output "$_et_cu_out"
                 if [ "$_et_cu_rc" -eq 5 ]; then
@@ -2479,6 +2718,7 @@ evaluate_tunnel() {
                 CAND_CU_RAN=1
                 CAND_CU_CHECK=$NOW
                 CAND_CU_VERDICT="${CHK_VERDICT:-inconclusive}"
+                CAND_CU_SIG=$_et_cu_sig
                 case "$_et_cu_rc" in
                     0) ;;
                     2)
@@ -2494,17 +2734,6 @@ evaluate_tunnel() {
                         ;;
                 esac
             fi
-        else
-            case "$ST_LAST_CUSTOM_VERDICT" in
-                custom-failed)
-                    EVAL_OUTCOME="failure"
-                    EVAL_RESULT="custom-failed"
-                    EVAL_REASON="cached-custom-failed"
-                    EVAL_FAILURE="custom-failed"
-                    ERROR_CLASS="endpoint"
-                    return 0
-                    ;;
-            esac
         fi
     fi
 
@@ -2795,6 +3024,7 @@ handle_failure() {
         ST_LAST_AISTUDIO_VERDICT=""
         ST_LAST_CUSTOM_CHECK="0"
         ST_LAST_CUSTOM_VERDICT=""
+        ST_LAST_CUSTOM_SIG=""
         # Old-generation trace/service candidates must not leak into the new
         # generation's readiness timeout or immediate re-check.
         reset_candidates
@@ -2816,22 +3046,6 @@ handle_failure() {
                 finish_state STARTING generation-changed generation-changed 4
             fi
             read_client_notices
-    if [ "$TUNNEL_POOL_SIZE" -gt 1 ] && [ "$NOTICES_PARSED" = "1" ] && is_uint_str "$CAND_TUNNELS_COUNT"; then
-        if [ "$CAND_TUNNELS_COUNT" -eq 0 ]; then
-            CAND_POOL_DEGRADED="1"
-            EVAL_OUTCOME="failure"
-            EVAL_RESULT="tunnel-dead"
-            EVAL_REASON="tunnels-zero"
-            EVAL_FAILURE="tunnel-dead"
-            ERROR_CLASS="endpoint"
-            return 0
-        elif [ "$CAND_TUNNELS_COUNT" -lt "$TUNNEL_POOL_SIZE" ]; then
-            CAND_POOL_DEGRADED="1"
-            log_msg "tunnel pool degraded: active=$CAND_TUNNELS_COUNT/$TUNNEL_POOL_SIZE"
-        else
-            CAND_POOL_DEGRADED="0"
-        fi
-    fi
             if [ "$NOTICES_PARSED" = "1" ] && [ "$CAND_TUNNELS_COUNT" = "0" ]; then
                 _hf_tnow=$(mono_now)
                 if [ "$_hf_tnow" -ge "$_hf_rdeadline" ]; then
@@ -3093,6 +3307,7 @@ if [ "$ST_GENERATION" != "$CUR_GEN" ]; then
     SAVED_ST_AI_VERDICT=$ST_LAST_AISTUDIO_VERDICT
     SAVED_ST_CU_CHECK=$ST_LAST_CUSTOM_CHECK
     SAVED_ST_CU_VERDICT=$ST_LAST_CUSTOM_VERDICT
+    SAVED_ST_CU_SIG=$ST_LAST_CUSTOM_SIG
     SAVED_ST_SERVER_REGION=$ST_LAST_SERVER_REGION
     SAVED_ST_TUNNELS_COUNT=$ST_LAST_TUNNELS_COUNT
     SAVED_ST_POOL_DEGRADED=$ST_LAST_POOL_DEGRADED
@@ -3103,6 +3318,8 @@ if [ "$ST_GENERATION" != "$CUR_GEN" ]; then
     ST_LAST_TUNNELS_COUNT=""
     ST_LAST_POOL_DEGRADED="0"
     ST_LAST_POOL_UNIQUE_IPS="0"
+    ST_LAST_GOOGLE_CHECK="0"
+    ST_LAST_GOOGLE_COUNTRY=""
     ST_LAST_YOUTUBE_CHECK="0"
     ST_LAST_YOUTUBE_VERDICT=""
     ST_LAST_GEMINI_CHECK="0"
@@ -3111,10 +3328,7 @@ if [ "$ST_GENERATION" != "$CUR_GEN" ]; then
     ST_LAST_AISTUDIO_VERDICT=""
     ST_LAST_CUSTOM_CHECK="0"
     ST_LAST_CUSTOM_VERDICT=""
-    if [ "$WATCHDOG_PROFILE" = "google" ] || [ "$CHECK_YOUTUBE" = "1" ]; then
-        ST_LAST_GOOGLE_CHECK="0"
-        ST_LAST_GOOGLE_COUNTRY=""
-    fi
+    ST_LAST_CUSTOM_SIG=""
 fi
 
 evaluate_tunnel normal

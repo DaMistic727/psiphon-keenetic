@@ -22,6 +22,7 @@ live_fail_code=000
 live_after_speed_rc=""
 live_after_speed_code=""
 trace_rc=0
+trace_code=200
 trace_ip=198.51.100.10
 trace_loc=US
 trace_body_file=""
@@ -171,12 +172,14 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --noproxy)
-            noproxy=1
             shift
-            if [ "$#" -gt 0 ]; then shift; fi
+            if [ "$#" -gt 0 ]; then
+                [ -n "$1" ] && noproxy=1
+                shift
+            fi
             ;;
         --noproxy=*)
-            noproxy=1
+            [ -n "${1#--noproxy=}" ] && noproxy=1
             shift
             ;;
         --connect-timeout|--max-time|--max-filesize|--proto|-H|-b|-c|-d|--data|--data-raw|--data-urlencode|-X)
@@ -305,6 +308,7 @@ case "$cat" in
         ;;
     trace)
         rc=$trace_rc
+        code=$trace_code
         if [ -n "$trace_body_file" ] && [ -r "$trace_body_file" ]; then
             body_file=$trace_body_file
         else

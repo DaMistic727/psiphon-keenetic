@@ -69,6 +69,13 @@ case "$TOOL" in
         exit 0
         ;;
     od)
+        case " $* " in
+            *" -j5 "*) ;;
+            *)
+                _od_real=${P3_REAL_OD:-/usr/bin/od}
+                exec "$_od_real" "$@"
+                ;;
+        esac
         log_call "args=$*"
         if [ "$(conf_get od_fail 0)" = "1" ]; then
             exit 1
@@ -191,13 +198,13 @@ case "$TOOL" in
                         shift
                     fi
                     ;;
-                -w|--write-out|--connect-timeout|--max-time|--retry|--retry-delay|-m|-A|-H|-e|-x|-U|--user-agent|--header|--proxy|--noproxy)
+                -w|--write-out|--connect-timeout|--max-time|--retry|--retry-delay|-m|-A|-H|-e|-x|-U|--user-agent|--header|--proxy|--noproxy|--proto|--proto-redir)
                     shift
                     if [ "$#" -gt 0 ]; then
                         shift
                     fi
                     ;;
-                --write-out=*|--connect-timeout=*|--max-time=*|--retry=*|--retry-delay=*|--noproxy=*|--proxy=*)
+                --write-out=*|--connect-timeout=*|--max-time=*|--retry=*|--retry-delay=*|--noproxy=*|--proxy=*|--proto=*|--proto-redir=*)
                     shift
                     ;;
                 --)

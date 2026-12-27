@@ -19,6 +19,30 @@ umask 077
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
 CR="$(printf '\r')"
 
 INSTANCE="${PSIPHON_INSTANCE:-default}"
@@ -37,19 +61,334 @@ esac
 
 if [ "$INSTANCE" = "default" ]; then
     SETTINGS="$PREFIX/etc/psiphon/settings.conf"
+    NDM_MARKER="$PREFIX/etc/psiphon/ndm.interface"
 else
     SETTINGS="$PREFIX/etc/psiphon/instances/$INSTANCE/settings.conf"
+    NDM_MARKER="$PREFIX/etc/psiphon/instances/$INSTANCE/ndm.interface"
 fi
+NDM_LOCK="$ROOT/tmp/psiphon/ndm.lock"
+NDM_LOCK_OWNED=0
+NDM_LOCK_TOKEN=""
 
 OWN_DESC="psiphon-keenetic ($INSTANCE)"
-SOCKS_PORT="10810"
+SOCKS_PORT=""
+NDMC_TIMEOUT_SEC="${PSIPHON_NDMC_TIMEOUT:-15}"
+case "$NDMC_TIMEOUT_SEC" in
+    ''|*[!0-9]*|0*) NDMC_TIMEOUT_SEC=15 ;;
+esac
+[ "$NDMC_TIMEOUT_SEC" -le 120 ] 2>/dev/null || NDMC_TIMEOUT_SEC=120
+
+NDM_WORK_DIR=""
+ndm_pid_alive() {
+    _npa_pid=${1:-}
+    case "$_npa_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_npa_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$_npa_pid/stat" ]; then
+        _npa_st="$(sed 's/^.*) //' "/proc/$_npa_pid/stat" 2>/dev/null | awk '{print $1}')"
+        [ -n "$_npa_st" ] && [ "$_npa_st" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        _npa_st="$(ps -o stat= -p "$_npa_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_npa_st" ] || return 1
+        case "$_npa_st" in Z*) return 1 ;; esac
+    fi
+    return 0
+}
+
+ndm_proc_identity() {
+    _npi_pid=$1
+    case "$_npi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_npi_pid/stat" ]; then
+        _npi_rest="$(sed 's/^.*) //' "/proc/$_npi_pid/stat" 2>/dev/null)" || return 1
+        _npi_st="$(printf '%s\n' "$_npi_rest" | awk '{print $1}')"
+        _npi_start="$(printf '%s\n' "$_npi_rest" | awk '{print $20}')"
+        case "$_npi_st" in ''|Z*) return 1 ;; esac
+        case "$_npi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_npi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _npi_st="$(ps -o stat= -p "$_npi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_npi_st" ] || return 1
+        case "$_npi_st" in Z*) return 1 ;; esac
+        _npi_start="$(ps -o lstart= -p "$_npi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_npi_start" ] || _npi_start="alive"
+        printf 'ps:%s\n' "$_npi_start"
+        return 0
+    fi
+    kill -0 "$_npi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+_nlg_id=""
+NDM_LOCK_GATE="${NDM_LOCK}.gate"
+
+ndm_gate_sid() {
+    _ngs_s="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_ngs_s" ] || _ngs_s="x"
+    printf '%s\n' "$_ngs_s"
+}
+
+ndm_gate_live() {
+    _ngl_pid=${1%%-*}
+    _ngl_sid=${1#*-}
+    case "$_ngl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_ngl_sid" ] && [ "$_ngl_sid" != "$1" ] || return 1
+    _ngl_cur="$(ndm_proc_identity "$_ngl_pid" 2>/dev/null || true)"
+    [ -n "$_ngl_cur" ] || return 1
+    _ngl_cs="$(ndm_gate_sid "$_ngl_cur")"
+    [ "$_ngl_cs" = "$_ngl_sid" ]
+}
+
+ndm_gate_leave() {
+    if [ -n "${_nlg_id:-}" ]; then
+        rm -f "$NDM_LOCK_GATE/c.$_nlg_id" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null || true
+        rmdir "$NDM_LOCK_GATE" 2>/dev/null || true
+        _nlg_id=""
+    fi
+    return 0
+}
+
+ndm_gate_enter() {
+    _nge_timeout=${1:-10}
+    _nge_deadline=$(( $(date +%s) + _nge_timeout ))
+    _nge_pid=$$
+    _nge_self="$(ndm_proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _nge_sid="$(ndm_gate_sid "$_nge_self")"
+    _nlg_id="$_nge_pid-$_nge_sid"
+
+    if [ -L "$NDM_LOCK_GATE" ]; then
+        _nge_leg="$(readlink "$NDM_LOCK_GATE" 2>/dev/null || true)"
+        _nge_lpid=${_nge_leg%%|*}
+        _nge_lpid=${_nge_lpid%%:*}
+        if ! ndm_pid_alive "$_nge_lpid"; then
+            rm -f "$NDM_LOCK_GATE" 2>/dev/null || true
+        fi
+    fi
+
+    _nge_made=0
+    _nge_n=0
+    while [ "$_nge_n" -lt 3 ]; do
+        _nge_n=$((_nge_n + 1))
+        mkdir -p "$NDM_LOCK_GATE" 2>/dev/null || continue
+        rm -f "$NDM_LOCK_GATE/c.$_nlg_id" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null || true
+        if ln -s "choosing" "$NDM_LOCK_GATE/c.$_nlg_id" 2>/dev/null; then
+            _nge_made=1
+            break
+        fi
+    done
+    if [ "$_nge_made" != 1 ]; then
+        _nlg_id=""
+        return 1
+    fi
+
+    _nge_max=0
+    set +f
+    for _nge_f in "$NDM_LOCK_GATE"/t.*; do
+        [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+        _nge_b=${_nge_f##*/}
+        _nge_fid=${_nge_b#t.}
+        [ "$_nge_fid" = "$_nlg_id" ] && continue
+        if ! ndm_gate_live "$_nge_fid"; then
+            rm -f "$_nge_f" 2>/dev/null || true
+            continue
+        fi
+        _nge_tval="$(readlink "$_nge_f" 2>/dev/null || true)"
+        case "$_nge_tval" in ''|*[!0-9]*) _nge_tval=0 ;; esac
+        if [ "$_nge_tval" -gt "$_nge_max" ] 2>/dev/null; then
+            _nge_max=$_nge_tval
+        fi
+    done
+    set -f
+    _nge_ticket=$((_nge_max + 1))
+    if ! ln -s "$_nge_ticket" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null; then
+        ndm_gate_leave
+        return 1
+    fi
+    rm -f "$NDM_LOCK_GATE/c.$_nlg_id" 2>/dev/null || true
+
+    _nge_spin=0
+    while :; do
+        _nge_waiting=0
+        _nge_ahead=0
+        set +f
+        for _nge_f in "$NDM_LOCK_GATE"/c.*; do
+            [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+            _nge_b=${_nge_f##*/}
+            _nge_fid=${_nge_b#c.}
+            [ "$_nge_fid" = "$_nlg_id" ] && continue
+            if ndm_gate_live "$_nge_fid"; then
+                _nge_waiting=1
+            else
+                rm -f "$_nge_f" 2>/dev/null || true
+            fi
+        done
+        for _nge_f in "$NDM_LOCK_GATE"/t.*; do
+            [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+            _nge_b=${_nge_f##*/}
+            _nge_fid=${_nge_b#t.}
+            [ "$_nge_fid" = "$_nlg_id" ] && continue
+            if ! ndm_gate_live "$_nge_fid"; then
+                rm -f "$_nge_f" 2>/dev/null || true
+                continue
+            fi
+            _nge_tval="$(readlink "$_nge_f" 2>/dev/null || true)"
+            case "$_nge_tval" in ''|*[!0-9]*) _nge_tval=0 ;; esac
+            _nge_fpid=${_nge_fid%%-*}
+            if [ "$_nge_tval" -lt "$_nge_ticket" ] 2>/dev/null; then
+                _nge_ahead=1
+            elif [ "$_nge_tval" -eq "$_nge_ticket" ] 2>/dev/null && \
+                 [ "$_nge_fpid" -lt "$_nge_pid" ] 2>/dev/null; then
+                _nge_ahead=1
+            fi
+        done
+        set -f
+        if [ "$_nge_waiting" = 0 ] && [ "$_nge_ahead" = 0 ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$_nge_deadline" ] 2>/dev/null; then
+            ndm_gate_leave
+            return 1
+        fi
+        if [ "$_nge_spin" -lt 8 ]; then
+            _nge_spin=$((_nge_spin + 1))
+            continue
+        fi
+        sleep 1
+    done
+}
+
+ndm_lock_release() {
+    if [ "$NDM_LOCK_OWNED" = 1 ] && [ -n "$NDM_LOCK_TOKEN" ]; then
+        _nlr_gate=0
+        if [ -z "${_nlg_id:-}" ] && ndm_gate_enter 5; then
+            _nlr_gate=1
+        fi
+        if [ -L "$NDM_LOCK" ] && [ "$(readlink "$NDM_LOCK" 2>/dev/null || true)" = "$NDM_LOCK_TOKEN" ]; then
+            rm -f "$NDM_LOCK" 2>/dev/null || true
+        fi
+        if [ "$_nlr_gate" = 1 ]; then
+            ndm_gate_leave
+        fi
+    fi
+    NDM_LOCK_OWNED=0
+    NDM_LOCK_TOKEN=""
+    ndm_gate_leave
+}
+
+ndm_lock_acquire() {
+    _nla_op=$1
+    mkdir -p "${NDM_LOCK%/*}" 2>/dev/null || return 1
+    chmod 700 "${NDM_LOCK%/*}" 2>/dev/null || true
+    _nla_self="$(ndm_proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _nla_tok="$$|$_nla_self|$_nla_op"
+    _nla_try=0
+    while [ "$_nla_try" -lt 15 ]; do
+        _nla_try=$((_nla_try + 1))
+        if ! ndm_gate_enter 5; then
+            sleep 1
+            continue
+        fi
+        if [ -L "$NDM_LOCK" ]; then
+            _nla_cur="$(readlink "$NDM_LOCK" 2>/dev/null || true)"
+            _nla_pid=${_nla_cur%%|*}
+            _nla_rest=${_nla_cur#*|}
+            _nla_id_tok=${_nla_rest%%|*}
+            if [ "$_nla_pid" = "$_nla_cur" ]; then
+                _nla_pid=${_nla_cur%%:*}
+                _nla_id_tok=""
+            fi
+            _nla_live=0
+            case "$_nla_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if ndm_pid_alive "$_nla_pid"; then
+                        if [ -n "$_nla_id_tok" ] && [ "$_nla_id_tok" != "alive" ]; then
+                            _nla_live_id="$(ndm_proc_identity "$_nla_pid" 2>/dev/null || true)"
+                            [ -n "$_nla_live_id" ] && [ "$_nla_live_id" = "$_nla_id_tok" ] && _nla_live=1
+                        else
+                            _nla_live=1
+                        fi
+                    fi ;;
+            esac
+            if [ "$_nla_live" = 1 ]; then
+                ndm_gate_leave
+                sleep 1
+                continue
+            fi
+            rm -f "$NDM_LOCK" 2>/dev/null || true
+        elif [ -e "$NDM_LOCK" ]; then
+            ndm_gate_leave
+            printf 'psiphon-ndm: unexpected non-symlink lock %s\n' "$NDM_LOCK" >&2
+            return 1
+        fi
+        if ln -s "$_nla_tok" "$NDM_LOCK" 2>/dev/null; then
+            NDM_LOCK_OWNED=1
+            NDM_LOCK_TOKEN="$_nla_tok"
+            ndm_gate_leave
+            return 0
+        fi
+        ndm_gate_leave
+        printf 'psiphon-ndm: cannot create lock %s\n' "$NDM_LOCK" >&2
+        return 1
+    done
+    printf 'psiphon-ndm: another NDM operation is in progress (%s)\n' "$NDM_LOCK" >&2
+    return 1
+}
+
+write_ndm_marker() {
+    _wnm_if=$1
+    _wnm_dir=${NDM_MARKER%/*}
+    mkdir -p "$_wnm_dir" 2>/dev/null || return 1
+    _wnm_tmp=$(umask 077; mktemp "${NDM_MARKER}.tmp.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$_wnm_if" > "$_wnm_tmp" 2>/dev/null; then
+        rm -f "$_wnm_tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 600 "$_wnm_tmp" 2>/dev/null || { rm -f "$_wnm_tmp" 2>/dev/null || true; return 1; }
+    mv -f "$_wnm_tmp" "$NDM_MARKER" 2>/dev/null || { rm -f "$_wnm_tmp" 2>/dev/null || true; return 1; }
+    return 0
+}
+
+remove_ndm_marker() {
+    rm -f "$NDM_MARKER" 2>/dev/null || true
+}
+
+cleanup_ndm() {
+    ndm_lock_release
+    if [ -n "${NDM_WORK_DIR:-}" ]; then
+        rm -rf "$NDM_WORK_DIR" 2>/dev/null || true
+        NDM_WORK_DIR=""
+    fi
+}
+trap 'cleanup_ndm' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ensure_work_dir() {
+    [ -n "$NDM_WORK_DIR" ] && [ -d "$NDM_WORK_DIR" ] && return 0
+    _ewd_base="${TMPDIR:-/tmp}"
+    [ -z "$ROOT" ] || _ewd_base="$ROOT/tmp"
+    mkdir -p "$_ewd_base" 2>/dev/null || return 1
+    NDM_WORK_DIR=$(umask 077; mktemp -d "$_ewd_base/psiphon-ndm.XXXXXX" 2>/dev/null) || return 1
+    return 0
+}
 
 usage() {
-    printf 'usage: psiphon-ndm {status|setup [--interface ProxyN] [--yes]|remove [--interface ProxyN] [--yes]}\n'
+    printf 'usage: psiphon-ndm {status|setup [--interface ProxyN] --yes|remove [--interface ProxyN] --yes}\n'
 }
 
 load_socks_port() {
-    [ -r "$SETTINGS" ] || return 0
+    SOCKS_PORT=""
+    _lsp_count=0
+    if [ ! -f "$SETTINGS" ] || [ -L "$SETTINGS" ] || [ ! -r "$SETTINGS" ]; then
+        if [ "$INSTANCE" = "default" ]; then
+            SOCKS_PORT="10810"
+        else
+            SOCKS_PORT="unknown"
+        fi
+        return 1
+    fi
     while IFS= read -r _lsp_line || [ -n "$_lsp_line" ]; do
         _lsp_line=${_lsp_line%"$CR"}
         case "$_lsp_line" in
@@ -60,9 +399,45 @@ load_socks_port() {
                     \'*\') _lsp_val=${_lsp_val#\'}; _lsp_val=${_lsp_val%\'} ;;
                 esac
                 SOCKS_PORT=$_lsp_val
+                _lsp_count=$((_lsp_count + 1))
                 ;;
         esac
     done < "$SETTINGS"
+    if [ "$_lsp_count" -gt 1 ]; then
+        SOCKS_PORT="ambiguous"
+        return 2
+    fi
+    if [ "$_lsp_count" -eq 0 ]; then
+        if [ "$INSTANCE" = "default" ]; then
+            SOCKS_PORT="10810"
+            return 0
+        fi
+        SOCKS_PORT="missing"
+        return 1
+    fi
+    return 0
+}
+
+require_instance_socks_port() {
+    if [ ! -f "$SETTINGS" ] || [ -L "$SETTINGS" ] || [ ! -r "$SETTINGS" ]; then
+        printf 'psiphon-ndm: settings file missing or unreadable for instance %s (%s)\n' "$INSTANCE" "$SETTINGS" >&2
+        return 1
+    fi
+    _risp_rc=0
+    load_socks_port || _risp_rc=$?
+    if [ "$_risp_rc" = 2 ]; then
+        printf 'psiphon-ndm: duplicate SOCKS_PORT entries in %s\n' "$SETTINGS" >&2
+        return 1
+    fi
+    if [ "$_risp_rc" != 0 ]; then
+        printf 'psiphon-ndm: SOCKS_PORT is not configured in %s\n' "$SETTINGS" >&2
+        return 1
+    fi
+    valid_port "$SOCKS_PORT" || {
+        printf 'psiphon-ndm: invalid SOCKS_PORT (%s) in %s\n' "$SOCKS_PORT" "$SETTINGS" >&2
+        return 1
+    }
+    return 0
 }
 
 valid_port() {
@@ -101,8 +476,68 @@ find_ndmc() {
     return 1
 }
 
+NDMC_TIMEOUT_MODE=""
+detect_timeout_mode() {
+    [ -z "$NDMC_TIMEOUT_MODE" ] || return 0
+    if command -v timeout >/dev/null 2>&1; then
+        if timeout -k 1 2 sh -c 'exit 0' >/dev/null 2>&1; then
+            NDMC_TIMEOUT_MODE="timeout-k"
+            return 0
+        fi
+        if timeout 2 sh -c 'exit 0' >/dev/null 2>&1; then
+            NDMC_TIMEOUT_MODE="timeout"
+            return 0
+        fi
+    fi
+    NDMC_TIMEOUT_MODE="posix"
+    return 0
+}
+
+ndmc_run_to_file() {
+    _nrtf_cmd=$1
+    _nrtf_out=$2
+    detect_timeout_mode
+    case "$NDMC_TIMEOUT_MODE" in
+        timeout-k)
+            timeout -k 2 "$NDMC_TIMEOUT_SEC" "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null
+            return $?
+            ;;
+        timeout)
+            timeout "$NDMC_TIMEOUT_SEC" "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null
+            return $?
+            ;;
+        *)
+            "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null &
+            _nrtf_pid=$!
+            (
+                sleep "$NDMC_TIMEOUT_SEC"
+                kill -TERM "$_nrtf_pid" 2>/dev/null || true
+                sleep 2
+                kill -KILL "$_nrtf_pid" 2>/dev/null || true
+            ) </dev/null >/dev/null 2>&1 &
+            _nrtf_killer=$!
+            _nrtf_rc=0
+            wait "$_nrtf_pid" 2>/dev/null || _nrtf_rc=$?
+            kill -TERM "$_nrtf_killer" 2>/dev/null || true
+            wait "$_nrtf_killer" 2>/dev/null || true
+            return "$_nrtf_rc"
+            ;;
+    esac
+}
+
 ndmc_run() {
-    "$NDMC_BIN" -c "$1" 2>/dev/null
+    ensure_work_dir || return 1
+    _nr_tmp="$NDM_WORK_DIR/cmd.out"
+    rm -f "$_nr_tmp" 2>/dev/null || true
+    _nr_rc=0
+    ndmc_run_to_file "$1" "$_nr_tmp" || _nr_rc=$?
+    if [ "$_nr_rc" -ne 0 ]; then
+        rm -f "$_nr_tmp" 2>/dev/null || true
+        return "$_nr_rc"
+    fi
+    cat "$_nr_tmp" 2>/dev/null || true
+    rm -f "$_nr_tmp" 2>/dev/null || true
+    return 0
 }
 
 # Parse KeeneticOS / NetcrazeOS version (e.g. "release: 4.2.1" or "3.9.8")
@@ -110,7 +545,7 @@ ndmc_run() {
 check_os_version() {
     NDM_OS_VERSION="unknown"
     NDM_OS_OK=0
-    _cov_raw="$(ndmc_run "show version" || true)"
+    _cov_raw="$(ndmc_run "show version")" || return 1
     _cov_ver="$(printf '%s\n' "$_cov_raw" | awk '
         /[0-9]+\.[0-9]+/ {
             for (i = 1; i <= NF; i++) {
@@ -133,11 +568,12 @@ check_os_version() {
     if [ "$_cov_maj" -gt 3 ] 2>/dev/null || { [ "$_cov_maj" -eq 3 ] 2>/dev/null && [ "$_cov_min" -ge 9 ] 2>/dev/null; }; then
         NDM_OS_OK=1
     fi
+    return 0
 }
 
 check_proxy_component() {
     NDM_PROXY_COMP=0
-    _cpc_raw="$(ndmc_run "show components" || true)"
+    _cpc_raw="$(ndmc_run "show components")" || return 1
     if printf '%s\n' "$_cpc_raw" | awk '
         {
             s = tolower($0)
@@ -147,51 +583,87 @@ check_proxy_component() {
     '; then
         NDM_PROXY_COMP=1
     fi
+    return 0
 }
 
 # Inspect running-config for Proxy0..Proxy15 interfaces.
-# Sets NDM_OWNED_IF (matching OWN_DESC), NDM_ALL_PROXIES (space-separated),
-# and NDM_FOREIGN_PROXIES (space-separated).
+# Fails closed (returns 1, NDM_SCAN_OK=0) on ndmc error, timeout, empty output,
+# excessive output (>4 MiB), or parse failure.
+# Sets NDM_OWNED_IF (first exact match), NDM_OWNED_IFS (all exact matches),
+# NDM_OWNED_COUNT, NDM_ALL_PROXIES, and NDM_FOREIGN_PROXIES.
 scan_proxy_interfaces() {
+    NDM_SCAN_OK=0
     NDM_OWNED_IF=""
+    NDM_OWNED_IFS=""
+    NDM_OWNED_COUNT=0
     NDM_ALL_PROXIES=""
     NDM_FOREIGN_PROXIES=""
-    _spi_cfg="$(ndmc_run "show running-config" || true)"
-    [ -n "$_spi_cfg" ] || return 0
-    _spi_list="$(printf '%s\n' "$_spi_cfg" | awk -v own="$OWN_DESC" '
-        /^interface Proxy([0-9]|1[0-5])([[:space:]]|$)/ {
+    ensure_work_dir || return 1
+    _spi_file="$NDM_WORK_DIR/running.cfg"
+    rm -f "$_spi_file" 2>/dev/null || true
+    ndmc_run_to_file "show running-config" "$_spi_file" || return 1
+    [ -s "$_spi_file" ] || return 1
+    _spi_bytes=$(wc -c < "$_spi_file" 2>/dev/null | tr -d ' \t\r\n')
+    case "$_spi_bytes" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_spi_bytes" -le 4194304 ] 2>/dev/null || return 1
+    # Reject NDM CLI error output or structurally incomplete running-config
+    # (must contain at least one interface stanza and terminating '!' line).
+    if LC_ALL=C grep -Eq '^(Command::Base error|Core::Ndss)' "$_spi_file" 2>/dev/null; then
+        return 1
+    fi
+    _spi_list="$(NDM_OWN_DESC="$OWN_DESC" awk '
+        function emit(    _x) {
             if (cur != "") {
-                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
-            }
-            cur = $2
-            desc = ""
-            next
-        }
-        /^!/ {
-            if (cur != "") {
-                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
+                print (desc == own ? "OWN:" : "FOREIGN:") cur
             }
             cur = ""
             desc = ""
+        }
+        BEGIN { own = ENVIRON["NDM_OWN_DESC"]; cur = ""; desc = ""; seen_if = 0; seen_bang = 0 }
+        { sub(/\r$/, "") }
+        /^interface[[:space:]]/ {
+            emit()
+            seen_if = 1
+            if (NF == 2 && $2 ~ /^Proxy([0-9]|1[0-5])$/) {
+                cur = $2
+            }
+            next
+        }
+        /^!$/ {
+            emit()
+            seen_bang = 1
+            next
+        }
+        /^!/ {
+            emit()
+            next
+        }
+        /^[^[:space:]!]/ {
+            emit()
             next
         }
         cur != "" && /^[[:space:]]+description[[:space:]]+/ {
             line = $0
             sub(/^[[:space:]]+description[[:space:]]+/, "", line)
-            gsub(/^"|"$|\r$/, "", line)
+            if (line ~ /^".*"$/) {
+                line = substr(line, 2, length(line) - 2)
+            }
             desc = line
         }
         END {
-            if (cur != "") {
-                print (index(desc, own) > 0 ? "OWN:" : "FOREIGN:") cur
-            }
+            emit()
+            if (!seen_if || !seen_bang) exit 2
         }
-    ')"
+    ' "$_spi_file")" || return 1
     for _spi_item in $_spi_list; do
         case "$_spi_item" in
             OWN:*)
                 _spi_if=${_spi_item#OWN:}
                 [ -n "$NDM_OWNED_IF" ] || NDM_OWNED_IF=$_spi_if
+                NDM_OWNED_IFS="${NDM_OWNED_IFS:+$NDM_OWNED_IFS }$_spi_if"
+                NDM_OWNED_COUNT=$((NDM_OWNED_COUNT + 1))
                 NDM_ALL_PROXIES="${NDM_ALL_PROXIES:+$NDM_ALL_PROXIES }$_spi_if"
                 ;;
             FOREIGN:*)
@@ -201,6 +673,8 @@ scan_proxy_interfaces() {
                 ;;
         esac
     done
+    NDM_SCAN_OK=1
+    return 0
 }
 
 word_in_list() {
@@ -250,16 +724,24 @@ probe_capabilities() {
     NDM_OS_VERSION="unknown"
     NDM_OS_OK=0
     NDM_PROXY_COMP=0
+    NDM_SCAN_OK=0
     NDM_CAPABLE=0
     NDM_OWNED_IF=""
+    NDM_OWNED_IFS=""
+    NDM_OWNED_COUNT=0
     NDM_ALL_PROXIES=""
     NDM_FOREIGN_PROXIES=""
     if find_ndmc; then
         NDM_HAVE_NDMC=1
-        check_os_version
-        check_proxy_component
-        scan_proxy_interfaces
-        if [ "$NDM_OS_OK" = 1 ] && [ "$NDM_PROXY_COMP" = 1 ]; then
+        # Initialize shared work dir and timeout detection in parent shell so
+        # command-substitution subshells in check_os_version/check_proxy_component
+        # do not leak /tmp/psiphon-ndm.* directories.
+        ensure_work_dir || true
+        detect_timeout_mode
+        check_os_version || true
+        check_proxy_component || true
+        scan_proxy_interfaces || true
+        if [ "$NDM_OS_OK" = 1 ] && [ "$NDM_PROXY_COMP" = 1 ] && [ "$NDM_SCAN_OK" = 1 ]; then
             NDM_CAPABLE=1
         fi
     fi
@@ -267,15 +749,24 @@ probe_capabilities() {
 }
 
 do_status() {
-    load_socks_port
+    load_socks_port || true
     probe_capabilities
+    _ds_scan="missing"
+    if [ "$NDM_HAVE_NDMC" = 1 ]; then
+        if [ "$NDM_SCAN_OK" = 1 ]; then
+            _ds_scan="ok"
+        else
+            _ds_scan="unknown"
+        fi
+    fi
     printf 'experimental=1\n'
     printf 'ndmc=%s\n' "$([ "$NDM_HAVE_NDMC" = 1 ] && printf available || printf missing)"
     printf 'os_version=%s\n' "$NDM_OS_VERSION"
     printf 'proxy_component=%s\n' "$NDM_PROXY_COMP"
+    printf 'scan=%s\n' "$_ds_scan"
     printf 'capable=%s\n' "$NDM_CAPABLE"
     printf 'instance=%s\n' "$INSTANCE"
-    printf 'socks_port=%s\n' "$SOCKS_PORT"
+    printf 'socks_port=%s\n' "${SOCKS_PORT:-unknown}"
     printf 'interface=%s\n' "${NDM_OWNED_IF:-none}"
     printf 'foreign_interfaces=%s\n' "${NDM_FOREIGN_PROXIES:-none}"
     printf 'coexisting=%s\n' "$NDM_COEXISTING"
@@ -299,13 +790,13 @@ do_setup() {
                 return 2 ;;
         esac
     done
-    : "$_ds_yes"
+    if [ "$_ds_yes" != 1 ]; then
+        printf 'psiphon-ndm: setup modifies router NDM configuration; pass --yes to confirm\n' >&2
+        return 2
+    fi
 
-    load_socks_port
-    valid_port "$SOCKS_PORT" || {
-        printf 'psiphon-ndm: invalid SOCKS_PORT (%s) in %s\n' "$SOCKS_PORT" "$SETTINGS" >&2
-        return 1
-    }
+    require_instance_socks_port || return 1
+    ndm_lock_acquire "setup" || return 1
 
     probe_capabilities
     if [ "$NDM_HAVE_NDMC" != 1 ]; then
@@ -320,6 +811,10 @@ do_setup() {
         printf 'psiphon-ndm: NDM Proxy Client component ("proxy") is not installed in KeeneticOS\n' >&2
         return 1
     fi
+    if [ "$NDM_SCAN_OK" != 1 ]; then
+        printf 'psiphon-ndm: cannot read NDM running-config; refusing to modify NDM configuration\n' >&2
+        return 1
+    fi
 
     if [ -n "$_ds_if" ]; then
         valid_proxy_if "$_ds_if" || {
@@ -331,6 +826,9 @@ do_setup() {
             return 1
         fi
         _ds_target=$_ds_if
+    elif [ "$NDM_OWNED_COUNT" -gt 1 ]; then
+        printf 'psiphon-ndm: ambiguous ownership: multiple interfaces (%s) match "%s"; specify --interface ProxyN explicitly\n' "$NDM_OWNED_IFS" "$OWN_DESC" >&2
+        return 1
     elif [ -n "$NDM_OWNED_IF" ]; then
         _ds_target=$NDM_OWNED_IF
     else
@@ -352,32 +850,66 @@ do_setup() {
 
     # Configure NDM Proxy interface strictly pointing to loopback SOCKS5 (TCP-only).
     # NEVER invoke ip policy or ip global; existing routing policies stay untouched.
-    ndmc_run "interface $_ds_target" >/dev/null || {
-        printf 'psiphon-ndm: failed to select interface %s\n' "$_ds_target" >&2
+    _ds_failed_step=""
+    if ! ndmc_run "interface $_ds_target" >/dev/null; then
+        _ds_failed_step="select-interface"
+    elif ! ndmc_run "interface $_ds_target description \"$OWN_DESC\"" >/dev/null; then
+        _ds_failed_step="set-description"
+    elif ! ndmc_run "interface $_ds_target proxy protocol socks5" >/dev/null; then
+        _ds_failed_step="set-protocol"
+    elif ! ndmc_run "interface $_ds_target proxy upstream 127.0.0.1 $SOCKS_PORT" >/dev/null; then
+        _ds_failed_step="set-upstream"
+    elif ! ndmc_run "interface $_ds_target up" >/dev/null; then
+        _ds_failed_step="bring-up"
+    fi
+
+    if [ -n "$_ds_failed_step" ]; then
+        _ds_rstate="unverified"
+        if scan_proxy_interfaces; then
+            if word_in_list "$_ds_target" "$NDM_OWNED_IFS"; then
+                _ds_rstate="present-owned"
+                write_ndm_marker "$_ds_target" 2>/dev/null || true
+            elif word_in_list "$_ds_target" "$NDM_ALL_PROXIES"; then
+                _ds_rstate="present-partial"
+            else
+                _ds_rstate="absent"
+            fi
+        fi
+        printf 'psiphon-ndm: setup failed at step %s on %s (running_state=%s); inspect running-config before retrying\n' \
+            "$_ds_failed_step" "$_ds_target" "$_ds_rstate" >&2
+        printf 'experimental=1\nconfigured=0\npartial=1\nfailed_step=%s\ninterface=%s\nrunning_state=%s\nsaved=0\n' \
+            "$_ds_failed_step" "$_ds_target" "$_ds_rstate"
         return 1
+    fi
+
+    _ds_verified=0
+    if scan_proxy_interfaces && word_in_list "$_ds_target" "$NDM_OWNED_IFS"; then
+        _ds_verified=1
+    fi
+    write_ndm_marker "$_ds_target" || {
+        printf 'psiphon-ndm: warning: failed to write binding marker %s\n' "$NDM_MARKER" >&2
     }
-    ndmc_run "interface $_ds_target description \"$OWN_DESC\"" >/dev/null || {
-        printf 'psiphon-ndm: failed to set description on %s\n' "$_ds_target" >&2
+
+    if ! ndmc_run "system configuration save" >/dev/null; then
+        printf 'psiphon-ndm: system configuration save failed after configuring %s; change may not persist across reboot\n' "$_ds_target" >&2
+        printf 'experimental=1\n'
+        printf 'configured=1\n'
+        printf 'applied=1\n'
+        printf 'verified=%s\n' "$_ds_verified"
+        printf 'saved=0\n'
+        printf 'instance=%s\n' "$INSTANCE"
+        printf 'interface=%s\n' "$_ds_target"
+        printf 'upstream=127.0.0.1:%s\n' "$SOCKS_PORT"
+        printf 'protocol=socks5\n'
+        printf 'policies_modified=0\n'
         return 1
-    }
-    ndmc_run "interface $_ds_target proxy protocol socks5" >/dev/null || {
-        printf 'psiphon-ndm: failed to set socks5 protocol on %s\n' "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "interface $_ds_target proxy upstream 127.0.0.1 $SOCKS_PORT" >/dev/null || {
-        printf 'psiphon-ndm: failed to set upstream 127.0.0.1:%s on %s\n' "$SOCKS_PORT" "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "interface $_ds_target up" >/dev/null || {
-        printf 'psiphon-ndm: failed to bring up %s\n' "$_ds_target" >&2
-        return 1
-    }
-    ndmc_run "system configuration save" >/dev/null || {
-        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
-    }
+    fi
 
     printf 'experimental=1\n'
     printf 'configured=1\n'
+    printf 'applied=1\n'
+    printf 'verified=%s\n' "$_ds_verified"
+    printf 'saved=1\n'
     printf 'instance=%s\n' "$INSTANCE"
     printf 'interface=%s\n' "$_ds_target"
     printf 'upstream=127.0.0.1:%s\n' "$SOCKS_PORT"
@@ -404,12 +936,20 @@ do_remove() {
                 return 2 ;;
         esac
     done
-    : "$_dr_yes"
+    if [ "$_dr_yes" != 1 ]; then
+        printf 'psiphon-ndm: remove deletes router NDM interface; pass --yes to confirm\n' >&2
+        return 2
+    fi
 
-    load_socks_port
+    ndm_lock_acquire "remove" || return 1
+    load_socks_port || true
     probe_capabilities
     if [ "$NDM_HAVE_NDMC" != 1 ]; then
         printf 'psiphon-ndm: ndmc not found\n' >&2
+        return 1
+    fi
+    if [ "$NDM_SCAN_OK" != 1 ]; then
+        printf 'psiphon-ndm: cannot read NDM running-config; refusing to modify NDM configuration\n' >&2
         return 1
     fi
 
@@ -423,12 +963,18 @@ do_remove() {
             return 1
         fi
         if ! word_in_list "$_dr_if" "$NDM_ALL_PROXIES"; then
+            [ -n "$NDM_OWNED_IF" ] || remove_ndm_marker
             printf 'removed=0\ninterface=%s\nreason=not-found\n' "$_dr_if"
             return 0
         fi
         _dr_target=$_dr_if
     else
+        if [ "$NDM_OWNED_COUNT" -gt 1 ]; then
+            printf 'psiphon-ndm: ambiguous ownership: multiple interfaces (%s) match "%s"; specify --interface ProxyN explicitly\n' "$NDM_OWNED_IFS" "$OWN_DESC" >&2
+            return 1
+        fi
         if [ -z "$NDM_OWNED_IF" ]; then
+            remove_ndm_marker
             printf 'removed=0\ninstance=%s\nreason=not-configured\n' "$INSTANCE"
             return 0
         fi
@@ -439,14 +985,28 @@ do_remove() {
         printf 'psiphon-ndm: failed to remove interface %s\n' "$_dr_target" >&2
         return 1
     }
-    ndmc_run "system configuration save" >/dev/null || {
-        printf 'psiphon-ndm: warning: system configuration save returned non-zero\n' >&2
-    }
-    printf 'removed=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
+    if ! ndmc_run "system configuration save" >/dev/null; then
+        printf 'psiphon-ndm: system configuration save failed after removing %s; interface may return after reboot\n' "$_dr_target" >&2
+        printf 'removed=1\nsaved=0\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
+        return 1
+    fi
+    _dr_rem_if=""
+    for _dr_oi in $NDM_OWNED_IFS; do
+        [ "$_dr_oi" = "$_dr_target" ] && continue
+        _dr_rem_if=$_dr_oi
+        break
+    done
+    if [ -n "$_dr_rem_if" ]; then
+        write_ndm_marker "$_dr_rem_if" || true
+    else
+        remove_ndm_marker
+    fi
+    printf 'removed=1\nsaved=1\ninstance=%s\ninterface=%s\n' "$INSTANCE" "$_dr_target"
     return 0
 }
 
-case "${1:-status}" in
+[ "$#" -gt 0 ] || set -- status
+case "$1" in
     status) shift; do_status "$@" ;;
     setup) shift; do_setup "$@" ;;
     remove) shift; do_remove "$@" ;;

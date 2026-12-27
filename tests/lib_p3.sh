@@ -8,6 +8,7 @@
 
 P3_REAL_DATE=$(PATH="$BASE_PATH" command -v date 2>/dev/null || printf '/bin/date')
 P3_REAL_PS=$(PATH="$BASE_PATH" command -v ps 2>/dev/null || printf '/bin/ps')
+P3_REAL_OD=$(PATH="$BASE_PATH" command -v od 2>/dev/null || printf '/usr/bin/od')
 P3_SETSID=$(PATH="$BASE_PATH" command -v setsid 2>/dev/null || true)
 P3_PERL=$(PATH="$BASE_PATH" command -v perl 2>/dev/null || true)
 
@@ -99,6 +100,7 @@ p3_export_env() {
     export P3_MOCK_CONF="$P3_MOCKCONF"
     export P3_REAL_DATE
     export P3_REAL_PS
+    export P3_REAL_OD
     export MOCK_RELEASE_DIR="$P3_RELEASE_DIR"
     export PATH="$P3_MOCKBIN:$P3_MOCKCURLBIN:$BASE_PATH"
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
@@ -282,6 +284,8 @@ p3_make_release() {
     done
     _pmr_hash=$(p3_sha256_file "$_pmr_dir/install.sh") || return 1
     printf '%s  %s\n' "$_pmr_hash" "install.sh" >> "$_pmr_dir/SHA256SUMS"
+    _pmr_hash=$(p3_sha256_file "$_pmr_dir/VERSION") || return 1
+    printf '%s  %s\n' "$_pmr_hash" "VERSION" >> "$_pmr_dir/SHA256SUMS"
     return 0
 }
 

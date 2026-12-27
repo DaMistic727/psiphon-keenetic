@@ -31,6 +31,7 @@ func main() {
 		denyRegions  string
 		serverRegion string
 		seekGLRU     bool
+		stalledCheck bool
 		customURL    string
 		expectCode   int
 		expectSubstr string
@@ -48,6 +49,7 @@ func main() {
 	flag.StringVar(&denyRegions, "deny", "RU BY IR SY CU KP CN VE", "Space-separated denied ISO-3166 country codes")
 	flag.StringVar(&serverRegion, "server-region", "", "Expected Psiphon server region (optional)")
 	flag.BoolVar(&seekGLRU, "seek-gl-ru", false, "YouTube mode: require GL=RU instead of rejecting RU")
+	flag.BoolVar(&stalledCheck, "stalled-check", false, "YouTube mode: verify stalled tunnel via Cloudflare generate_204 on drop")
 	flag.StringVar(&customURL, "url", "", "Target https:// URL (for custom or diag mode)")
 	flag.IntVar(&expectCode, "expect-code", 200, "Expected HTTP status code (custom mode)")
 	flag.StringVar(&expectSubstr, "expect-substr", "", "Expected fixed substring in body (custom mode)")
@@ -111,6 +113,7 @@ func main() {
 		DenyRegions:  denyRegions,
 		ServerRegion: serverRegion,
 		SeekGLRU:     seekGLRU,
+		StalledCheck: stalledCheck,
 		URL:          customURL,
 		ExpectCode:   expectCode,
 		ExpectSubstr: expectSubstr,

@@ -97,5 +97,8 @@ if [ "$files_failed" -gt 0 ] || [ "$total_fail" -gt 0 ]; then
     cat "$TMP_FAIL"
     exit 1
 fi
-printf 'ALL SUITES PASSED\n'
+case "${0##*/}" in
+    run.sh) ;;
+    *) printf 'ALL SUITES PASSED\n' ;;
+esac
 exit 0

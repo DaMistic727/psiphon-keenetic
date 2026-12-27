@@ -279,7 +279,13 @@ report_generate() {
 
         report_emit_section "settings"
         _rg_schema=$(load_settings 2>/dev/null || true; config_schema_print 2>/dev/null || true)
-        printf '%s\n' "$_rg_schema" | report_sanitize_mask
+        printf '%s\n' "$_rg_schema" | awk -F '\t' '
+            BEGIN { OFS = "\t" }
+            ($1 == "CUSTOM_CHECK_URL" || $1 == "CUSTOM_CHECK_EXPECT_SUBSTR") && $2 != "" {
+                $2 = "[redacted]"
+            }
+            { print }
+        ' | report_sanitize_mask
         printf '\n'
 
         report_emit_section "doctor"

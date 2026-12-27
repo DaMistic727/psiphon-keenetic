@@ -2113,31 +2113,6 @@ if [ -d "$PREFIX" ]; then
     [ -n "$_inst_real" ] && REAL_PREFIX="$_inst_real"
 fi
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_pid() {
     _rp=""
     [ -r "$1" ] || return 1
@@ -2204,6 +2179,43 @@ pid_record_read() {
     return 0
 }
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -2268,6 +2280,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 cmd_matches_any_project() {
     _cmap_pid=$1
@@ -2692,8 +2705,16 @@ link_links_for() {
     for _ll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
         if [ -f "$_ll_base/sbin/$_ll_opt" ]; then
             link_one "$SBIN_DIR/$_ll_opt" "$_ll_base/sbin/$_ll_opt" || return 1
-        else
-            rm -f "$SBIN_DIR/$_ll_opt" 2>/dev/null || true
+        elif [ -L "$SBIN_DIR/$_ll_opt" ]; then
+            _ll_old="$(readlink "$SBIN_DIR/$_ll_opt" 2>/dev/null || true)"
+            case "$_ll_old" in
+                "$LIB_DIR"/*/sbin/"$_ll_opt")
+                    rm -f "$SBIN_DIR/$_ll_opt" || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
         fi
     done
     link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ll_base/sbin/psiphon-tunnel-core" || return 1
@@ -2705,9 +2726,22 @@ link_links_for() {
 valid_installed_version_dir() {
     _vvd_ver=$1
     case "$_vvd_ver" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
-    [ -d "$LIB_DIR/$_vvd_ver" ] || return 1
-    [ -f "$LIB_DIR/$_vvd_ver/manifest" ] || return 1
-    [ -f "$LIB_DIR/$_vvd_ver/bin/psiphon" ] || return 1
+    _vvd_base="$LIB_DIR/$_vvd_ver"
+    [ -d "$_vvd_base" ] && [ ! -L "$_vvd_base" ] || return 1
+    for _vvd_rel in \
+        bin/psiphon \
+        sbin/psiphon-run \
+        sbin/psiphon-supervisor \
+        sbin/psiphon-watchdog \
+        sbin/psiphon-watchdogd \
+        sbin/psiphon-tunnel-core \
+        etc/init.d/S99psiphon
+    do
+        [ -f "$_vvd_base/$_vvd_rel" ] && [ -x "$_vvd_base/$_vvd_rel" ] || return 1
+    done
+    [ -s "$_vvd_base/manifest" ] && [ -s "$_vvd_base/etc/psiphon/psiphon.config.in" ] || return 1
+    _vvd_pkg="$(sed -n 's/^PACKAGE_VERSION=//p' "$_vvd_base/manifest" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_vvd_pkg" ] || [ "$_vvd_pkg" = "$_vvd_ver" ] || return 1
     return 0
 }
 
@@ -2767,17 +2801,35 @@ remove_settings_snapshot() {
     rm -f "$SETTINGS_SNAPSHOT_FILE" "$SETTINGS_SNAPSHOT_FILE.tmp.$$" 2>/dev/null || true
 }
 
+TXN_RUNNING_INSTANCES=""
+
+valid_instance_list_txn() {
+    _vilt_raw=${1:-}
+    [ -n "$_vilt_raw" ] || return 0
+    case "$_vilt_raw" in
+        *[!a-z0-9_\ -]*) return 1 ;;
+    esac
+    for _vilt_tok in $_vilt_raw; do
+        case "$_vilt_tok" in
+            ''|default|all|current|tmp|instances|-*|_*|.*) return 1 ;;
+        esac
+        [ "${#_vilt_tok}" -le 24 ] || return 1
+    done
+    return 0
+}
+
 write_transaction() {
     mkdir -p "$LIB_DIR" 2>/dev/null || return 1
     _wt_tmp="$TRANSACTION_FILE.tmp.$$"
     {
-        printf 'version=1\n'
+        printf 'version=2\n'
         printf 'op=%s\n' "$TXN_OP"
         printf 'phase=%s\n' "$TXN_PHASE"
         printf 'from=%s\n' "$TXN_FROM"
         printf 'to=%s\n' "$TXN_TO"
         printf 'backup=%s\n' "$TXN_BACKUP"
         printf 'was_running=%s\n' "$TXN_WAS_RUNNING"
+        printf 'running_instances=%s\n' "$TXN_RUNNING_INSTANCES"
         printf 'fresh=%s\n' "$TXN_FRESH"
         printf 'settings_existed=%s\n' "$TXN_SETTINGS_EXISTED"
         printf 'data_existed=%s\n' "$TXN_DATA_EXISTED"
@@ -2802,6 +2854,7 @@ read_transaction() {
     TXN_TO=""
     TXN_BACKUP=""
     TXN_WAS_RUNNING="0"
+    TXN_RUNNING_INSTANCES=""
     TXN_FRESH="0"
     TXN_SETTINGS_EXISTED="1"
     TXN_DATA_EXISTED="1"
@@ -2824,6 +2877,7 @@ read_transaction() {
             to) TXN_TO=$_rt_val ;;
             backup) TXN_BACKUP=$_rt_val ;;
             was_running) TXN_WAS_RUNNING=$_rt_val ;;
+            running_instances) TXN_RUNNING_INSTANCES=$_rt_val ;;
             fresh) TXN_FRESH=$_rt_val ;;
             settings_existed) TXN_SETTINGS_EXISTED=$_rt_val ;;
             data_existed) TXN_DATA_EXISTED=$_rt_val ;;
@@ -2850,9 +2904,10 @@ ensure_work_dir() {
 fetch_url_to_file() {
     _fut_url=$1
     _fut_dest=$2
-    curl -fsSL --connect-timeout 15 --max-time 300 \
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 300 \
         --retry 3 --retry-delay 2 --retry-connrefused \
-        "$_fut_url" -o "$_fut_dest" < /dev/null &
+        -o "$_fut_dest" -- "$_fut_url" < /dev/null &
     CURL_PID=$!
     wait "$CURL_PID"
     _fut_rc=$?
@@ -2921,7 +2976,7 @@ stop_tracked_pid_minimal() {
 
 stop_service_minimal() {
     if [ -x "$INIT_DEST" ]; then
-        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+        (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
     fi
     stop_tracked_pid_minimal "$SUP_PID_FILE" "psiphon-supervisor" ""
     stop_tracked_pid_minimal "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
@@ -2931,7 +2986,7 @@ stop_service_minimal() {
 
 start_service_minimal() {
     [ -x "$INIT_DEST" ] || return 1
-    if ! PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
+    if ! PSIPHON_INSTANCE=default PSIPHON_MANUAL_START=1 "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
         return 1
     fi
     _ssm_i=0
@@ -3049,6 +3104,10 @@ recover_transaction() {
         printf 'install.sh: refusing invalid transaction backup name: %s\n' "$TXN_BACKUP" >&2
         return 1
     fi
+    if ! valid_instance_list_txn "$TXN_RUNNING_INSTANCES"; then
+        printf 'install.sh: refusing invalid transaction running_instances: %s\n' "$TXN_RUNNING_INSTANCES" >&2
+        return 1
+    fi
     printf 'install.sh: recovering unfinished %s transaction (phase=%s, %s -> %s)\n' \
         "${TXN_OP:-operation}" "${TXN_PHASE:-unknown}" "${TXN_FROM:-none}" "${TXN_TO:-unknown}"
     if [ "$TXN_PHASE" != "committed" ] && [ "$TXN_SETTINGS_SNAPSHOT" = "1" ]; then
@@ -3116,6 +3175,15 @@ recover_transaction() {
                 if start_service_minimal; then
                     _rt_restarted=1
                 fi
+            fi
+            if [ -n "$TXN_RUNNING_INSTANCES" ] && [ -x "$INIT_DEST" ]; then
+                for _rt_inst in $TXN_RUNNING_INSTANCES; do
+                    if [ -r "$PREFIX/etc/psiphon/instances/$_rt_inst/settings.conf" ]; then
+                        PSIPHON_INSTANCE="$_rt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                            "$INIT_DEST" start </dev/null >/dev/null 2>&1 || \
+                            printf 'install.sh: recovered %s but failed to restart instance %s\n' "$TXN_FROM" "$_rt_inst" >&2
+                    fi
+                done
             fi
             if ! remove_transaction_file; then
                 printf 'install.sh: cannot finalize recovered transaction: cannot remove %s\n' \
@@ -3335,7 +3403,10 @@ normalize_region() {
 
 normalize_region_pool() {
     REGION_POOL_OUT=""
-    _nrp_raw="$(printf '%s' "$1" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_raw="$(printf '%s' "$1" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_nrp_raw" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) return 1 ;;
+    esac
     _nrp_cnt=0
     for _nrp_c in $_nrp_raw; do
         case "$_nrp_c" in
@@ -3470,11 +3541,15 @@ if [ "$UPDATE" = 1 ]; then
     fi
 fi
 
-# Data-only reader for the handful of port keys used before any modification.
+# Data-only reader for the handful of keys used before any modification.
 read_existing_ports() {
     EX_SOCKS_PORT=""
     EX_HTTP_ENABLED=""
     EX_HTTP_PORT=""
+    EX_WATCHDOG_PROFILE=""
+    EX_SEEK_GL_RU=""
+    EX_CHECK_GEMINI=""
+    EX_CHECK_AISTUDIO=""
     [ -r "$SETTINGS" ] || return 1
     _rep_line=""
     while IFS= read -r _rep_line || [ -n "$_rep_line" ]; do
@@ -3494,16 +3569,106 @@ read_existing_ports() {
             SOCKS_PORT) EX_SOCKS_PORT="$_rep_val" ;;
             HTTP_ENABLED) EX_HTTP_ENABLED="$_rep_val" ;;
             HTTP_PORT) EX_HTTP_PORT="$_rep_val" ;;
+            WATCHDOG_PROFILE) EX_WATCHDOG_PROFILE="$_rep_val" ;;
+            SEEK_GL_RU) EX_SEEK_GL_RU="$_rep_val" ;;
+            CHECK_GEMINI) EX_CHECK_GEMINI="$_rep_val" ;;
+            CHECK_AISTUDIO) EX_CHECK_AISTUDIO="$_rep_val" ;;
             *) ;;
         esac
     done < "$SETTINGS"
     return 0
 }
 
+# Explicit CLI flag self-conflict check before acquiring lock.
+if [ "$HAVE_SOCKS" = 1 ] && [ "$HAVE_HTTP" = 1 ] && [ "$SOCKS_FLAG" = "$HTTP_FLAG" ]; then
+    usage_error "SOCKS port and HTTP port must differ ($SOCKS_FLAG)"
+fi
+
+# --- Preflight --------------------------------------------------------------
+
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    _uid="$(id -u 2>/dev/null || true)"
+    if [ "$_uid" != "0" ]; then
+        die "must be run as root (id -u = ${_uid:-unknown})"
+    fi
+fi
+
+if [ ! -d "$PREFIX" ] || [ ! -w "$PREFIX" ]; then
+    die "$PREFIX must exist and be writable"
+fi
+
+ops_lock_acquire "install" || die "another operation is in progress; try again later"
+recover_transaction || die "cannot recover unfinished update transaction"
+cleanup_stale_state
+
+# Read existing settings only AFTER recovery has finalized or rolled back any
+# interrupted transaction (so partial fresh-install files are not misread).
+HAS_EXISTING_SETTINGS=0
+EX_SOCKS_PORT=""
+EX_HTTP_ENABLED=""
+EX_HTTP_PORT=""
+EX_WATCHDOG_PROFILE=""
+EX_SEEK_GL_RU=""
+EX_CHECK_GEMINI=""
+EX_CHECK_AISTUDIO=""
 if [ -e "$SETTINGS" ]; then
     HAS_EXISTING_SETTINGS=1
+    read_existing_ports || die "cannot read existing settings: $SETTINGS"
 fi
-read_existing_ports 2>/dev/null || true
+
+if [ "$UPDATE" != 1 ] && [ "$HAS_EXISTING_SETTINGS" = 1 ]; then
+    _eff_seek="$EX_SEEK_GL_RU"
+    [ "$HAVE_SEEK_GL_RU" = 1 ] && _eff_seek="$SEEK_GL_RU_FLAG"
+    _eff_prof="$EX_WATCHDOG_PROFILE"
+    [ "$HAVE_PROFILE" = 1 ] && _eff_prof="$PROFILE_FLAG"
+    if [ "$_eff_seek" = 1 ]; then
+        case "$_eff_prof" in
+            gemini|aistudio|ai)
+                usage_error "SEEK_GL_RU=1 cannot be combined with WATCHDOG_PROFILE=$_eff_prof"
+                ;;
+        esac
+        if [ "$HAVE_SEEK_GL_RU" = 1 ] && { [ "$EX_CHECK_GEMINI" = 1 ] || [ "$EX_CHECK_AISTUDIO" = 1 ]; }; then
+            usage_error "--seek-gl-ru cannot be combined with existing CHECK_GEMINI=1 or CHECK_AISTUDIO=1"
+        fi
+    fi
+fi
+
+if [ "$UPDATE" != 1 ] && [ "$HAVE_POOL" = 1 ]; then
+    _chk_deny="RU BY IR SY CU KP CN VE"
+    if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ -r "$SETTINGS" ]; then
+        _chk_deny_file="$(LC_ALL=C awk '
+            /^DENY_REGIONS=/ {
+                s = substr($0, index($0, "=") + 1)
+                sub(/\r$/, "", s)
+                if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"" && length(s) >= 2) ||
+                    (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047" && length(s) >= 2)) {
+                    s = substr(s, 2, length(s) - 2)
+                }
+                v = s
+                seen = 1
+            }
+            END { if (seen) print "1:" v }
+        ' "$SETTINGS" 2>/dev/null || true)"
+        case "$_chk_deny_file" in
+            1:*) _chk_deny="${_chk_deny_file#1:}" ;;
+        esac
+    fi
+    _chk_deny="$(printf '%s' "$_chk_deny" | LC_ALL=C tr ',\011' '  ' | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    _chk_allowed=0
+    for _chk_tok in $REGION_POOL_FLAG; do
+        if [ "$HAVE_SEEK_GL_RU" = 1 ] && [ "$_chk_tok" = "RU" ]; then
+            _chk_allowed=1
+            break
+        fi
+        case " $_chk_deny " in
+            *" $_chk_tok "*) ;;
+            *) _chk_allowed=1; break ;;
+        esac
+    done
+    if [ "$_chk_allowed" != 1 ]; then
+        usage_error "all REGION_POOL countries ($REGION_POOL_FLAG) are excluded by DENY_REGIONS"
+    fi
+fi
 
 # SOCKS and HTTP ports must differ when HTTP is enabled (flags and preserved
 # existing settings considered).
@@ -3524,42 +3689,37 @@ if [ "$_eff_http_enabled" = 1 ] && [ "$_eff_http_port" = "$_eff_socks" ]; then
     usage_error "SOCKS port and HTTP port must differ ($_eff_socks)"
 fi
 
-# --- Preflight --------------------------------------------------------------
-
-if [ -z "${PSIPHON_ROOT:-}" ]; then
-    _uid="$(id -u 2>/dev/null || true)"
-    if [ "$_uid" != "0" ]; then
-        die "must be run as root (id -u = ${_uid:-unknown})"
-    fi
-fi
-
-if [ ! -d "$PREFIX" ] || [ ! -w "$PREFIX" ]; then
-    die "$PREFIX must exist and be writable"
-fi
-
-ops_lock_acquire "install" || die "another operation is in progress; try again later"
-recover_transaction || die "cannot recover unfinished update transaction"
-cleanup_stale_state
-
-if command -v opkg >/dev/null 2>&1; then
-    OPKG_BIN="$(command -v opkg)"
-elif [ -x "$PREFIX/bin/opkg" ]; then
-    OPKG_BIN="$PREFIX/bin/opkg"
-elif [ -f "$PREFIX/bin/opkg" ]; then
-    OPKG_BIN="$PREFIX/bin/opkg"
-else
-    die "opkg not found (looked in PATH and $PREFIX/bin); is Entware installed?"
-fi
-
 have_ca_bundle() {
     [ -r "$PREFIX/etc/ssl/certs/ca-certificates.crt" ] || \
         [ -r "/etc/ssl/certs/ca-certificates.crt" ]
 }
 
+OPKG_BIN=""
+if _opkg_cmd="$(command -v opkg 2>/dev/null)" && [ -f "$_opkg_cmd" ] && [ -x "$_opkg_cmd" ]; then
+    OPKG_BIN="$_opkg_cmd"
+elif [ -f "$PREFIX/bin/opkg" ] && [ -x "$PREFIX/bin/opkg" ]; then
+    OPKG_BIN="$PREFIX/bin/opkg"
+fi
+
+if [ -z "$OPKG_BIN" ]; then
+    if [ -f "$PREFIX/bin/opkg" ] && command -v curl >/dev/null 2>&1 && have_ca_bundle; then
+        echo "install.sh: warning: $PREFIX/bin/opkg is not executable; continuing with preinstalled curl and CA bundle" >&2
+    elif [ -f "$PREFIX/bin/opkg" ]; then
+        die "$PREFIX/bin/opkg is not executable and curl or CA bundle is missing; cannot install Entware prerequisites"
+    else
+        die "opkg not found (looked in PATH and $PREFIX/bin); is Entware installed?"
+    fi
+fi
+
 if ! command -v curl >/dev/null 2>&1 || ! have_ca_bundle; then
     if [ -n "$OPKG_BIN" ]; then
-        "$OPKG_BIN" update </dev/null >/dev/null 2>&1 || true
-        "$OPKG_BIN" install curl ca-certificates </dev/null >/dev/null 2>&1 || true
+        _opkg_err=""
+        if ! _opkg_err="$("$OPKG_BIN" update </dev/null 2>&1)"; then
+            echo "install.sh: warning: opkg update failed${_opkg_err:+: $_opkg_err}" >&2
+        fi
+        if ! _opkg_err="$("$OPKG_BIN" install curl ca-certificates </dev/null 2>&1)"; then
+            echo "install.sh: warning: opkg install curl ca-certificates failed${_opkg_err:+: $_opkg_err}" >&2
+        fi
     fi
 fi
 if ! command -v curl >/dev/null 2>&1; then
@@ -3665,6 +3825,11 @@ if [ "$HAVE_VERSION_FLAG" = 0 ]; then
     ensure_work_dir || die "cannot create temporary directory under $TMPBASE"
     if ! fetch_url_to_file "$RELEASE_BASE_URL/latest/download/VERSION" "$WORK_DIR/VERSION"; then
         die "failed to download latest VERSION from $RELEASE_BASE_URL/latest/download/VERSION"
+    fi
+    _ver_lines="$(wc -l < "$WORK_DIR/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
+    case "$_ver_lines" in ''|*[!0-9]*) _ver_lines=99 ;; esac
+    if [ "$_ver_lines" -gt 1 ]; then
+        die "invalid downloaded VERSION file: expected a single line"
     fi
     _latest="$(sed -n '1p' "$WORK_DIR/VERSION" 2>/dev/null | tr -d ' \t\r')"
     _latest="${_latest#v}"
@@ -4132,9 +4297,36 @@ sha256_expected() {
             name = rest
             sub(/^[0-9A-Fa-f]+[ \t]+\*?/, "", name)
             sub(/[ \t]+$/, "", name)
-            if (name == want) { print tolower(hash); exit }
+            if (name == want) {
+                count++
+                found = tolower(hash)
+            }
+        }
+        END {
+            if (count == 1) { print found; exit 0 }
+            exit 1
         }
     ' "$_se_file" 2>/dev/null
+}
+
+sha256_has_entry() {
+    _she_file=$1
+    _she_name=$2
+    [ -r "$_she_file" ] || return 1
+    awk -v want="$_she_name" '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[ \t]*$/) next
+            rest = line
+            sub(/^[ \t]+/, "", rest)
+            name = rest
+            sub(/^[^ \t]+[ \t]+\*?/, "", name)
+            sub(/[ \t]+$/, "", name)
+            if (name == want) { found = 1; exit 0 }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$_she_file" 2>/dev/null
 }
 
 ARCHIVE_NAME="psiphon-keenetic-${TARGET_VERSION}-${ARCH}.tar.gz"
@@ -4143,9 +4335,26 @@ ASSET_BASE="$RELEASE_BASE_URL/download/v${TARGET_VERSION}"
 download_file "$ASSET_BASE/SHA256SUMS" "$WORK_DIR/SHA256SUMS" || exit 1
 download_file "$ASSET_BASE/$ARCHIVE_NAME" "$WORK_DIR/$ARCHIVE_NAME" || exit 1
 
+VERSION_EXPECTED_SHA=""
+if sha256_has_entry "$WORK_DIR/SHA256SUMS" "VERSION"; then
+    VERSION_EXPECTED_SHA="$(sha256_expected "$WORK_DIR/SHA256SUMS" "VERSION" || true)"
+    if [ -z "$VERSION_EXPECTED_SHA" ]; then
+        die "SHA256SUMS has an invalid or duplicate entry for VERSION"
+    fi
+    if [ -f "$WORK_DIR/VERSION" ]; then
+        if ! _ver_actual="$(sha256_file "$WORK_DIR/VERSION")"; then
+            die "cannot compute SHA256 for VERSION (need sha256sum, shasum or openssl)"
+        fi
+        _ver_actual="$(printf '%s' "$_ver_actual" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+        if [ "${#_ver_actual}" -ne 64 ] || [ "$_ver_actual" != "$VERSION_EXPECTED_SHA" ]; then
+            die "checksum mismatch for VERSION (expected $VERSION_EXPECTED_SHA, got ${_ver_actual:-none})"
+        fi
+    fi
+fi
+
 _expected="$(sha256_expected "$WORK_DIR/SHA256SUMS" "$ARCHIVE_NAME" || true)"
 if [ -z "$_expected" ]; then
-    die "SHA256SUMS has no valid entry for $ARCHIVE_NAME"
+    die "SHA256SUMS has no valid unique entry for $ARCHIVE_NAME"
 fi
 if ! _actual="$(sha256_file "$WORK_DIR/$ARCHIVE_NAME")"; then
     die "cannot compute SHA256 (need sha256sum, shasum or openssl)"
@@ -4337,46 +4546,265 @@ if [ "$_mf_arch" != "$ARCH" ]; then
     die "invalid archive manifest: ARCH '${_mf_arch}' does not match $ARCH"
 fi
 
+_ar_ver_lines="$(wc -l < "$NEW_ROOT/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
+case "$_ar_ver_lines" in ''|*[!0-9]*) _ar_ver_lines=99 ;; esac
+if [ "$_ar_ver_lines" -gt 1 ]; then
+    die "invalid archive VERSION file: expected a single line"
+fi
+_ar_ver="$(sed -n '1p' "$NEW_ROOT/VERSION" 2>/dev/null | tr -d ' \t\r')"
+_ar_ver="${_ar_ver#v}"
+if [ "$_ar_ver" != "$TARGET_VERSION" ]; then
+    die "invalid archive VERSION file: '${_ar_ver}' does not match $TARGET_VERSION"
+fi
+if [ -n "${VERSION_EXPECTED_SHA:-}" ]; then
+    if ! _ar_ver_sha="$(sha256_file "$NEW_ROOT/VERSION")"; then
+        die "cannot compute SHA256 for archive VERSION"
+    fi
+    _ar_ver_sha="$(printf '%s' "$_ar_ver_sha" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+    if [ "${#_ar_ver_sha}" -ne 64 ] || [ "$_ar_ver_sha" != "$VERSION_EXPECTED_SHA" ]; then
+        die "checksum mismatch for archive VERSION (expected $VERSION_EXPECTED_SHA, got ${_ar_ver_sha:-none})"
+    fi
+fi
+
 # --- Service verification and rollback helpers ------------------------------
 
-service_viable() {
-    pid_record_read "$SUP_PID_FILE" || return 1
-    _sv_sup=$REC_PID
-    cmd_matches_name "$_sv_sup" "psiphon-supervisor" || return 1
-    pid_record_read "$CLIENT_PID_FILE" || return 1
-    _sv_cli=$REC_PID
-    if ! cmd_matches_name "$_sv_cli" "psiphon-tunnel-core" && \
-       ! cmd_matches_name "$_sv_cli" "psiphon-run"; then
-        return 1
+SV_CLI_PID=""
+SV_CLI_ID=""
+SV_GEN=""
+
+check_loopback_listener_owned() {
+    _cllo_port=$1
+    _cllo_pid=$2
+    _cllo_hex="$(printf '%04X' "$_cllo_port" 2>/dev/null)" || return 1
+    _cllo_inos=""
+    _cllo_wild=0
+    _cllo_table_read=0
+    if [ -r "$NET_TCP_FILE" ]; then
+        if _cllo_r4="$(awk -v p="$_cllo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000") print "W"
+                    else if (addr == "0100007F" || addr == "7F000001") print ino
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _cllo_table_read=1
+            for _cllo_tok in $_cllo_r4; do
+                if [ "$_cllo_tok" = "W" ]; then
+                    _cllo_wild=1
+                else
+                    _cllo_inos="$_cllo_inos $_cllo_tok"
+                fi
+            done
+        fi
     fi
-    [ -r "$STATE_FILE" ] || return 1
-    _sv_state="$(sed -n 's/^state=//p' "$STATE_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-    [ "$_sv_state" = "running" ] || return 1
-    _sv_last_exit="$(sed -n 's/^last_exit=//p' "$STATE_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-    [ -z "$_sv_last_exit" ] || return 1
+    if [ -r "$NET_TCP6_FILE" ]; then
+        if _cllo_r6="$(awk -v p="$_cllo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000000000000000000000000000" ||
+                        addr == "0000000000000000FFFF000000000000" ||
+                        addr == "00000000000000000000FFFF00000000") print "W"
+                    else if (addr == "0000000000000000FFFF00000100007F" ||
+                             addr == "00000000000000000000FFFF7F000001" ||
+                             addr == "00000000000000000000000001000000" ||
+                             addr == "00000000000000000000000000000001") print ino
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            _cllo_table_read=1
+            for _cllo_tok in $_cllo_r6; do
+                if [ "$_cllo_tok" = "W" ]; then
+                    _cllo_wild=1
+                else
+                    _cllo_inos="$_cllo_inos $_cllo_tok"
+                fi
+            done
+        fi
+    fi
+    [ "$_cllo_wild" = 0 ] || return 1
+    if [ "$_cllo_table_read" != 1 ]; then
+        if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "$_cllo_inos" ] || return 1
+    for _cllo_ino in $_cllo_inos; do
+        _cllo_rc=0
+        own_client_owns_inode "$_cllo_pid" "$_cllo_ino" || _cllo_rc=$?
+        if [ "$_cllo_rc" = 0 ] || [ "$_cllo_rc" = 2 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Offline-safe local RFC 1928 SOCKS5 method negotiation check (\x05\x01\x00 ->
+# \x05\x00) on 127.0.0.1:<port>. Never issues CONNECT so it works with WAN down.
+# Skipped only on synthetic mock TCP tables unless PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1.
+socks5_greeting_ok() {
+    _sgo_inst=$1
+    _sgo_port=$2
+    if [ "${PSIPHON_VERIFY_SOCKS5_HANDSHAKE:-0}" != "1" ]; then
+        if [ "$NET_TCP_FILE" != "/proc/net/tcp" ] || [ "$NET_TCP6_FILE" != "/proc/net/tcp6" ]; then
+            return 0
+        fi
+    fi
+    if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        _sgo_hex=""
+        if command -v timeout >/dev/null 2>&1; then
+            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        else
+            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        fi
+        [ "$_sgo_hex" = "0500" ]
+        return $?
+    fi
+    if [ "$_sgo_inst" = "default" ]; then
+        _sgo_log="$TMPBASE/psiphon/log/client.log"
+    else
+        _sgo_log="$TMPBASE/psiphon/instances/$_sgo_inst/log/client.log"
+    fi
+    if [ -r "$_sgo_log" ]; then
+        awk -v port="$_sgo_port" '
+            index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
+            index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 && index($0, "\"port\":" port) > 0 { ok = 1; next }
+            END { exit(ok ? 0 : 1) }
+        ' "$_sgo_log" 2>/dev/null
+        return $?
+    fi
     return 0
 }
 
-verify_service() {
-    # Require three consecutive viable samples one second apart. A binary that
-    # exits shortly after launch (broken release or slow wrapper crash) must
-    # not pass verification because the first sample happened before exit.
+read_instance_ports() {
+    _rip_file=$1
+    RIP_SOCKS="10810"
+    RIP_HTTP_ENABLED="0"
+    RIP_HTTP_PORT="8080"
+    [ -r "$_rip_file" ] || return 0
+    _rip_line=""
+    while IFS= read -r _rip_line || [ -n "$_rip_line" ]; do
+        _rip_line="${_rip_line%"$CR"}"
+        case "$_rip_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _rip_k="${_rip_line%%=*}"
+        _rip_v="${_rip_line#*=}"
+        case "$_rip_v" in
+            \"*\") _rip_v="${_rip_v#\"}"; _rip_v="${_rip_v%\"}" ;;
+            \'*\') _rip_v="${_rip_v#\'}"; _rip_v="${_rip_v%\'}" ;;
+        esac
+        case "$_rip_k" in
+            SOCKS_PORT) valid_port "$_rip_v" && RIP_SOCKS="$_rip_v" ;;
+            HTTP_ENABLED) [ "$_rip_v" = "1" ] && RIP_HTTP_ENABLED="1" || RIP_HTTP_ENABLED="0" ;;
+            HTTP_PORT) valid_port "$_rip_v" && RIP_HTTP_PORT="$_rip_v" ;;
+        esac
+    done < "$_rip_file"
+    return 0
+}
+
+service_viable_for_instance() {
+    _svi_inst=$1
+    _svi_socks=$2
+    _svi_http_en=${3:-0}
+    _svi_http_port=${4:-}
+    SV_CLI_PID=""
+    SV_CLI_ID=""
+    SV_GEN=""
+    if [ "$_svi_inst" = "default" ]; then
+        _svi_run="$RUN_DIR"
+    else
+        _svi_run="$TMPBASE/psiphon/instances/$_svi_inst/run"
+    fi
+    pid_record_read "$_svi_run/supervisor.pid" || return 1
+    _sv_sup=$REC_PID
+    cmd_matches_name "$_sv_sup" "psiphon-supervisor" || return 1
+    pid_record_read "$_svi_run/client.pid" || return 1
+    _sv_cli=$REC_PID
+    cmd_matches_name "$_sv_cli" "psiphon-tunnel-core" || return 1
+    [ -r "$_svi_run/supervisor.state" ] || return 1
+    _sv_state="$(sed -n 's/^state=//p' "$_svi_run/supervisor.state" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ "$_sv_state" = "running" ] || return 1
+    _sv_last_exit="$(sed -n 's/^last_exit=//p' "$_svi_run/supervisor.state" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_sv_last_exit" ] || return 1
+    _sv_id="$(proc_identity "$_sv_cli" 2>/dev/null || true)"
+    [ -n "$_sv_id" ] || return 1
+    _sv_gen=""
+    if [ -r "$_svi_run/generation" ]; then
+        _sv_gen="$(tr -d ' \t\r\n' < "$_svi_run/generation" 2>/dev/null || true)"
+    fi
+    [ -n "$_sv_gen" ] || return 1
+    check_loopback_listener_owned "$_svi_socks" "$_sv_cli" || return 1
+    if [ "$_svi_http_en" = "1" ] && valid_port "$_svi_http_port"; then
+        check_loopback_listener_owned "$_svi_http_port" "$_sv_cli" || return 1
+    fi
+    SV_CLI_PID="$_sv_cli"
+    SV_CLI_ID="$_sv_id"
+    SV_GEN="$_sv_gen"
+    return 0
+}
+
+verify_service_instance() {
+    _vsi_inst=${1:-default}
+    if [ "$_vsi_inst" = "default" ]; then
+        read_instance_ports "$SETTINGS"
+    else
+        read_instance_ports "$PREFIX/etc/psiphon/instances/$_vsi_inst/settings.conf"
+    fi
+    # Require three consecutive viable samples one second apart from the SAME
+    # psiphon-tunnel-core PID, identity, and generation with verified LISTEN.
     _vs_try=0
     _vs_ok=0
+    _vs_pid=""
+    _vs_id=""
+    _vs_gen=""
     while [ "$_vs_try" -lt 8 ]; do
         sleep 1 &
         wait $! 2>/dev/null || true
         _vs_try=$((_vs_try + 1))
-        if service_viable; then
-            _vs_ok=$((_vs_ok + 1))
+        if service_viable_for_instance "$_vsi_inst" "$RIP_SOCKS" "$RIP_HTTP_ENABLED" "$RIP_HTTP_PORT"; then
+            if [ "$_vs_ok" -eq 0 ]; then
+                _vs_pid="$SV_CLI_PID"
+                _vs_id="$SV_CLI_ID"
+                _vs_gen="$SV_GEN"
+                _vs_ok=1
+            elif [ "$SV_CLI_PID" = "$_vs_pid" ] && [ "$SV_CLI_ID" = "$_vs_id" ] && [ "$SV_GEN" = "$_vs_gen" ]; then
+                _vs_ok=$((_vs_ok + 1))
+            else
+                _vs_pid="$SV_CLI_PID"
+                _vs_id="$SV_CLI_ID"
+                _vs_gen="$SV_GEN"
+                _vs_ok=1
+            fi
             if [ "$_vs_ok" -ge 3 ]; then
-                return 0
+                if socks5_greeting_ok "$_vsi_inst" "$RIP_SOCKS" && \
+                   service_viable_for_instance "$_vsi_inst" "$RIP_SOCKS" "$RIP_HTTP_ENABLED" "$RIP_HTTP_PORT" && \
+                   [ "$SV_CLI_PID" = "$_vs_pid" ] && [ "$SV_CLI_ID" = "$_vs_id" ] && [ "$SV_GEN" = "$_vs_gen" ]; then
+                    return 0
+                fi
+                _vs_ok=0
             fi
         else
             _vs_ok=0
+            _vs_pid=""
+            _vs_id=""
+            _vs_gen=""
         fi
     done
     return 1
+}
+
+verify_service() {
+    verify_service_instance "default"
 }
 
 fresh_cleanup_after_failure() {
@@ -4463,6 +4891,9 @@ fresh_cleanup_after_failure() {
 _activate_failed() {
     _af_msg=$1
     printf 'install.sh: %s\n' "$_af_msg" >&2
+    if [ -x "$INIT_DEST" ]; then
+        (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
+    fi
     stop_service_minimal
 
     _rb_ok=1
@@ -4555,7 +4986,11 @@ if [ -d "$ROOT/tmp/psiphon/instances" ]; then
         esac
         if pid_record_read "$_wri_dir/run/supervisor.pid" && \
            cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
-            WAS_RUNNING_INSTANCES="$WAS_RUNNING_INSTANCES $_wri_name"
+            if [ -n "$WAS_RUNNING_INSTANCES" ]; then
+                WAS_RUNNING_INSTANCES="$WAS_RUNNING_INSTANCES $_wri_name"
+            else
+                WAS_RUNNING_INSTANCES="$_wri_name"
+            fi
         fi
     done
 fi
@@ -4590,17 +5025,16 @@ if [ -z "$TXN_FROM" ]; then
     TXN_FRESH=1
 fi
 TXN_WAS_RUNNING=$WAS_RUNNING
+TXN_RUNNING_INSTANCES=$WAS_RUNNING_INSTANCES
 TXN_SETTINGS_EXISTED=0
 [ "$HAS_EXISTING_SETTINGS" = 1 ] && TXN_SETTINGS_EXISTED=1
 TXN_DATA_EXISTED=$DATA_DIR_EXISTED
 TXN_SETTINGS_SNAPSHOT=0
 if [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" = 0 ]; then
-    if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || [ "$HAVE_WATCHDOG" = 1 ]; then
-        if ! save_settings_snapshot; then
-            die "cannot snapshot existing settings to $SETTINGS_SNAPSHOT_FILE"
-        fi
-        TXN_SETTINGS_SNAPSHOT=1
+    if ! save_settings_snapshot; then
+        die "cannot snapshot existing settings to $SETTINGS_SNAPSHOT_FILE"
     fi
+    TXN_SETTINGS_SNAPSHOT=1
 fi
 TXN_BACKUP=""
 OLD_BACKUP=""
@@ -4621,9 +5055,11 @@ write_transaction || {
 
 # --- Stop existing service, prepare settings/data ---------------------------
 
-if [ "$WAS_RUNNING" = 1 ] || [ -x "$INIT_DEST" ]; then
+if [ "$WAS_RUNNING" = 1 ] || [ -n "$WAS_RUNNING_INSTANCES" ] || [ -x "$INIT_DEST" ]; then
     if [ -x "$INIT_DEST" ]; then
-        "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+        if ! (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1); then
+            _activate_failed "failed to stop running service before activation"
+        fi
     else
         stop_service_minimal
     fi
@@ -4640,10 +5076,10 @@ set_setting() {
         printf 'install.sh: cannot create settings directory %s\n' "$_ss_dir" >&2
         return 1
     }
-    _ss_tmp="$SETTINGS.tmp.$$"
+    _ss_tmp=$(umask 077; mktemp "${SETTINGS}.tmp.XXXXXX" 2>/dev/null) || _ss_tmp="$SETTINGS.tmp.$$"
     if [ -r "$SETTINGS" ]; then
-        if ! awk -v k="$_ss_key" -v v="$_ss_val" '
-            BEGIN { done = 0 }
+        if ! PSIPHON_SET_VAL="$_ss_val" awk -v k="$_ss_key" '
+            BEGIN { done = 0; v = ENVIRON["PSIPHON_SET_VAL"] }
             {
                 if (index($0, k "=") == 1) {
                     if (!done) {
@@ -4680,6 +5116,35 @@ set_setting() {
     return 0
 }
 
+strip_ru_from_deny_regions() {
+    _srdr_file=$1
+    LC_ALL=C awk '
+        BEGIN { s = "RU BY IR SY CU KP CN VE"; seen = 0 }
+        /^DENY_REGIONS=/ {
+            if (++seen > 1) exit 2
+            s = substr($0, index($0, "=") + 1)
+            sub(/\r$/, "", s)
+            if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"" && length(s) >= 2) ||
+                (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047" && length(s) >= 2)) {
+                s = substr(s, 2, length(s) - 2)
+            }
+        }
+        END {
+            n = split(s, a, /[ \t,]+/)
+            sep = ""
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "") continue
+                tok = toupper(a[i])
+                if (tok !~ /^[A-Z][A-Z]$/) exit 2
+                if (tok == "RU" || (tok in seen_tok)) continue
+                seen_tok[tok] = 1
+                printf "%s%s", sep, tok
+                sep = " "
+            }
+        }
+    ' "$_srdr_file"
+}
+
 mkdir -p "$SETTINGS_DIR" 2>/dev/null || _activate_failed "cannot create $SETTINGS_DIR"
 
 if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
@@ -4697,8 +5162,9 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
         set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
     fi
     if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        _new_deny=$(strip_ru_from_deny_regions "$SETTINGS") || _activate_failed "invalid DENY_REGIONS in $SETTINGS"
         set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
-        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+        set_setting DENY_REGIONS "\"$_new_deny\"" || _activate_failed "cannot write DENY_REGIONS"
     fi
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
@@ -4710,9 +5176,10 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
 elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
     if [ "$HAVE_REGION" = 1 ]; then
         set_setting EGRESS_REGION "\"$REGION_FLAG\"" || _activate_failed "cannot write EGRESS_REGION"
-        if [ "$HAVE_POOL" = 1 ]; then
-            set_setting REGION_POOL "\"$REGION_POOL_FLAG\"" || _activate_failed "cannot write REGION_POOL"
-        fi
+        _pool_out=""
+        [ "$HAVE_POOL" = 1 ] && _pool_out="$REGION_POOL_FLAG"
+        set_setting REGION_POOL "\"$_pool_out\"" || _activate_failed "cannot write REGION_POOL"
+        rm -f "$ROOT/tmp/psiphon/state/region.state" 2>/dev/null || true
     fi
     if [ "$HAVE_PROFILE" = 1 ]; then
         set_setting WATCHDOG_PROFILE "$PROFILE_FLAG" || _activate_failed "cannot write WATCHDOG_PROFILE"
@@ -4722,8 +5189,9 @@ elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
         set_setting TURBO_MODE "$TURBO_FLAG" || _activate_failed "cannot write TURBO_MODE"
     fi
     if [ "$HAVE_SEEK_GL_RU" = 1 ]; then
+        _new_deny=$(strip_ru_from_deny_regions "$SETTINGS") || _activate_failed "invalid DENY_REGIONS in $SETTINGS"
         set_setting SEEK_GL_RU "$SEEK_GL_RU_FLAG" || _activate_failed "cannot write SEEK_GL_RU"
-        set_setting DENY_REGIONS "\"BY IR SY CU KP CN VE\"" || _activate_failed "cannot write DENY_REGIONS"
+        set_setting DENY_REGIONS "\"$_new_deny\"" || _activate_failed "cannot write DENY_REGIONS"
     fi
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
@@ -4795,6 +5263,9 @@ for _act_inst in $WAS_RUNNING_INSTANCES; do
     if ! PSIPHON_INSTANCE="$_act_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
          "$INIT_DEST" start </dev/null >/dev/null 2>&1; then
         _activate_failed "instance $_act_inst failed to restart with psiphon-keenetic $TARGET_VERSION"
+    fi
+    if ! verify_service_instance "$_act_inst"; then
+        _activate_failed "instance $_act_inst did not become viable with psiphon-keenetic $TARGET_VERSION"
     fi
 done
 

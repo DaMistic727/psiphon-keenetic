@@ -21,6 +21,30 @@ ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 TMPBASE="$ROOT/tmp"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
 
 DEFAULT_REPO="DaMistic727/psiphon-keenetic"
 REPO="${PSIPHON_REPO:-$DEFAULT_REPO}"
@@ -52,8 +76,13 @@ cli_valid_instance_name() {
 }
 
 cli_apply_instance_paths() {
-    INSTANCE=${1:-default}
-    [ -n "$INSTANCE" ] || INSTANCE="default"
+    _caip_name=${1:-default}
+    [ -n "$_caip_name" ] || _caip_name="default"
+    if ! cli_valid_instance_name "$_caip_name"; then
+        echo "psiphon: invalid instance name: $_caip_name" >&2
+        exit 2
+    fi
+    INSTANCE="$_caip_name"
     PSIPHON_INSTANCE="$INSTANCE"
     export PSIPHON_INSTANCE
     if [ "$INSTANCE" = "default" ]; then
@@ -87,7 +116,13 @@ cli_apply_instance_paths() {
     WATCHDOG_LOG="$LOG_DIR/watchdog.log"
 }
 
-cli_apply_instance_paths "${PSIPHON_INSTANCE:-default}"
+_init_instance="${PSIPHON_INSTANCE:-default}"
+[ -n "$_init_instance" ] || _init_instance="default"
+if ! cli_valid_instance_name "$_init_instance"; then
+    echo "psiphon: invalid PSIPHON_INSTANCE: $_init_instance" >&2
+    exit 2
+fi
+cli_apply_instance_paths "$_init_instance"
 
 CLI_INSTALLED_VER=""
 DOC_FAIL=0
@@ -209,31 +244,6 @@ pid_alive() {
     return 0
 }
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_token_file() {
     _rtf_val=""
     [ -r "$1" ] || return 1
@@ -264,6 +274,40 @@ pid_record_read() {
         fi
     fi
     return 0
+}
+
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
 }
 
 # Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
@@ -333,6 +377,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 is_client_proc() {
     _ic_pid=$1
@@ -353,7 +398,10 @@ cmd_matches_any_project() {
             function known(n) {
                 return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
                        n == "psiphon-watchdog" || n == "psiphon-run" || \
-                       n == "psiphon-tunnel-core"
+                       n == "psiphon-tunnel-core" || \
+                       n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+                       n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+                       n == "psiphon-probe"
             }
             function projpath(t, sp, lp, rest, slash, ver, tail) {
                 if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -1194,6 +1242,26 @@ compute_status() {
     case "$_cs_grace_sec" in ''|*[!0-9]*|0*) _cs_grace_sec=90 ;; esac
     _cs_window=$((_cs_check_interval * 2 + _cs_retry_interval))
     [ "$_cs_window" -ge 60 ] 2>/dev/null || _cs_window=120
+    _cs_stable_interval=$STABLE_CHECK_INTERVAL_SEC
+    case "$_cs_stable_interval" in ''|*[!0-9]*) _cs_stable_interval=0 ;; esac
+    if [ "$STATUS_CORE_STATE" = "OK" ] && [ -n "$STATUS_GENERATION" ] && \
+       [ "$_cs_stable_interval" -gt "$_cs_check_interval" ] 2>/dev/null && \
+       daemon_live_pid; then
+        _cs_ok_gen="$(file_num "$WD_STATE_FILE" ok_gen 0)"
+        _cs_ok_streak="$(file_num "$WD_STATE_FILE" ok_streak 0)"
+        _cs_last_core_rc="$(file_num "$WD_STATE_FILE" last_core_exit 1)"
+        _cs_last_dly="$(file_num "$WD_STATE_FILE" last_delay_sec 0)"
+        if [ "$_cs_ok_gen" = "$STATUS_GENERATION" ] && \
+           [ "$_cs_ok_streak" -ge 6 ] 2>/dev/null && \
+           [ "$_cs_last_core_rc" -eq 0 ] 2>/dev/null && \
+           uint_in_range "$_cs_last_dly" 1 86400 && \
+           [ "$_cs_last_dly" -gt "$_cs_check_interval" ]; then
+            [ "$_cs_last_dly" -le "$_cs_stable_interval" ] || _cs_last_dly=$_cs_stable_interval
+            _cs_ext=$((_cs_last_dly + _cs_retry_interval))
+            [ "$_cs_ext" -le "$_cs_window" ] || _cs_window=$_cs_ext
+        fi
+    fi
+    STATUS_TUNNEL_WINDOW=$_cs_window
     STATUS_TUNNEL_FRESH=0
     if [ "$STATUS_LAST_CHECK" -gt 0 ] && \
        [ -n "$STATUS_GENERATION" ] && \
@@ -1274,9 +1342,6 @@ compute_status() {
             STATUS_STATE="UNKNOWN"
         fi
         STATUS_NEXT_HINT="psiphon check"
-    fi
-    if [ "$STATUS_STATE" = "STOPPED" ] || [ "$STATUS_STATE" = "BACKOFF" ]; then
-        :
     fi
 
     if [ "$STATUS_CLIENT_RUNNING" = 1 ]; then
@@ -1448,7 +1513,14 @@ settings_validation_check() {
     if [ "$SEEK_GL_RU" = "1" ]; then
         if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
             _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
-        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+        else
+            case "$WATCHDOG_PROFILE" in
+                gemini|aistudio|ai)
+                    _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                    ;;
+            esac
+        fi
+        if [ "$_svc_bad" = 0 ] && region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
             _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
         fi
     fi
@@ -1624,10 +1696,46 @@ compute_status_extras() {
     STATUS_POOL_DEGRADED="0"
     STATUS_POOL_UNIQUE_IPS="0"
     if [ "$STATUS_TUNNEL_FRESH" = 1 ]; then
-        STATUS_SVC_YOUTUBE="$(file_value "$CORE_STATE_FILE" last_youtube_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_GEMINI="$(file_value "$CORE_STATE_FILE" last_gemini_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_AISTUDIO="$(file_value "$CORE_STATE_FILE" last_aistudio_verdict | tr -cd 'A-Za-z0-9._-')"
-        STATUS_SVC_CUSTOM="$(file_value "$CORE_STATE_FILE" last_custom_verdict | tr -cd 'A-Za-z0-9._-')"
+        _cse_retry=${RETRY_INTERVAL_SEC:-60}
+        case "$_cse_retry" in ''|*[!0-9]*|0*) _cse_retry=60 ;; esac
+        _cse_tw=${STATUS_TUNNEL_WINDOW:-60}
+        case "$_cse_tw" in ''|*[!0-9]*|0*) _cse_tw=60 ;; esac
+        _cse_yt_int=${YOUTUBE_CHECK_INTERVAL_SEC:-1800}
+        if [ "${WATCHDOG_PROFILE:-lite}" = "google" ] && [ "${CHECK_YOUTUBE:-0}" != "1" ]; then
+            _cse_yt_int=${GOOGLE_CHECK_INTERVAL_SEC:-3600}
+        fi
+        _cse_gm_int=${GEMINI_CHECK_INTERVAL_SEC:-1800}
+        _cse_ai_int=${AISTUDIO_CHECK_INTERVAL_SEC:-1800}
+        _cse_cu_int=${CUSTOM_CHECK_INTERVAL_SEC:-1800}
+        _cse_svc_fresh() {
+            _csf_en=$1
+            _csf_vkey=$2
+            _csf_tkey=$3
+            _csf_int=$4
+            _csf_ftkey=${5:-}
+            [ "$_csf_en" = "1" ] || return 0
+            _csf_ts="$(file_num "$CORE_STATE_FILE" "$_csf_tkey" 0)"
+            if [ "$_csf_ts" = "0" ] && [ -n "$_csf_ftkey" ]; then
+                _csf_ts="$(file_num "$CORE_STATE_FILE" "$_csf_ftkey" 0)"
+            fi
+            is_canonical_uint "$_csf_ts" && [ "$_csf_ts" -gt 0 ] 2>/dev/null || return 0
+            # Reject timestamps more than 60s in the future (clock skew / forged).
+            [ "$_cse_now" -ge $((_csf_ts - 60)) ] 2>/dev/null || return 0
+            is_canonical_uint "$_csf_int" || _csf_int=1800
+            if [ "$_csf_int" -eq 0 ] 2>/dev/null; then
+                [ "$STATUS_LAST_CHECK" -gt 0 ] 2>/dev/null || return 0
+                [ "$_csf_ts" -ge $((STATUS_LAST_CHECK - 5)) ] 2>/dev/null || return 0
+            else
+                _csf_win=$((_csf_int + _cse_retry))
+                [ "$_csf_win" -ge "$_cse_tw" ] 2>/dev/null || _csf_win=$_cse_tw
+                [ $((_cse_now - _csf_ts)) -le "$_csf_win" ] 2>/dev/null || return 0
+            fi
+            file_value "$CORE_STATE_FILE" "$_csf_vkey" | tr -cd 'A-Za-z0-9._-'
+        }
+        STATUS_SVC_YOUTUBE="$(_cse_svc_fresh "$_cse_ey" last_youtube_verdict last_youtube_check "$_cse_yt_int" last_google_check)"
+        STATUS_SVC_GEMINI="$(_cse_svc_fresh "$_cse_eg" last_gemini_verdict last_gemini_check "$_cse_gm_int")"
+        STATUS_SVC_AISTUDIO="$(_cse_svc_fresh "$_cse_ea" last_aistudio_verdict last_aistudio_check "$_cse_ai_int")"
+        STATUS_SVC_CUSTOM="$(_cse_svc_fresh "$_cse_ec" last_custom_verdict last_custom_check "$_cse_cu_int")"
         _cse_pd="$(file_value "$CORE_STATE_FILE" last_pool_degraded)"
         case "$_cse_pd" in 0|1) STATUS_POOL_DEGRADED=$_cse_pd ;; esac
         _cse_pu="$(file_value "$CORE_STATE_FILE" last_pool_unique_ips)"
@@ -2243,14 +2351,14 @@ do_check_service() {
             return $?
             ;;
         youtube)
-            if [ -n "$_dcs_probe" ]; then
+            if [ -n "$_dcs_probe" ] && [ "${YOUTUBE_CAPTCHA_CHECK:-0}" != "1" ] && [ "${YOUTUBE_COMMENTS_CHECK:-0}" != "1" ]; then
                 _dcs_seek=""
                 [ "$SEEK_GL_RU" = "1" ] && _dcs_seek="--seek-gl-ru"
                 # shellcheck disable=SC2086  # optional flag
                 "$_dcs_probe" --kv --mode youtube --socks "$_dcs_socks" \
                     --profile "${PROBE_TLS_PROFILE:-chrome}" \
                     --server-region "$STATUS_SERVER_REGION" \
-                    --deny "$DENY_REGIONS" $_dcs_seek
+                    --deny "$DENY_REGIONS" --stalled-check $_dcs_seek
                 return $?
             fi
             _dcs_bin="$(cli_check_bin psiphon-check-youtube 2>/dev/null || true)"
@@ -2261,7 +2369,8 @@ do_check_service() {
                 --seek-gl-ru "$SEEK_GL_RU" \
                 --captcha "$YOUTUBE_CAPTCHA_CHECK" \
                 --comments "$YOUTUBE_COMMENTS_CHECK" \
-                --comments-rotate "$YOUTUBE_COMMENTS_ROTATE"
+                --comments-rotate "$YOUTUBE_COMMENTS_ROTATE" \
+                --stalled-check 1
             return $?
             ;;
         gemini)
@@ -2375,8 +2484,8 @@ set_setting() {
         return 1
     }
     if [ -r "$SETTINGS" ]; then
-        if ! awk -v k="$_ss_key" -v v="$_ss_val" '
-            BEGIN { done = 0 }
+        if ! PSIPHON_SET_VAL="$_ss_val" awk -v k="$_ss_key" '
+            BEGIN { done = 0; v = ENVIRON["PSIPHON_SET_VAL"] }
             {
                 if (index($0, k "=") == 1) {
                     if (!done) {
@@ -2555,9 +2664,36 @@ sha256_expected() {
             name = rest
             sub(/^[0-9A-Fa-f]+[ \t]+\*?/, "", name)
             sub(/[ \t]+$/, "", name)
-            if (name == want) { print tolower(hash); exit }
+            if (name == want) {
+                count++
+                found = tolower(hash)
+            }
+        }
+        END {
+            if (count == 1) { print found; exit 0 }
+            exit 1
         }
     ' "$_se_file" 2>/dev/null
+}
+
+sha256_has_entry() {
+    _she_file=$1
+    _she_name=$2
+    [ -r "$_she_file" ] || return 1
+    awk -v want="$_she_name" '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[ \t]*$/) next
+            rest = line
+            sub(/^[ \t]+/, "", rest)
+            name = rest
+            sub(/^[^ \t]+[ \t]+\*?/, "", name)
+            sub(/[ \t]+$/, "", name)
+            if (name == want) { found = 1; exit 0 }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$_she_file" 2>/dev/null
 }
 
 do_update() {
@@ -2621,21 +2757,45 @@ do_update() {
         return 2
     fi
     if [ "$_upd_check" != 1 ]; then
+        if [ "$INSTANCE" != "default" ]; then
+            echo "psiphon: 'update' is a package-wide operation; run it without -i (as default)" >&2
+            return 2
+        fi
         require_root || return 1
+        OPS_LOCK="$TMPBASE/psiphon.ops.lock"
         ops_lock_acquire "update" || return 1
+        cli_recover_transaction || return 1
+    else
+        if [ -e "$TRANSACTION_FILE" ]; then
+            echo "psiphon: warning: unfinished transaction found ($TRANSACTION_FILE); run 'psiphon update' or 'psiphon start' to recover" >&2
+        fi
     fi
     if ! read_installed_version; then
         echo "psiphon: psiphon-keenetic is not installed (missing or invalid $CURRENT_FILE)" >&2
         return 1
     fi
     _upd_installed="$CLI_INSTALLED_VER"
+    _upd_ver_have_raw=0
+    _upd_ver_raw=""
     if [ "$_upd_have_ver" = 0 ]; then
-        if ! _upd_latest_raw="$(curl -fsSL --connect-timeout 15 --max-time 60 \
-            --retry 2 --retry-delay 2 "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null)"; then
+        if ! _upd_ver_raw="$(curl -q -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
+            -- "$RELEASE_BASE_URL/latest/download/VERSION" < /dev/null && printf 'X')"; then
             echo "psiphon: failed to download latest VERSION" >&2
             return 1
         fi
-        _upd_latest="$(printf '%s\n' "$_upd_latest_raw" | sed -n '1p' | tr -d ' \t\r')"
+        _upd_ver_raw="${_upd_ver_raw%X}"
+        _upd_ver_have_raw=1
+        _upd_nl="$(printf '\nX')"
+        _upd_nl="${_upd_nl%X}"
+        _upd_v1="${_upd_ver_raw%"$_upd_nl"}"
+        case "$_upd_v1" in
+            *"$_upd_nl"*)
+                echo "psiphon: invalid downloaded VERSION file: expected a single line" >&2
+                return 1
+                ;;
+        esac
+        _upd_latest="$(printf '%s' "$_upd_v1" | tr -d ' \t\r')"
         _upd_latest="${_upd_latest#v}"
         if ! valid_package_version "$_upd_latest"; then
             echo "psiphon: invalid version in downloaded VERSION file: $_upd_latest" >&2
@@ -2678,9 +2838,30 @@ do_update() {
         echo "psiphon: failed to download SHA256SUMS from $_upd_base/SHA256SUMS" >&2
         return 1
     fi
+    if [ "$_upd_ver_have_raw" = 1 ] && sha256_has_entry "$_upd_dir/SHA256SUMS" "VERSION"; then
+        _upd_ver_file="$_upd_dir/VERSION"
+        if ! printf '%s' "$_upd_ver_raw" > "$_upd_ver_file"; then
+            echo "psiphon: failed to stage downloaded VERSION for verification" >&2
+            return 1
+        fi
+        _upd_ver_exp="$(sha256_expected "$_upd_dir/SHA256SUMS" "VERSION" || true)"
+        if [ -z "$_upd_ver_exp" ]; then
+            echo "psiphon: SHA256SUMS has an invalid or duplicate entry for VERSION" >&2
+            return 1
+        fi
+        if ! _upd_ver_act="$(sha256_file "$_upd_ver_file")"; then
+            echo "psiphon: cannot compute SHA256 for VERSION (need sha256sum, shasum or openssl)" >&2
+            return 1
+        fi
+        _upd_ver_act="$(printf '%s' "$_upd_ver_act" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')"
+        if [ "${#_upd_ver_act}" -ne 64 ] || [ "$_upd_ver_act" != "$_upd_ver_exp" ]; then
+            echo "psiphon: checksum mismatch for VERSION (expected $_upd_ver_exp, got ${_upd_ver_act:-none})" >&2
+            return 1
+        fi
+    fi
     _upd_expected="$(sha256_expected "$_upd_dir/SHA256SUMS" install.sh || true)"
     if [ -z "$_upd_expected" ]; then
-        echo "psiphon: SHA256SUMS has no valid entry for install.sh" >&2
+        echo "psiphon: SHA256SUMS has no valid unique entry for install.sh" >&2
         return 1
     fi
     if ! _upd_actual="$(sha256_file "$_upd_dir/install.sh")"; then
@@ -2702,6 +2883,8 @@ do_update() {
     export PSIPHON_LOCK_TAKEOVER PSIPHON_UPDATE_TMP_DIR
     # Replace the CLI process so SIGTERM/SIGINT hit one installer process,
     # which adopts the lock token and owns cleanup of the temp directory.
+    # Unset PSIPHON_INSTANCE so installer stops/restarts all active instances.
+    unset PSIPHON_INSTANCE
     if [ "$_upd_force" = 1 ]; then
         exec sh "$_upd_dir/install.sh" --update --version "$_upd_ver" --force
     else
@@ -2725,6 +2908,8 @@ kill_tracked_pid() {
     if [ "$_kt_match" != 1 ]; then
         return 0
     fi
+    _kt_init="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+    [ -n "$_kt_init" ] || return 1
     kill -TERM "$_kt_pid" 2>/dev/null || true
     _kt_i=0
     while pid_alive "$_kt_pid" && [ "$_kt_i" -lt 5 ]; do
@@ -2732,8 +2917,24 @@ kill_tracked_pid() {
         _kt_i=$((_kt_i + 1))
     done
     if pid_alive "$_kt_pid"; then
-        kill -KILL "$_kt_pid" 2>/dev/null || true
-        sleep 1
+        _kt_cur="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+        if [ -n "$_kt_cur" ] && [ "$_kt_cur" != "$_kt_init" ]; then
+            return 0
+        fi
+        if [ -z "$_kt_cur" ]; then
+            return 1
+        fi
+        if cmd_matches_name "$_kt_pid" "$_kt_name1" || \
+           { [ -n "$_kt_name2" ] && cmd_matches_name "$_kt_pid" "$_kt_name2"; }; then
+            kill -KILL "$_kt_pid" 2>/dev/null || true
+            sleep 1
+        fi
+    fi
+    if pid_alive "$_kt_pid"; then
+        _kt_after="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+        if [ -z "$_kt_after" ] || [ "$_kt_after" = "$_kt_init" ]; then
+            return 1
+        fi
     fi
     return 0
 }
@@ -2758,7 +2959,10 @@ un_collect_pids() {
 function known(n) {
     return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
            n == "psiphon-watchdog" || n == "psiphon-run" || \
-           n == "psiphon-tunnel-core"
+           n == "psiphon-tunnel-core" || \
+           n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+           n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+           n == "psiphon-probe"
 }
 function projpath(t, sp, lp, rest, slash, ver, tail) {
     if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2794,13 +2998,17 @@ function is_shell(t) {
     done | sort -u
 }
 
+UN_SURVIVING_PIDS=""
+
 un_kill_remaining() {
+    UN_SURVIVING_PIDS=""
     _ukr_round=0
     while [ "$_ukr_round" -lt 3 ]; do
         _ukr_round=$((_ukr_round + 1))
         _ukr_pids="$(un_collect_pids)"
         [ -n "$_ukr_pids" ] || return 0
         for _ukr_pid in $_ukr_pids; do
+            cmd_matches_any_project "$_ukr_pid" || continue
             if [ "$_ukr_round" -eq 1 ]; then
                 kill -TERM "$_ukr_pid" 2>/dev/null || true
             else
@@ -2820,7 +3028,11 @@ un_kill_remaining() {
         fi
     done
     _ukr_pids="$(un_collect_pids)"
-    [ -z "$_ukr_pids" ]
+    if [ -n "$_ukr_pids" ]; then
+        UN_SURVIVING_PIDS="$(printf '%s' "$_ukr_pids" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+        return 1
+    fi
+    return 0
 }
 
 un_remove_temp_leftovers() {
@@ -2833,7 +3045,233 @@ un_remove_temp_leftovers() {
     done
 }
 
+un_valid_profile_dir() {
+    _uvpd_base=$1
+    _uvpd_kind=$2
+    [ ! -L "$_uvpd_base" ] || {
+        echo "psiphon: cannot preserve profiles with --keep-config (unexpected symlink $_uvpd_base); uninstall cancelled" >&2
+        return 1
+    }
+    if [ ! -d "$_uvpd_base" ]; then
+        if [ -e "$_uvpd_base" ]; then
+            echo "psiphon: cannot preserve profiles with --keep-config (unexpected path $_uvpd_base); uninstall cancelled" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [ ! -r "$_uvpd_base" ] || [ ! -x "$_uvpd_base" ]; then
+        echo "psiphon: cannot inspect $_uvpd_base for --keep-config; uninstall cancelled" >&2
+        return 1
+    fi
+    for _uvpd_item in "$_uvpd_base"/* "$_uvpd_base"/.[!.]* "$_uvpd_base"/..?*; do
+        [ -e "$_uvpd_item" ] || [ -L "$_uvpd_item" ] || continue
+        _uvpd_name=${_uvpd_item##*/}
+        if [ -L "$_uvpd_item" ] || [ ! -d "$_uvpd_item" ]; then
+            echo "psiphon: cannot preserve profiles with --keep-config (unsafe entry $_uvpd_item); uninstall cancelled" >&2
+            return 1
+        fi
+        if [ "$_uvpd_name" = "default" ] || ! cli_valid_instance_name "$_uvpd_name"; then
+            echo "psiphon: cannot preserve profiles with --keep-config (invalid profile directory $_uvpd_item); uninstall cancelled" >&2
+            return 1
+        fi
+        if [ ! -r "$_uvpd_item" ] || [ ! -x "$_uvpd_item" ]; then
+            echo "psiphon: cannot inspect $_uvpd_item for --keep-config; uninstall cancelled" >&2
+            return 1
+        fi
+        if [ "$_uvpd_kind" = "etc" ]; then
+            if [ -L "$_uvpd_item/settings.conf" ] || { [ -e "$_uvpd_item/settings.conf" ] && [ ! -f "$_uvpd_item/settings.conf" ]; }; then
+                echo "psiphon: cannot preserve profiles with --keep-config (unsafe settings $_uvpd_item/settings.conf); uninstall cancelled" >&2
+                return 1
+            fi
+        else
+            if [ -L "$_uvpd_item/data" ] || { [ -e "$_uvpd_item/data" ] && [ ! -d "$_uvpd_item/data" ]; }; then
+                echo "psiphon: cannot preserve profiles with --keep-config (unsafe datastore $_uvpd_item/data); uninstall cancelled" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+un_can_keep_all_configs() {
+    if [ -L "$PREFIX/etc/psiphon" ] || [ -L "$PREFIX/var/lib/psiphon" ] || \
+       [ -L "$SETTINGS" ] || [ -L "$DATA_DIR" ]; then
+        echo "psiphon: cannot preserve profiles with --keep-config (unexpected symlink in config/data path); uninstall cancelled" >&2
+        return 1
+    fi
+    un_valid_profile_dir "$PREFIX/etc/psiphon/instances" "etc" || return 1
+    un_valid_profile_dir "$PREFIX/etc/psiphon/.saved-instances" "etc" || return 1
+    un_valid_profile_dir "$PREFIX/var/lib/psiphon/instances" "var" || return 1
+    un_valid_profile_dir "$PREFIX/var/lib/psiphon/.saved-instances" "var" || return 1
+    return 0
+}
+
+un_prune_preserved_container() {
+    _uppc_base=$1
+    _uppc_kind=$2
+    [ -d "$_uppc_base" ] && [ ! -L "$_uppc_base" ] || return 0
+    for _uppc_dir in "$_uppc_base"/* "$_uppc_base"/.[!.]* "$_uppc_base"/..?*; do
+        [ -e "$_uppc_dir" ] || [ -L "$_uppc_dir" ] || continue
+        if [ -L "$_uppc_dir" ] || [ ! -d "$_uppc_dir" ]; then
+            rm -rf "$_uppc_dir" 2>/dev/null || true
+            continue
+        fi
+        for _uppc_f in "$_uppc_dir"/* "$_uppc_dir"/.[!.]* "$_uppc_dir"/..?*; do
+            [ -e "$_uppc_f" ] || [ -L "$_uppc_f" ] || continue
+            if [ "$_uppc_kind" = "etc" ]; then
+                if [ "$_uppc_f" = "$_uppc_dir/settings.conf" ] && [ -f "$_uppc_f" ] && [ ! -L "$_uppc_f" ]; then
+                    continue
+                fi
+            else
+                if [ "$_uppc_f" = "$_uppc_dir/data" ] && [ -d "$_uppc_f" ] && [ ! -L "$_uppc_f" ]; then
+                    continue
+                fi
+            fi
+            rm -rf "$_uppc_f" 2>/dev/null || true
+        done
+        rmdir "$_uppc_dir" 2>/dev/null || true
+    done
+    rmdir "$_uppc_base" 2>/dev/null || true
+    return 0
+}
+
+cli_find_ndmc() {
+    CLI_NDMC_BIN=""
+    if [ -n "${PSIPHON_NDMC_BIN:-}" ]; then
+        if [ -x "$PSIPHON_NDMC_BIN" ]; then
+            CLI_NDMC_BIN="$PSIPHON_NDMC_BIN"
+            return 0
+        fi
+        return 1
+    fi
+    if _cfn_b="$(command -v ndmc 2>/dev/null)" && [ -x "$_cfn_b" ]; then
+        CLI_NDMC_BIN="$_cfn_b"
+        return 0
+    fi
+    for _cfn_p in /usr/bin/ndmc /bin/ndmc /sbin/ndmc; do
+        if [ -x "$_cfn_p" ]; then
+            CLI_NDMC_BIN="$_cfn_p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Bounded-timeout live NDM running-config check for legacy ProxyN bindings
+# created before ndm.interface markers existed.
+# $1 = specific instance name, or empty for package-wide uninstall.
+cli_check_live_ndm_bindings() {
+    _clnb_inst=${1:-}
+    cli_find_ndmc || return 0
+    _clnb_to="${PSIPHON_NDMC_TIMEOUT:-15}"
+    case "$_clnb_to" in ''|*[!0-9]*|0*) _clnb_to=15 ;; esac
+    [ "$_clnb_to" -le 120 ] 2>/dev/null || _clnb_to=120
+    mkdir -p "$TMPBASE" 2>/dev/null || true
+    _clnb_tmp="$(umask 077; mktemp "$TMPBASE/psiphon-ndm-chk.XXXXXX" 2>/dev/null)" || {
+        echo "psiphon: cannot create temp file to inspect Keenetic NDM running-config" >&2
+        return 1
+    }
+    _clnb_rc=0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_clnb_to" "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null || _clnb_rc=$?
+    else
+        "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null &
+        _clnb_pid=$!
+        _clnb_w=0
+        while pid_alive "$_clnb_pid" && [ "$_clnb_w" -lt "$_clnb_to" ]; do
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            _clnb_w=$((_clnb_w + 1))
+        done
+        if pid_alive "$_clnb_pid"; then
+            kill -TERM "$_clnb_pid" 2>/dev/null || true
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            kill -KILL "$_clnb_pid" 2>/dev/null || true
+            wait "$_clnb_pid" 2>/dev/null || true
+            _clnb_rc=124
+        else
+            wait "$_clnb_pid" 2>/dev/null || _clnb_rc=$?
+        fi
+    fi
+    if [ "$_clnb_rc" -ne 0 ] || [ ! -s "$_clnb_tmp" ]; then
+        rm -f "$_clnb_tmp" 2>/dev/null || true
+        echo "psiphon: cannot inspect Keenetic NDM running-config via $CLI_NDMC_BIN (rc=$_clnb_rc); refusing operation to avoid orphaning a legacy ProxyN binding" >&2
+        return 1
+    fi
+    _clnb_res="$(awk -v want="$_clnb_inst" '
+        BEGIN { cur = ""; bad = 0; hits = "" }
+        /Command::Base error|Network::Interface::Base error|cannot connect to ndm|Unable to connect/ { bad = 1 }
+        /^interface Proxy[0-9]+[[:space:]]*$/ {
+            cur = $2
+            next
+        }
+        /^[^[:space:]]/ {
+            cur = ""
+            next
+        }
+        cur != "" && /^[[:space:]]+description[[:space:]]+/ {
+            line = $0
+            sub(/^[[:space:]]+description[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (substr(line, 1, 1) == "\"" && substr(line, length(line), 1) == "\"" && length(line) >= 2) {
+                line = substr(line, 2, length(line) - 2)
+            }
+            if (want != "") {
+                if (line == "psiphon-keenetic (" want ")") {
+                    hits = (hits == "" ? cur "(" want ")" : hits " " cur "(" want ")")
+                }
+            } else {
+                if (index(line, "psiphon-keenetic (") == 1 && substr(line, length(line), 1) == ")") {
+                    iname = substr(line, 19, length(line) - 19)
+                    if (iname ~ /^[a-z0-9_-]+$/) {
+                        hits = (hits == "" ? cur "(" iname ")" : hits " " cur "(" iname ")")
+                    }
+                }
+            }
+        }
+        END {
+            if (bad) { print "ERR"; exit 2 }
+            if (hits != "") { print hits; exit 3 }
+            exit 0
+        }
+    ' "$_clnb_tmp" 2>/dev/null)"
+    _clnb_arc=$?
+    rm -f "$_clnb_tmp" 2>/dev/null || true
+    if [ "$_clnb_arc" -eq 3 ]; then
+        if [ -n "$_clnb_inst" ]; then
+            echo "psiphon: instance '$_clnb_inst' has an active Keenetic NDM Proxy binding in running-config ($_clnb_res); detach routing policy and run 'psiphon -i $_clnb_inst ndm remove --yes' first" >&2
+        else
+            echo "psiphon: active Keenetic NDM Proxy binding detected in running-config ($_clnb_res); detach any Keenetic routing policy and run 'psiphon [-i <name>] ndm remove --yes' first" >&2
+        fi
+        return 1
+    fi
+    if [ "$_clnb_arc" -ne 0 ]; then
+        echo "psiphon: Keenetic NDM running-config scan returned an error; refusing operation to avoid orphaning a legacy ProxyN binding" >&2
+        return 1
+    fi
+    return 0
+}
+
+un_check_ndm_bindings() {
+    for _ucnb_m in \
+        "$PREFIX/etc/psiphon/ndm.interface" \
+        "$PREFIX/etc/psiphon/instances"/*/ndm.interface \
+        "$PREFIX/etc/psiphon/.saved-instances"/*/ndm.interface; do
+        if [ -e "$_ucnb_m" ] || [ -L "$_ucnb_m" ]; then
+            echo "psiphon: active Keenetic NDM Proxy binding marker detected ($_ucnb_m); detach any Keenetic routing policy and run 'psiphon [-i <name>] ndm remove --yes' first" >&2
+            return 1
+        fi
+    done
+    cli_check_live_ndm_bindings "" || return 1
+    return 0
+}
+
 do_uninstall() {
+    if [ "$INSTANCE" != "default" ]; then
+        echo "psiphon: uninstall is a package-wide operation and requires default context (use 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
+        return 2
+    fi
     _un_yes=0
     _un_keep=0
     while [ "$#" -gt 0 ]; do
@@ -2848,6 +3286,10 @@ do_uninstall() {
         esac
     done
     require_root || return 1
+    un_check_ndm_bindings || return 1
+    if [ "$_un_keep" = 1 ]; then
+        un_can_keep_all_configs || return 2
+    fi
     if [ "$_un_yes" != 1 ]; then
         if ! ( : < /dev/tty > /dev/tty ) 2>/dev/null; then
             echo "psiphon: uninstall needs confirmation; no usable /dev/tty (re-run with --yes)" >&2
@@ -2866,15 +3308,23 @@ do_uninstall() {
         fi
     fi
 
+    OPS_LOCK="$TMPBASE/psiphon.ops.lock"
     ops_lock_acquire "uninstall" || return 1
-    if [ -x "$INIT_SCRIPT" ]; then
-        "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+    un_check_ndm_bindings || return 1
+    if [ "$_un_keep" = 1 ]; then
+        un_can_keep_all_configs || return 2
     fi
-    kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" ""
-    kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
-    kill_tracked_pid "$WATCHDOGD_PID_FILE" "psiphon-watchdogd" ""
-    kill_tracked_pid "$WATCHDOGD_LOCK_DIR/pid" "psiphon-watchdogd" ""
-    un_kill_remaining || true
+    if [ -x "$INIT_SCRIPT" ]; then
+        (unset PSIPHON_INSTANCE; "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1) || true
+    fi
+    kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" "" || true
+    kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run" || true
+    kill_tracked_pid "$WATCHDOGD_PID_FILE" "psiphon-watchdogd" "" || true
+    kill_tracked_pid "$WATCHDOGD_LOCK_DIR/pid" "psiphon-watchdogd" "" || true
+    if ! un_kill_remaining; then
+        echo "psiphon: cannot stop running project process(es) (PID $UN_SURVIVING_PIDS); aborting uninstall before removing files" >&2
+        return 1
+    fi
 
     rm -f "$PREFIX/sbin/psiphon-run" \
         "$PREFIX/sbin/psiphon-supervisor" \
@@ -2894,9 +3344,17 @@ do_uninstall() {
 
     if [ "$_un_keep" = 1 ]; then
         if [ -d "$PREFIX/etc/psiphon" ]; then
+            un_prune_preserved_container "$PREFIX/etc/psiphon/instances" "etc"
+            un_prune_preserved_container "$PREFIX/etc/psiphon/.saved-instances" "etc"
             for _un_e in "$PREFIX/etc/psiphon"/* "$PREFIX/etc/psiphon"/.[!.]* "$PREFIX/etc/psiphon"/..?*; do
                 if [ -e "$_un_e" ] || [ -L "$_un_e" ]; then
                     if [ "$_un_e" = "$SETTINGS" ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/etc/psiphon/instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/etc/psiphon/.saved-instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
                         continue
                     fi
                     rm -rf "$_un_e" 2>/dev/null || true
@@ -2904,9 +3362,17 @@ do_uninstall() {
             done
         fi
         if [ -d "$PREFIX/var/lib/psiphon" ]; then
+            un_prune_preserved_container "$PREFIX/var/lib/psiphon/instances" "var"
+            un_prune_preserved_container "$PREFIX/var/lib/psiphon/.saved-instances" "var"
             for _un_e in "$PREFIX/var/lib/psiphon"/* "$PREFIX/var/lib/psiphon"/.[!.]* "$PREFIX/var/lib/psiphon"/..?*; do
                 if [ -e "$_un_e" ] || [ -L "$_un_e" ]; then
                     if [ "$_un_e" = "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/var/lib/psiphon/instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
+                        continue
+                    fi
+                    if [ "$_un_e" = "$PREFIX/var/lib/psiphon/.saved-instances" ] && [ -d "$_un_e" ] && [ ! -L "$_un_e" ]; then
                         continue
                     fi
                     rm -rf "$_un_e" 2>/dev/null || true
@@ -2932,12 +3398,19 @@ do_uninstall() {
 
     # Final sweep: a lingering process may have recreated runtime files while
     # paths were being removed.
-    un_kill_remaining || true
+    if ! un_kill_remaining; then
+        echo "psiphon: project process(es) still running after uninstall sweep (PID $UN_SURVIVING_PIDS); uninstall incomplete" >&2
+        return 1
+    fi
     rm -rf "$ROOT/tmp/psiphon" 2>/dev/null || true
     un_remove_temp_leftovers
 
     if [ "$_un_keep" = 1 ]; then
-        echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS and $DATA_DIR)"
+        if [ -d "$PREFIX/etc/psiphon/instances" ] || [ -d "$PREFIX/etc/psiphon/.saved-instances" ]; then
+            echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS, $DATA_DIR, and all named/archived instance configs and datastores)"
+        else
+            echo "psiphon: uninstalled psiphon-keenetic (kept $SETTINGS and $DATA_DIR)"
+        fi
     else
         echo "psiphon: uninstalled psiphon-keenetic"
     fi
@@ -2969,7 +3442,10 @@ region_word_in_list() {
 normalize_region_pool() {
     NORMALIZED_POOL=""
     _nrp_raw=${1:-}
-    _nrp_clean="$(printf '%s' "$_nrp_raw" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ ')"
+    _nrp_clean="$(printf '%s' "$_nrp_raw" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz,	' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ  ')"
+    case "$_nrp_clean" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ\ ]*) return 2 ;;
+    esac
     _nrp_count=0
     for _nrp_tok in $_nrp_clean; do
         case "$_nrp_tok" in
@@ -3544,7 +4020,14 @@ doctor_validate_settings() {
     if [ "$SEEK_GL_RU" = "1" ]; then
         if [ "$CHECK_GEMINI" = "1" ] || [ "$CHECK_AISTUDIO" = "1" ]; then
             [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
-        elif region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
+        else
+            case "$WATCHDOG_PROFILE" in
+                gemini|aistudio|ai)
+                    [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                    ;;
+            esac
+        fi
+        if region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
             [ -n "$_dvs_err" ] || _dvs_err="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
         fi
     fi
@@ -3972,9 +4455,10 @@ cleanup_cli() {
 cli_fetch_url() {
     _cfu_url=$1
     _cfu_dest=$2
-    curl -fsSL --connect-timeout 15 --max-time 300 \
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 300 \
         --retry 3 --retry-delay 2 --retry-connrefused \
-        "$_cfu_url" -o "$_cfu_dest" < /dev/null &
+        -o "$_cfu_dest" -- "$_cfu_url" < /dev/null &
     CLI_CURL_PID=$!
     wait "$CLI_CURL_PID"
     _cfu_rc=$?
@@ -4034,8 +4518,16 @@ cli_link_links_for() {
     for _cll_opt in psiphon-check-youtube psiphon-check-gemini psiphon-check-custom psiphon-ndm; do
         if [ -f "$_cll_base/sbin/$_cll_opt" ]; then
             cli_link_one "$PREFIX/sbin/$_cll_opt" "$_cll_base/sbin/$_cll_opt" || return 1
-        else
-            rm -f "$PREFIX/sbin/$_cll_opt" 2>/dev/null || true
+        elif [ -L "$PREFIX/sbin/$_cll_opt" ]; then
+            _cll_old="$(readlink "$PREFIX/sbin/$_cll_opt" 2>/dev/null || true)"
+            case "$_cll_old" in
+                "$LIB_DIR"/*/sbin/"$_cll_opt")
+                    rm -f "$PREFIX/sbin/$_cll_opt" || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
         fi
     done
     cli_link_one "$PREFIX/sbin/psiphon-tunnel-core" "$_cll_base/sbin/psiphon-tunnel-core" || return 1
@@ -4047,9 +4539,22 @@ cli_link_links_for() {
 cli_valid_version_dir() {
     _cvvd_ver=$1
     valid_package_version "$_cvvd_ver" || return 1
-    [ -d "$LIB_DIR/$_cvvd_ver" ] || return 1
-    [ -f "$LIB_DIR/$_cvvd_ver/manifest" ] || return 1
-    [ -f "$LIB_DIR/$_cvvd_ver/bin/psiphon" ] || return 1
+    _cvvd_base="$LIB_DIR/$_cvvd_ver"
+    [ -d "$_cvvd_base" ] && [ ! -L "$_cvvd_base" ] || return 1
+    for _cvvd_rel in \
+        bin/psiphon \
+        sbin/psiphon-run \
+        sbin/psiphon-supervisor \
+        sbin/psiphon-watchdog \
+        sbin/psiphon-watchdogd \
+        sbin/psiphon-tunnel-core \
+        etc/init.d/S99psiphon
+    do
+        [ -f "$_cvvd_base/$_cvvd_rel" ] && [ -x "$_cvvd_base/$_cvvd_rel" ] || return 1
+    done
+    [ -s "$_cvvd_base/manifest" ] && [ -s "$_cvvd_base/etc/psiphon/psiphon.config.in" ] || return 1
+    _cvvd_pkg="$(sed -n 's/^PACKAGE_VERSION=//p' "$_cvvd_base/manifest" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ -z "$_cvvd_pkg" ] || [ "$_cvvd_pkg" = "$_cvvd_ver" ] || return 1
     return 0
 }
 
@@ -4059,10 +4564,24 @@ CLI_TXN_FROM=""
 CLI_TXN_TO=""
 CLI_TXN_BACKUP=""
 CLI_TXN_WAS_RUNNING="0"
+CLI_TXN_RUNNING_INSTANCES=""
 CLI_TXN_FRESH="0"
 CLI_TXN_SETTINGS_EXISTED="1"
 CLI_TXN_DATA_EXISTED="1"
 CLI_TXN_SETTINGS_SNAPSHOT="0"
+
+cli_valid_instance_list() {
+    _cvil_raw=${1:-}
+    [ -n "$_cvil_raw" ] || return 0
+    case "$_cvil_raw" in
+        *[!a-z0-9_\ -]*) return 1 ;;
+    esac
+    for _cvil_tok in $_cvil_raw; do
+        [ "$_cvil_tok" != "default" ] || return 1
+        cli_valid_instance_name "$_cvil_tok" || return 1
+    done
+    return 0
+}
 
 cli_read_transaction() {
     CLI_TXN_OP=""
@@ -4071,6 +4590,7 @@ cli_read_transaction() {
     CLI_TXN_TO=""
     CLI_TXN_BACKUP=""
     CLI_TXN_WAS_RUNNING="0"
+    CLI_TXN_RUNNING_INSTANCES=""
     CLI_TXN_FRESH="0"
     CLI_TXN_SETTINGS_EXISTED="1"
     CLI_TXN_DATA_EXISTED="1"
@@ -4093,6 +4613,7 @@ cli_read_transaction() {
             to) CLI_TXN_TO=$_crt_val ;;
             backup) CLI_TXN_BACKUP=$_crt_val ;;
             was_running) CLI_TXN_WAS_RUNNING=$_crt_val ;;
+            running_instances) CLI_TXN_RUNNING_INSTANCES=$_crt_val ;;
             fresh) CLI_TXN_FRESH=$_crt_val ;;
             settings_existed) CLI_TXN_SETTINGS_EXISTED=$_crt_val ;;
             data_existed) CLI_TXN_DATA_EXISTED=$_crt_val ;;
@@ -4107,13 +4628,14 @@ cli_write_transaction() {
     mkdir -p "$LIB_DIR" 2>/dev/null || return 1
     _cwt_tmp="$TRANSACTION_FILE.tmp.$$"
     {
-        printf 'version=1\n'
+        printf 'version=2\n'
         printf 'op=%s\n' "$CLI_TXN_OP"
         printf 'phase=%s\n' "$CLI_TXN_PHASE"
         printf 'from=%s\n' "$CLI_TXN_FROM"
         printf 'to=%s\n' "$CLI_TXN_TO"
         printf 'backup=%s\n' "$CLI_TXN_BACKUP"
         printf 'was_running=%s\n' "$CLI_TXN_WAS_RUNNING"
+        printf 'running_instances=%s\n' "$CLI_TXN_RUNNING_INSTANCES"
         printf 'fresh=%s\n' "$CLI_TXN_FRESH"
         printf 'settings_existed=%s\n' "$CLI_TXN_SETTINGS_EXISTED"
         printf 'data_existed=%s\n' "$CLI_TXN_DATA_EXISTED"
@@ -4139,18 +4661,154 @@ cli_backup_valid() {
     return 1
 }
 
+CLI_SV_PID=""
+CLI_SV_ID=""
+CLI_SV_GEN=""
+
+cli_own_client_owns_inode() {
+    _coci_pid=$1
+    _coci_ino=$2
+    [ -n "$_coci_pid" ] && [ -n "$_coci_ino" ] && [ "$_coci_ino" != "0" ] || return 1
+    [ -d "/proc/$_coci_pid/fd" ] && [ -r "/proc/$_coci_pid/fd" ] || return 2
+    for _coci_fd in "/proc/$_coci_pid/fd"/*; do
+        [ -L "$_coci_fd" ] || continue
+        if [ "$(readlink "$_coci_fd" 2>/dev/null || true)" = "socket:[$_coci_ino]" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cli_check_loopback_listener_owned() {
+    _cclo_port=$1
+    _cclo_pid=$2
+    _cclo_hex="$(printf '%04X' "$_cclo_port" 2>/dev/null)" || return 1
+    _cclo_inos=""
+    _cclo_wild=0
+    _cclo_table_read=0
+    if [ -r "$NET_TCP_FILE" ]; then
+        if _cclo_r4="$(awk -v p="$_cclo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000") print "W"
+                    else if (addr == "0100007F" || addr == "7F000001") print ino
+                }
+            }
+        ' "$NET_TCP_FILE" 2>/dev/null)"; then
+            _cclo_table_read=1
+            for _cclo_tok in $_cclo_r4; do
+                if [ "$_cclo_tok" = "W" ]; then
+                    _cclo_wild=1
+                else
+                    _cclo_inos="$_cclo_inos $_cclo_tok"
+                fi
+            done
+        fi
+    fi
+    if [ -r "$NET_TCP6_FILE" ]; then
+        if _cclo_r6="$(awk -v p="$_cclo_hex" '
+            NR > 1 {
+                split($2, a, ":")
+                if (toupper(a[2]) == p && toupper($4) == "0A") {
+                    addr = toupper(a[1])
+                    ino = ($10 ~ /^[0-9]+$/) ? $10 : "0"
+                    if (addr == "00000000000000000000000000000000" ||
+                        addr == "0000000000000000FFFF000000000000" ||
+                        addr == "00000000000000000000FFFF00000000") print "W"
+                    else if (addr == "0000000000000000FFFF00000100007F" ||
+                             addr == "00000000000000000000FFFF7F000001" ||
+                             addr == "00000000000000000000000001000000" ||
+                             addr == "00000000000000000000000000000001") print ino
+                }
+            }
+        ' "$NET_TCP6_FILE" 2>/dev/null)"; then
+            _cclo_table_read=1
+            for _cclo_tok in $_cclo_r6; do
+                if [ "$_cclo_tok" = "W" ]; then
+                    _cclo_wild=1
+                else
+                    _cclo_inos="$_cclo_inos $_cclo_tok"
+                fi
+            done
+        fi
+    fi
+    [ "$_cclo_wild" = 0 ] || return 1
+    if [ "$_cclo_table_read" != 1 ]; then
+        if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "$_cclo_inos" ] || return 1
+    for _cclo_ino in $_cclo_inos; do
+        _cclo_rc=0
+        cli_own_client_owns_inode "$_cclo_pid" "$_cclo_ino" || _cclo_rc=$?
+        if [ "$_cclo_rc" = 0 ] || [ "$_cclo_rc" = 2 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cli_socks5_greeting_ok() {
+    _csgo_port=$1
+    if [ "${PSIPHON_VERIFY_SOCKS5_HANDSHAKE:-0}" != "1" ]; then
+        if [ "$NET_TCP_FILE" != "/proc/net/tcp" ] || [ "$NET_TCP6_FILE" != "/proc/net/tcp6" ]; then
+            return 0
+        fi
+    fi
+    if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        _csgo_hex=""
+        if command -v timeout >/dev/null 2>&1; then
+            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        else
+            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        fi
+        [ "$_csgo_hex" = "0500" ]
+        return $?
+    fi
+    if [ -r "$CLIENT_LOG" ]; then
+        awk -v port="$_csgo_port" '
+            index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
+            index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 && index($0, "\"port\":" port) > 0 { ok = 1; next }
+            END { exit(ok ? 0 : 1) }
+        ' "$CLIENT_LOG" 2>/dev/null
+        return $?
+    fi
+    return 0
+}
+
 cli_service_viable() {
+    CLI_SV_PID=""
+    CLI_SV_ID=""
+    CLI_SV_GEN=""
     pid_record_read "$SUP_PID_FILE" || return 1
     _csv_sup=$REC_PID
     cmd_matches_name "$_csv_sup" "psiphon-supervisor" || return 1
     pid_record_read "$CLIENT_PID_FILE" || return 1
     _csv_cli=$REC_PID
-    if ! is_client_proc "$_csv_cli"; then
-        return 1
-    fi
+    cmd_matches_name "$_csv_cli" "psiphon-tunnel-core" || return 1
     [ -r "$STATE_FILE" ] || return 1
     [ "$(state_value state)" = "running" ] || return 1
     [ -z "$(state_value last_exit)" ] || return 1
+    _csv_id="$(proc_identity "$_csv_cli" 2>/dev/null || true)"
+    [ -n "$_csv_id" ] || return 1
+    _csv_gen=""
+    if [ -r "$GEN_FILE" ]; then
+        _csv_gen="$(tr -d ' \t\r\n' < "$GEN_FILE" 2>/dev/null || true)"
+    fi
+    [ -n "$_csv_gen" ] || return 1
+    load_settings 2>/dev/null || true
+    cli_check_loopback_listener_owned "${SOCKS_PORT:-10810}" "$_csv_cli" || return 1
+    if [ "${HTTP_ENABLED:-0}" = "1" ] && valid_port "${HTTP_PORT:-}"; then
+        cli_check_loopback_listener_owned "$HTTP_PORT" "$_csv_cli" || return 1
+    fi
+    CLI_SV_PID="$_csv_cli"
+    CLI_SV_ID="$_csv_id"
+    CLI_SV_GEN="$_csv_gen"
     return 0
 }
 
@@ -4159,17 +4817,41 @@ cli_start_and_verify() {
     if ! PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
         return 1
     fi
-    sleep 1 &
-    wait $! 2>/dev/null || true
     _csav_i=0
-    while [ "$_csav_i" -lt 5 ]; do
-        if cli_service_viable; then
-            return 0
-        fi
+    _csav_ok=0
+    _csav_pid=""
+    _csav_id=""
+    _csav_gen=""
+    while [ "$_csav_i" -lt 8 ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
         _csav_i=$((_csav_i + 1))
-        if [ "$_csav_i" -lt 5 ]; then
-            sleep 1 &
-            wait $! 2>/dev/null || true
+        if cli_service_viable; then
+            if [ "$_csav_ok" -eq 0 ]; then
+                _csav_pid="$CLI_SV_PID"
+                _csav_id="$CLI_SV_ID"
+                _csav_gen="$CLI_SV_GEN"
+                _csav_ok=1
+            elif [ "$CLI_SV_PID" = "$_csav_pid" ] && [ "$CLI_SV_ID" = "$_csav_id" ] && [ "$CLI_SV_GEN" = "$_csav_gen" ]; then
+                _csav_ok=$((_csav_ok + 1))
+            else
+                _csav_pid="$CLI_SV_PID"
+                _csav_id="$CLI_SV_ID"
+                _csav_gen="$CLI_SV_GEN"
+                _csav_ok=1
+            fi
+            if [ "$_csav_ok" -ge 3 ]; then
+                if cli_socks5_greeting_ok "${SOCKS_PORT:-10810}" && cli_service_viable && \
+                   [ "$CLI_SV_PID" = "$_csav_pid" ] && [ "$CLI_SV_ID" = "$_csav_id" ] && [ "$CLI_SV_GEN" = "$_csav_gen" ]; then
+                    return 0
+                fi
+                _csav_ok=0
+            fi
+        else
+            _csav_ok=0
+            _csav_pid=""
+            _csav_id=""
+            _csav_gen=""
         fi
     done
     return 1
@@ -4177,7 +4859,7 @@ cli_start_and_verify() {
 
 cli_stop_service() {
     if [ -x "$INIT_SCRIPT" ]; then
-        "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+        (unset PSIPHON_INSTANCE; "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1) || true
     fi
     kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" ""
     kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
@@ -4220,10 +4902,12 @@ cli_restore_backup() {
 }
 
 cli_restore_settings_snapshot() {
+    [ "$INSTANCE" = "default" ] || return 1
     [ -f "$SETTINGS_SNAPSHOT_FILE" ] || return 1
-    _crss_dir=${SETTINGS%/*}
+    _crss_dest="$PREFIX/etc/psiphon/settings.conf"
+    _crss_dir=${_crss_dest%/*}
     mkdir -p "$_crss_dir" 2>/dev/null || return 1
-    _crss_tmp="$SETTINGS.tmp.$$"
+    _crss_tmp="$_crss_dest.tmp.$$"
     rm -f "$_crss_tmp" 2>/dev/null || true
     if ! (umask 077; cp "$SETTINGS_SNAPSHOT_FILE" "$_crss_tmp") 2>/dev/null; then
         rm -f "$_crss_tmp" 2>/dev/null || true
@@ -4233,7 +4917,7 @@ cli_restore_settings_snapshot() {
         rm -f "$_crss_tmp" 2>/dev/null || true
         return 1
     fi
-    if ! mv -f "$_crss_tmp" "$SETTINGS" 2>/dev/null; then
+    if ! mv -f "$_crss_tmp" "$_crss_dest" 2>/dev/null; then
         rm -f "$_crss_tmp" 2>/dev/null || true
         return 1
     fi
@@ -4267,6 +4951,13 @@ cli_cleanup_finished_recovery_artifacts() {
 }
 
 cli_recover_transaction() {
+    if [ "$INSTANCE" != "default" ]; then
+        if [ -f "$TRANSACTION_FILE" ]; then
+            echo "psiphon: unfinished package transaction ($TRANSACTION_FILE); run 'psiphon start' (default instance) or install.sh to recover" >&2
+            return 1
+        fi
+        return 0
+    fi
     if [ ! -f "$TRANSACTION_FILE" ]; then
         cli_cleanup_finished_recovery_artifacts
         return 0
@@ -4282,6 +4973,10 @@ cli_recover_transaction() {
     fi
     if [ -n "$CLI_TXN_BACKUP" ] && ! cli_backup_valid "$CLI_TXN_BACKUP"; then
         echo "psiphon: refusing invalid transaction backup name: $CLI_TXN_BACKUP" >&2
+        return 1
+    fi
+    if ! cli_valid_instance_list "$CLI_TXN_RUNNING_INSTANCES"; then
+        echo "psiphon: refusing invalid transaction running_instances list: $CLI_TXN_RUNNING_INSTANCES" >&2
         return 1
     fi
     if [ "$CLI_TXN_PHASE" != "committed" ] && [ "$CLI_TXN_SETTINGS_SNAPSHOT" = "1" ]; then
@@ -4346,6 +5041,15 @@ cli_recover_transaction() {
                 _crt_restarted=1
             fi
         fi
+        if [ -n "$CLI_TXN_RUNNING_INSTANCES" ] && [ -x "$INIT_SCRIPT" ]; then
+            for _crt_inst in $CLI_TXN_RUNNING_INSTANCES; do
+                if [ -r "$PREFIX/etc/psiphon/instances/$_crt_inst/settings.conf" ]; then
+                    PSIPHON_INSTANCE="$_crt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+                        "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || \
+                        echo "psiphon: recovered $CLI_TXN_FROM; failed to restart instance '$_crt_inst'" >&2
+                fi
+            done
+        fi
         if ! cli_remove_transaction_file; then
             echo "psiphon: cannot finalize recovered transaction: cannot remove $TRANSACTION_FILE" >&2
             return 1
@@ -4371,10 +5075,28 @@ cli_recover_transaction() {
             return 1
         fi
     fi
-    rm -f "$CURRENT_FILE" "$PREFIX/bin/psiphon" "$PREFIX/sbin/psiphon-run" \
-        "$PREFIX/sbin/psiphon-supervisor" "$PREFIX/sbin/psiphon-watchdog" \
-        "$PREFIX/sbin/psiphon-watchdogd" "$PREFIX/sbin/psiphon-tunnel-core" \
-        "$INIT_SCRIPT" "$TEMPLATE_LINK" "$CONFIG_FILE" 2>/dev/null || true
+    for _crt_lnk in \
+        "$PREFIX/bin/psiphon" \
+        "$PREFIX/sbin/psiphon-run" \
+        "$PREFIX/sbin/psiphon-supervisor" \
+        "$PREFIX/sbin/psiphon-watchdog" \
+        "$PREFIX/sbin/psiphon-watchdogd" \
+        "$PREFIX/sbin/psiphon-tunnel-core" \
+        "$PREFIX/sbin/psiphon-check-youtube" \
+        "$PREFIX/sbin/psiphon-check-gemini" \
+        "$PREFIX/sbin/psiphon-check-custom" \
+        "$PREFIX/sbin/psiphon-ndm" \
+        "$INIT_SCRIPT" \
+        "$TEMPLATE_LINK"
+    do
+        if [ -L "$_crt_lnk" ]; then
+            _crt_tgt="$(readlink "$_crt_lnk" 2>/dev/null || true)"
+            case "$_crt_tgt" in
+                "$LIB_DIR"/*) rm -f "$_crt_lnk" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CURRENT_FILE" "$CONFIG_FILE" 2>/dev/null || true
     if [ "$CLI_TXN_SETTINGS_EXISTED" = "0" ]; then
         rm -f "$SETTINGS" 2>/dev/null || true
         rmdir "$PREFIX/etc/psiphon" 2>/dev/null || true
@@ -4580,7 +5302,11 @@ do_rollback() {
             [ "$_rbi_name" = "default" ] && continue
             if pid_record_read "$_rbi_dir/run/supervisor.pid" && \
                cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
-                _rb_running_insts="$_rb_running_insts $_rbi_name"
+                if [ -n "$_rb_running_insts" ]; then
+                    _rb_running_insts="$_rb_running_insts $_rbi_name"
+                else
+                    _rb_running_insts="$_rbi_name"
+                fi
             fi
         done
     fi
@@ -4590,6 +5316,7 @@ do_rollback() {
     CLI_TXN_TO="$_rb_to"
     CLI_TXN_BACKUP=""
     CLI_TXN_WAS_RUNNING="$_rb_was_running"
+    CLI_TXN_RUNNING_INSTANCES="$_rb_running_insts"
     CLI_TXN_FRESH="0"
     CLI_TXN_SETTINGS_EXISTED="1"
     CLI_TXN_DATA_EXISTED="1"
@@ -4943,6 +5670,11 @@ config_validate_setting() {
                     CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with CHECK_GEMINI/CHECK_AISTUDIO"
                     return 2
                 fi
+                case "$WATCHDOG_PROFILE" in
+                    gemini|aistudio|ai)
+                        CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with WATCHDOG_PROFILE=$WATCHDOG_PROFILE"
+                        return 2 ;;
+                esac
                 if region_word_in_list "RU" "$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"; then
                     CONFIG_VALIDATION_ERROR="SEEK_GL_RU=1 conflicts with RU in DENY_REGIONS"
                     return 2
@@ -4971,7 +5703,14 @@ config_validate_setting() {
         WATCHDOG_MODE)
             case "$_cvs_val" in daemon|cron) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_MODE must be daemon or cron"; return 2 ;; esac ;;
         WATCHDOG_PROFILE)
-            case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac ;;
+            case "$_cvs_val" in lite|generic|google|youtube|gemini|aistudio|ai|custom) ;; *) CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE must be lite, generic, google, youtube, gemini, aistudio, ai or custom"; return 2 ;; esac
+            if [ "$SEEK_GL_RU" = "1" ]; then
+                case "$_cvs_val" in
+                    gemini|aistudio|ai)
+                        CONFIG_VALIDATION_ERROR="WATCHDOG_PROFILE=$_cvs_val conflicts with SEEK_GL_RU=1"
+                        return 2 ;;
+                esac
+            fi ;;
         PROBE_ENGINE)
             case "$_cvs_val" in curl|utls) ;; *) CONFIG_VALIDATION_ERROR="PROBE_ENGINE must be curl or utls"; return 2 ;; esac ;;
         PROBE_TLS_PROFILE)
@@ -5093,6 +5832,11 @@ do_config() {
         return 2
     fi
     require_root || return 1
+    case "$_cfg_key" in
+        SOCKS_PORT|HTTP_PORT|HTTP_ENABLED)
+            OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+            ;;
+    esac
     ops_lock_acquire "config" || return 1
     load_settings 2>/dev/null || true
     if [ "$_cfg_key" = DENY_REGIONS ]; then
@@ -5106,6 +5850,44 @@ do_config() {
         echo "psiphon: $_cfg_key: $CONFIG_VALIDATION_ERROR" >&2
         ops_lock_release
         return 2
+    fi
+    _cfg_check_port=""
+    _cfg_check_label=""
+    _cfg_check_ext=0
+    case "$_cfg_key" in
+        SOCKS_PORT)
+            _cfg_check_port=$_cfg_val
+            _cfg_check_label="SOCKS"
+            [ "$_cfg_val" != "$SOCKS_PORT" ] && _cfg_check_ext=1
+            ;;
+        HTTP_PORT)
+            if [ "$HTTP_ENABLED" = "1" ]; then
+                _cfg_check_port=$_cfg_val
+                _cfg_check_label="HTTP"
+                [ "$_cfg_val" != "$HTTP_PORT" ] && _cfg_check_ext=1
+            fi
+            ;;
+        HTTP_ENABLED)
+            if [ "$_cfg_val" = "1" ]; then
+                _cfg_check_port=$HTTP_PORT
+                _cfg_check_label="HTTP"
+                [ "$HTTP_ENABLED" != "1" ] && _cfg_check_ext=1
+            fi
+            ;;
+    esac
+    if [ -n "$_cfg_check_port" ]; then
+        _cfg_hit="$(cli_port_used_by_instances "$_cfg_check_port" "$INSTANCE" || true)"
+        if [ -n "$_cfg_hit" ]; then
+            echo "psiphon: $_cfg_check_label port $_cfg_check_port conflicts with existing instance ($_cfg_hit)" >&2
+            ops_lock_release
+            return 1
+        fi
+        if [ "$_cfg_check_ext" = 1 ]; then
+            if ! cli_check_port_free_for_assign "$_cfg_check_port" "$_cfg_check_label" 0; then
+                ops_lock_release
+                return 1
+            fi
+        fi
     fi
     set_setting "$_cfg_key" "$_cfg_val" || {
         echo "psiphon: failed to update $SETTINGS" >&2
@@ -5427,6 +6209,29 @@ cli_instance_setting_read() {
     printf '%s\n' "$_cisr_val"
 }
 
+cli_check_port_free_for_assign() {
+    _cpfa_port=$1
+    _cpfa_label=$2
+    _cpfa_strict_unknown=${3:-1}
+    doctor_port_state "$_cpfa_port"
+    case "$DOC_LISTEN_STATE" in
+        no) return 0 ;;
+        unknown)
+            if [ "$_cpfa_strict_unknown" = 1 ] && \
+               { [ -d /proc ] || [ -r "$NET_TCP_FILE" ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; }; then
+                echo "psiphon: cannot verify whether $_cpfa_label port $_cpfa_port is free ($NET_TCP_FILE unavailable)" >&2
+                return 1
+            fi
+            echo "psiphon: warning: cannot verify whether $_cpfa_label port $_cpfa_port is free ($NET_TCP_FILE unavailable)" >&2
+            return 0
+            ;;
+        *)
+            echo "psiphon: $_cpfa_label port $_cpfa_port is already in use by another process (state=$DOC_LISTEN_STATE)" >&2
+            return 1
+            ;;
+    esac
+}
+
 cli_port_used_by_instances() {
     _cpui_port=$1
     _cpui_skip=${2:-}
@@ -5446,6 +6251,95 @@ cli_port_used_by_instances() {
         fi
     done
     return 1
+}
+
+cli_instance_create_stage() {
+    _cics_name=$1
+    _cics_src=$2
+    _cics_dir=$3
+    _cics_socks=$4
+    _cics_http=$5
+    _cics_region=$6
+    _cics_pool=$7
+    _cics_profile=$8
+    _cics_mem=$9
+    shift 9
+    _cics_auto=$1
+
+    umask 077
+    _cics_parent="$PREFIX/etc/psiphon/instances"
+    _cics_var_base="$PREFIX/var/lib/psiphon/instances/$_cics_name"
+    _cics_data_dir="$_cics_var_base/data"
+    mkdir -p "$_cics_parent" || {
+        echo "psiphon: cannot create instances directory $_cics_parent" >&2
+        return 1
+    }
+    if [ -L "$_cics_parent" ] || [ ! -d "$_cics_parent" ]; then
+        echo "psiphon: invalid instances directory $_cics_parent" >&2
+        return 1
+    fi
+    _cics_stage="$(mktemp -d "$_cics_parent/.create.XXXXXX" 2>/dev/null)" || {
+        echo "psiphon: cannot create staging directory under $_cics_parent" >&2
+        return 1
+    }
+    _cics_created_var=0
+    _cics_cleanup() {
+        if [ -n "$_cics_stage" ]; then
+            rm -rf "$_cics_stage" 2>/dev/null || true
+        fi
+        if [ "$_cics_created_var" = 1 ]; then
+            rm -rf "$_cics_var_base" 2>/dev/null || true
+        fi
+    }
+    trap '_cics_cleanup' 0
+    trap 'exit 1' HUP INT TERM
+    chmod 700 "$_cics_stage" 2>/dev/null || true
+    SETTINGS="$_cics_stage/settings.conf"
+    if [ -r "$_cics_src" ]; then
+        cp "$_cics_src" "$SETTINGS" || return 1
+    else
+        : > "$SETTINGS" || return 1
+    fi
+    chmod 600 "$SETTINGS" 2>/dev/null || true
+    set_setting SOCKS_PORT "$_cics_socks" || return 1
+    if [ -n "$_cics_http" ]; then
+        set_setting HTTP_ENABLED 1 || return 1
+        set_setting HTTP_PORT "$_cics_http" || return 1
+    else
+        set_setting HTTP_ENABLED 0 || return 1
+    fi
+    set_setting EGRESS_REGION "\"$_cics_region\"" || return 1
+    set_setting REGION_POOL "\"$_cics_pool\"" || return 1
+    set_setting WATCHDOG_PROFILE "$_cics_profile" || return 1
+    set_setting GOMEMLIMIT "\"$_cics_mem\"" || return 1
+    set_setting AUTOSTART_ENABLED "$_cics_auto" || return 1
+    load_settings 2>/dev/null || {
+        echo "psiphon: failed to read staged settings for '$_cics_name'" >&2
+        return 1
+    }
+    if ! settings_validation_check; then
+        echo "psiphon: invalid settings for instance '$_cics_name': $SETTINGS_VALIDATION_ERROR" >&2
+        return 2
+    fi
+    if [ -e "$_cics_dir" ] || [ -L "$_cics_dir" ]; then
+        echo "psiphon: instance '$_cics_name' already exists" >&2
+        return 1
+    fi
+    if [ ! -e "$_cics_var_base" ] && [ ! -L "$_cics_var_base" ]; then
+        _cics_created_var=1
+    fi
+    mkdir -p "$_cics_data_dir" || {
+        echo "psiphon: cannot create data directory $_cics_data_dir" >&2
+        return 1
+    }
+    chmod 700 "$_cics_var_base" "$_cics_data_dir" 2>/dev/null || true
+    mv "$_cics_stage" "$_cics_dir" || {
+        echo "psiphon: failed to publish instance '$_cics_name'" >&2
+        return 1
+    }
+    _cics_stage=""
+    _cics_created_var=0
+    return 0
 }
 
 do_instance() {
@@ -5593,7 +6487,7 @@ do_instance() {
             OPS_LOCK="$TMPBASE/psiphon.ops.lock"
             ops_lock_acquire "instance-create" || return 1
             _dic_dir="$PREFIX/etc/psiphon/instances/$_dic_name"
-            if [ -e "$_dic_dir/settings.conf" ]; then
+            if [ -e "$_dic_dir" ] || [ -L "$_dic_dir" ]; then
                 echo "psiphon: instance '$_dic_name' already exists" >&2
                 return 1
             fi
@@ -5602,32 +6496,53 @@ do_instance() {
                 echo "psiphon: SOCKS port $_dic_socks conflicts with existing instance ($_dic_hit)" >&2
                 return 1
             fi
-            if [ "$(doctor_port_state "$_dic_socks")" = "conflict" ]; then
-                echo "psiphon: SOCKS port $_dic_socks is already in use by another process" >&2
-                return 1
-            fi
+            cli_check_port_free_for_assign "$_dic_socks" "SOCKS" 1 || return 1
             if [ -n "$_dic_http" ]; then
                 _dic_hit="$(cli_port_used_by_instances "$_dic_http" "$_dic_name" || true)"
                 if [ -n "$_dic_hit" ]; then
                     echo "psiphon: HTTP port $_dic_http conflicts with existing instance ($_dic_hit)" >&2
                     return 1
                 fi
-                if [ "$(doctor_port_state "$_dic_http")" = "conflict" ]; then
-                    echo "psiphon: HTTP port $_dic_http is already in use by another process" >&2
-                    return 1
-                fi
+                cli_check_port_free_for_assign "$_dic_http" "HTTP" 1 || return 1
             fi
             _dic_mem_kb="$(meminfo_total_kb)"
-            if [ -n "$_dic_mem_kb" ]; then
+            if [ -n "$_dic_mem_kb" ] && is_canonical_uint "$_dic_mem_kb" && [ "$_dic_mem_kb" -gt 0 ] 2>/dev/null; then
+                _dic_lims="$_dic_mem"
                 _dic_inst_cnt=1
                 for _dic_en in $(cli_list_instances); do
-                    [ -n "$_dic_en" ] && _dic_inst_cnt=$((_dic_inst_cnt + 1))
+                    [ -n "$_dic_en" ] || continue
+                    _dic_inst_cnt=$((_dic_inst_cnt + 1))
+                    _dic_esf="$(cli_instance_settings_path "$_dic_en")"
+                    _dic_egm="$(cli_instance_setting_read "$_dic_esf" GOMEMLIMIT 64MiB)"
+                    _dic_lims="${_dic_lims}
+${_dic_egm}"
                 done
-                if is_canonical_uint "${_dic_mem_kb:-}" && [ "$_dic_mem_kb" -gt 0 ] 2>/dev/null; then
-                    _dic_est_kb=$((_dic_inst_cnt * 65536))
-                    if [ "$((_dic_est_kb * 4))" -gt "$((_dic_mem_kb * 3))" ] 2>/dev/null; then
-                        echo "psiphon: warning: $_dic_inst_cnt instances may approach router RAM (${_dic_mem_kb} KiB total); tune GOMEMLIMIT carefully" >&2
-                    fi
+                _dic_mstats="$(printf '%s\n' "$_dic_lims" | LC_ALL=C awk '
+                    {
+                        v = $0
+                        if (v == "off") { off++; next }
+                        if (v ~ /^[0-9]+(B|KiB|MiB|GiB|TiB)?$/) {
+                            num = v; sub(/[A-Za-z]*$/, "", num)
+                            unit = v; sub(/^[0-9]+/, "", unit)
+                            if (unit == "" || unit == "B") kib = int((num + 1023) / 1024)
+                            else if (unit == "KiB") kib = num + 0
+                            else if (unit == "MiB") kib = num * 1024
+                            else if (unit == "GiB") kib = num * 1048576
+                            else if (unit == "TiB") kib = num * 1073741824
+                            sum += kib
+                        } else {
+                            bad++
+                        }
+                    }
+                    END { printf "%.0f %d %d\n", sum, off + 0, bad + 0 }
+                ')"
+                _dic_sum_kb=${_dic_mstats%% *}
+                _dic_mrest=${_dic_mstats#* }
+                _dic_off_cnt=${_dic_mrest%% *}
+                _dic_bad_cnt=${_dic_mrest#* }
+                if [ "$(LC_ALL=C awk -v s="$_dic_sum_kb" -v t="$_dic_mem_kb" 'BEGIN { print (s * 4 > t * 3) ? 1 : 0 }')" = "1" ] || \
+                   [ "${_dic_off_cnt:-0}" -gt 0 ] 2>/dev/null || [ "${_dic_bad_cnt:-0}" -gt 0 ] 2>/dev/null; then
+                    echo "psiphon: warning: $_dic_inst_cnt instances configured Go soft limits total ${_dic_sum_kb} KiB vs ${_dic_mem_kb} KiB router RAM (off=${_dic_off_cnt:-0}, unknown=${_dic_bad_cnt:-0}); GOMEMLIMIT is a soft limit, not actual RSS" >&2
                 fi
             fi
             _dic_src="$PREFIX/etc/psiphon/settings.conf"
@@ -5637,32 +6552,15 @@ do_instance() {
                     _dic_src="$LIB_DIR/$_dic_ver/etc/psiphon/settings.conf"
                 fi
             fi
-            mkdir -p "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" || {
-                echo "psiphon: cannot create directories for instance '$_dic_name'" >&2
-                return 1
-            }
-            chmod 700 "$_dic_dir" "$PREFIX/var/lib/psiphon/instances/$_dic_name" "$PREFIX/var/lib/psiphon/instances/$_dic_name/data" 2>/dev/null || true
-            if [ -r "$_dic_src" ]; then
-                cp "$_dic_src" "$_dic_dir/settings.conf" || return 1
-            else
-                : > "$_dic_dir/settings.conf" || return 1
+            _dic_sub_rc=0
+            (
+                cli_instance_create_stage "$_dic_name" "$_dic_src" "$_dic_dir" \
+                    "$_dic_socks" "$_dic_http" "$_dic_region" "$_dic_pool" \
+                    "$_dic_profile" "$_dic_mem" "$_dic_auto"
+            ) || _dic_sub_rc=$?
+            if [ "$_dic_sub_rc" -ne 0 ]; then
+                return "$_dic_sub_rc"
             fi
-            chmod 600 "$_dic_dir/settings.conf" 2>/dev/null || true
-            _dic_saved_settings=$SETTINGS
-            SETTINGS="$_dic_dir/settings.conf"
-            set_setting SOCKS_PORT "$_dic_socks" || { SETTINGS=$_dic_saved_settings; return 1; }
-            if [ -n "$_dic_http" ]; then
-                set_setting HTTP_ENABLED 1 || { SETTINGS=$_dic_saved_settings; return 1; }
-                set_setting HTTP_PORT "$_dic_http" || { SETTINGS=$_dic_saved_settings; return 1; }
-            else
-                set_setting HTTP_ENABLED 0 || { SETTINGS=$_dic_saved_settings; return 1; }
-            fi
-            set_setting EGRESS_REGION "\"$_dic_region\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting REGION_POOL "\"$_dic_pool\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting WATCHDOG_PROFILE "$_dic_profile" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting GOMEMLIMIT "\"$_dic_mem\"" || { SETTINGS=$_dic_saved_settings; return 1; }
-            set_setting AUTOSTART_ENABLED "$_dic_auto" || { SETTINGS=$_dic_saved_settings; return 1; }
-            SETTINGS=$_dic_saved_settings
             echo "psiphon: created instance '$_dic_name' (SOCKS 127.0.0.1:$_dic_socks, profile=$_dic_profile, GOMEMLIMIT=$_dic_mem)"
             echo "psiphon: start it with: psiphon -i $_dic_name start"
             return 0
@@ -5688,20 +6586,104 @@ do_instance() {
                 echo "psiphon: pass --yes to confirm deleting instance '$_did_name'" >&2
                 return 2
             fi
+            _did_etc="$PREFIX/etc/psiphon/instances/$_did_name"
+            _did_var="$PREFIX/var/lib/psiphon/instances/$_did_name"
+            _did_tmp="$ROOT/tmp/psiphon/instances/$_did_name"
+            if [ ! -d "$_did_etc" ] || [ -L "$_did_etc" ] || [ ! -f "$_did_etc/settings.conf" ] || [ -L "$_did_etc/settings.conf" ]; then
+                echo "psiphon: instance '$_did_name' does not exist" >&2
+                return 2
+            fi
             require_root || return 1
             OPS_LOCK="$TMPBASE/psiphon.ops.lock"
             ops_lock_acquire "instance-delete" || return 1
+            if [ ! -d "$_did_etc" ] || [ -L "$_did_etc" ] || [ ! -f "$_did_etc/settings.conf" ] || [ -L "$_did_etc/settings.conf" ]; then
+                echo "psiphon: instance '$_did_name' does not exist" >&2
+                return 2
+            fi
+            if [ -e "$_did_etc/ndm.interface" ] || [ -L "$_did_etc/ndm.interface" ]; then
+                echo "psiphon: instance '$_did_name' has an active Keenetic NDM Proxy binding ($_did_etc/ndm.interface); detach policy and run 'psiphon -i $_did_name ndm remove --yes' first" >&2
+                return 1
+            fi
+            cli_check_live_ndm_bindings "$_did_name" || return 1
+            _did_etc_arch_dir="$PREFIX/etc/psiphon/.saved-instances"
+            _did_var_arch_dir="$PREFIX/var/lib/psiphon/.saved-instances"
+            _did_etc_arch="$_did_etc_arch_dir/$_did_name"
+            _did_var_arch="$_did_var_arch_dir/$_did_name"
+            if [ "$_did_keep" = 1 ]; then
+                if [ -e "$_did_etc_arch" ] || [ -L "$_did_etc_arch" ] || [ -e "$_did_var_arch" ] || [ -L "$_did_var_arch" ]; then
+                    echo "psiphon: archived backup already exists for '$_did_name' ($_did_etc_arch / $_did_var_arch); remove or rename it first" >&2
+                    return 1
+                fi
+            fi
             if [ -x "$INIT_SCRIPT" ]; then
-                PSIPHON_INSTANCE="$_did_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1 || true
+                if ! PSIPHON_INSTANCE="$_did_name" PSIPHON_LOCK_HELD=0 "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1; then
+                    echo "psiphon: failed to stop instance '$_did_name'; refusing to delete" >&2
+                    return 1
+                fi
             fi
-            rm -rf "$ROOT/tmp/psiphon/instances/$_did_name" 2>/dev/null || true
+            # Verify no tracked process of this instance survived stop before deleting state.
+            if pid_record_read "$_did_tmp/run/supervisor.pid" && cmd_matches_name "$REC_PID" "psiphon-supervisor"; then
+                echo "psiphon: instance '$_did_name' supervisor (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            if pid_record_read "$_did_tmp/run/client.pid" && \
+               { cmd_matches_name "$REC_PID" "psiphon-tunnel-core" || cmd_matches_name "$REC_PID" "psiphon-run"; }; then
+                echo "psiphon: instance '$_did_name' client (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            if pid_record_read "$_did_tmp/run/watchdogd.pid" && cmd_matches_name "$REC_PID" "psiphon-watchdogd"; then
+                echo "psiphon: instance '$_did_name' watchdogd (PID $REC_PID) is still running; refusing to delete" >&2
+                return 1
+            fi
+            ops_lock_snapshot_at "$_did_tmp/ops.lock"
+            if [ "$SNAP_TYPE" != "missing" ] && ops_lock_snapshot_live; then
+                echo "psiphon: instance '$_did_name' has an active lock (PID $SNAP_PID, ${SNAP_OP:-operation}); refusing to delete" >&2
+                return 1
+            fi
+            if [ -e "$_did_tmp" ] || [ -L "$_did_tmp" ]; then
+                rm -rf "$_did_tmp" || {
+                    echo "psiphon: failed to remove runtime directory $_did_tmp" >&2
+                    return 1
+                }
+            fi
             if [ "$_did_keep" != 1 ]; then
-                rm -rf "$PREFIX/etc/psiphon/instances/$_did_name" \
-                       "$PREFIX/var/lib/psiphon/instances/$_did_name" 2>/dev/null || true
+                rm -rf "$_did_etc" "$_did_var" || {
+                    echo "psiphon: failed to remove instance files for '$_did_name'" >&2
+                    return 1
+                }
+                echo "psiphon: deleted instance '$_did_name'"
             else
-                rm -f "$PREFIX/etc/psiphon/instances/$_did_name/psiphon.config" 2>/dev/null || true
+                (umask 077; mkdir -p "$_did_etc_arch_dir") || {
+                    echo "psiphon: failed to create archive directory $_did_etc_arch_dir" >&2
+                    return 1
+                }
+                if [ -L "$_did_etc_arch_dir" ] || [ ! -d "$_did_etc_arch_dir" ]; then
+                    echo "psiphon: invalid archive directory $_did_etc_arch_dir" >&2
+                    return 1
+                fi
+                rm -f "$_did_etc/psiphon.config" || {
+                    echo "psiphon: failed to remove generated config for '$_did_name'" >&2
+                    return 1
+                }
+                mv "$_did_etc" "$_did_etc_arch" || {
+                    echo "psiphon: failed to archive settings for '$_did_name'" >&2
+                    return 1
+                }
+                _did_var_archived=0
+                if [ -d "$_did_var" ] && [ ! -L "$_did_var" ]; then
+                    if ! (umask 077; mkdir -p "$_did_var_arch_dir") || [ -L "$_did_var_arch_dir" ] || [ ! -d "$_did_var_arch_dir" ] || ! mv "$_did_var" "$_did_var_arch"; then
+                        mv "$_did_etc_arch" "$_did_etc" 2>/dev/null || true
+                        echo "psiphon: failed to archive datastore for '$_did_name'" >&2
+                        return 1
+                    fi
+                    _did_var_archived=1
+                fi
+                if [ "$_did_var_archived" = 1 ]; then
+                    echo "psiphon: deleted instance '$_did_name' (archived config in $_did_etc_arch and data in $_did_var_arch)"
+                else
+                    echo "psiphon: deleted instance '$_did_name' (archived config in $_did_etc_arch)"
+                fi
             fi
-            echo "psiphon: deleted instance '$_did_name'"
             return 0
             ;;
         *)
@@ -5737,6 +6719,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$INSTANCE" != "default" ]; then
+    if [ ! -f "$SETTINGS" ] || [ -L "$SETTINGS" ] || [ ! -r "$SETTINGS" ]; then
+        echo "psiphon: unknown or unreadable instance '$INSTANCE' (missing $SETTINGS)" >&2
+        exit 2
+    fi
     mkdir -p "$INST_TMP" 2>/dev/null || true
     chmod 700 "$INST_TMP" 2>/dev/null || true
 fi
@@ -5746,6 +6732,14 @@ if [ "$#" -eq 0 ]; then
         set -- menu
     fi
 fi
+
+case "$INSTANCE:${1:-status}" in
+    default:*) ;;
+    *:uninstall|*:remove|*:update|*:rollback)
+        echo "psiphon: '${1}' is a package-wide operation and cannot be run with -i $INSTANCE (use default context, or 'psiphon instance delete $INSTANCE' to remove an instance)" >&2
+        exit 2
+        ;;
+esac
 
 case "${1:-status}" in
     instance)
@@ -5977,7 +6971,11 @@ case "${1:-status}" in
     ndm)
         shift
         case "${1:-status}" in
-            setup|remove) require_root || exit 1 ;;
+            setup|remove)
+                require_root || exit 1
+                OPS_LOCK="$TMPBASE/psiphon.ops.lock"
+                ops_lock_acquire "ndm-$1" || exit 1
+                ;;
         esac
         do_ndm "$@"
         exit $?

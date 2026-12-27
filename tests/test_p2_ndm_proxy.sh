@@ -81,7 +81,7 @@ EOF
 setup_ndm_case() {
     setup_watchdog_case
     rm -f "$ROOT/ndmc.log" "$ROOT/ndmc.running" "$ROOT/ndmc.version" "$ROOT/ndmc.components"
-    : > "$ROOT/ndmc.running"
+    printf 'system\n    set net.ipv4.ip_forward 1\n!\ninterface Home\n    up\n!\n' > "$ROOT/ndmc.running"
     printf 'release: 4.2.1\n' > "$ROOT/ndmc.version"
     printf 'base\nproxy\nopkg\n' > "$ROOT/ndmc.components"
     install_mock_ndmc

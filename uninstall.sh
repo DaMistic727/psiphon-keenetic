@@ -2092,6 +2092,15 @@ OPS_LOCK_OWNED=0
 OPS_LOCK_TOKEN=""
 PSIPHON_LOCK_LABEL="${PSIPHON_LOCK_LABEL:-uninstall.sh}"
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
 proc_identity() {
     _pi_pid=$1
     case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
@@ -2117,6 +2126,9 @@ proc_identity() {
     printf 'alive\n'
 }
 
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -2181,6 +2193,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 cmd_matches_any_project() {
     _cmap_pid=$1
@@ -2190,7 +2203,10 @@ cmd_matches_any_project() {
             function known(n) {
                 return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
                        n == "psiphon-watchdog" || n == "psiphon-run" || \
-                       n == "psiphon-tunnel-core"
+                       n == "psiphon-tunnel-core" || \
+                       n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+                       n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+                       n == "psiphon-probe"
             }
             function projpath(t, sp, lp, rest, slash, ver, tail) {
                 if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2552,7 +2568,7 @@ usage() {
     cat <<'EOF'
 usage: uninstall.sh [options]
   --yes           do not ask for confirmation
-  --keep-config   keep only /opt/etc/psiphon/settings.conf and the Psiphon data directory
+  --keep-config   keep settings.conf and Psiphon data directories for default and all named/archived instances
   --help          show this help
 Without --keep-config, every file, setting, datastore, log, PID and process
 created by psiphon-keenetic is removed.
@@ -2603,7 +2619,10 @@ collect_project_pids() {
 function known(n) {
     return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
            n == "psiphon-watchdog" || n == "psiphon-run" || \
-           n == "psiphon-tunnel-core"
+           n == "psiphon-tunnel-core" || \
+           n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+           n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+           n == "psiphon-probe"
 }
 function projpath(t, sp, lp, rest, slash, ver, tail) {
     if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2639,15 +2658,19 @@ function is_shell(t) {
     done | sort -u
 }
 
+UN_SURVIVING_PIDS=""
+
 # Stop and, if needed, force-kill every matching process. Returns 1 if any
-# matching PID survives all rounds.
+# matching PID survives all rounds, recording surviving PIDs in UN_SURVIVING_PIDS.
 kill_all_project_processes() {
+    UN_SURVIVING_PIDS=""
     _ka_round=0
     while [ "$_ka_round" -lt 3 ]; do
         _ka_round=$((_ka_round + 1))
         _ka_pids="$(collect_project_pids)"
         [ -n "$_ka_pids" ] || return 0
         for _ka_pid in $_ka_pids; do
+            cmd_matches_any_project "$_ka_pid" || continue
             if [ "$_ka_round" -eq 1 ]; then
                 kill -TERM "$_ka_pid" 2>/dev/null || true
             else
@@ -2667,7 +2690,11 @@ kill_all_project_processes() {
         fi
     done
     _ka_pids="$(collect_project_pids)"
-    [ -z "$_ka_pids" ]
+    if [ -n "$_ka_pids" ]; then
+        UN_SURVIVING_PIDS="$(printf '%s' "$_ka_pids" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+        return 1
+    fi
+    return 0
 }
 
 confirm_uninstall() {
@@ -2712,6 +2739,252 @@ remove_temp_leftovers() {
     done
 }
 
+un_valid_instance_name() {
+    case "${1:-}" in
+        ''|default|all|current|tmp|instances|*[!a-z0-9_-]*|-*|_*|.*) return 1 ;;
+    esac
+    [ "${#1}" -le 24 ]
+}
+
+un_validate_profile_container() {
+    _uvpc_base=$1
+    _uvpc_kind=$2
+    [ ! -L "$_uvpc_base" ] || {
+        printf 'uninstall.sh: cannot preserve profiles with --keep-config (unexpected symlink %s); uninstall cancelled\n' "$_uvpc_base" >&2
+        return 1
+    }
+    if [ ! -d "$_uvpc_base" ]; then
+        if [ -e "$_uvpc_base" ]; then
+            printf 'uninstall.sh: cannot preserve profiles with --keep-config (unexpected path %s); uninstall cancelled\n' "$_uvpc_base" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [ ! -r "$_uvpc_base" ] || [ ! -x "$_uvpc_base" ]; then
+        printf 'uninstall.sh: cannot inspect %s for --keep-config; uninstall cancelled\n' "$_uvpc_base" >&2
+        return 1
+    fi
+    for _uvpc_item in "$_uvpc_base"/* "$_uvpc_base"/.[!.]* "$_uvpc_base"/..?*; do
+        [ -e "$_uvpc_item" ] || [ -L "$_uvpc_item" ] || continue
+        _uvpc_name=${_uvpc_item##*/}
+        if [ -L "$_uvpc_item" ] || [ ! -d "$_uvpc_item" ]; then
+            printf 'uninstall.sh: cannot preserve profiles with --keep-config (unsafe entry %s); uninstall cancelled\n' "$_uvpc_item" >&2
+            return 1
+        fi
+        if ! un_valid_instance_name "$_uvpc_name"; then
+            printf 'uninstall.sh: cannot preserve profiles with --keep-config (invalid profile directory %s); uninstall cancelled\n' "$_uvpc_item" >&2
+            return 1
+        fi
+        if [ ! -r "$_uvpc_item" ] || [ ! -x "$_uvpc_item" ]; then
+            printf 'uninstall.sh: cannot inspect %s for --keep-config; uninstall cancelled\n' "$_uvpc_item" >&2
+            return 1
+        fi
+        if [ "$_uvpc_kind" = "etc" ]; then
+            if [ -L "$_uvpc_item/settings.conf" ] || { [ -e "$_uvpc_item/settings.conf" ] && [ ! -f "$_uvpc_item/settings.conf" ]; }; then
+                printf 'uninstall.sh: cannot preserve profiles with --keep-config (unsafe settings %s/settings.conf); uninstall cancelled\n' "$_uvpc_item" >&2
+                return 1
+            fi
+        else
+            if [ -L "$_uvpc_item/data" ] || { [ -e "$_uvpc_item/data" ] && [ ! -d "$_uvpc_item/data" ]; }; then
+                printf 'uninstall.sh: cannot preserve profiles with --keep-config (unsafe datastore %s/data); uninstall cancelled\n' "$_uvpc_item" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+can_keep_all_configs() {
+    if [ -L "$SETTINGS_DIR" ] || [ -L "$VAR_DIR" ] || [ -L "$SETTINGS" ] || [ -L "$DATA_DIR" ]; then
+        printf 'uninstall.sh: cannot preserve profiles with --keep-config (unexpected symlink in config/data path); uninstall cancelled\n' >&2
+        return 1
+    fi
+    un_validate_profile_container "$SETTINGS_DIR/instances" "etc" || return 1
+    un_validate_profile_container "$SETTINGS_DIR/.saved-instances" "etc" || return 1
+    un_validate_profile_container "$VAR_DIR/instances" "var" || return 1
+    un_validate_profile_container "$VAR_DIR/.saved-instances" "var" || return 1
+    return 0
+}
+
+prune_preserved_container() {
+    _ppc_base=$1
+    _ppc_kind=$2
+    [ -d "$_ppc_base" ] && [ ! -L "$_ppc_base" ] || return 0
+    for _ppc_dir in "$_ppc_base"/* "$_ppc_base"/.[!.]* "$_ppc_base"/..?*; do
+        [ -e "$_ppc_dir" ] || [ -L "$_ppc_dir" ] || continue
+        if [ -L "$_ppc_dir" ] || [ ! -d "$_ppc_dir" ]; then
+            rm -rf "$_ppc_dir" 2>/dev/null || true
+            continue
+        fi
+        for _ppc_f in "$_ppc_dir"/* "$_ppc_dir"/.[!.]* "$_ppc_dir"/..?*; do
+            [ -e "$_ppc_f" ] || [ -L "$_ppc_f" ] || continue
+            if [ "$_ppc_kind" = "etc" ]; then
+                if [ "$_ppc_f" = "$_ppc_dir/settings.conf" ] && [ -f "$_ppc_f" ] && [ ! -L "$_ppc_f" ]; then
+                    continue
+                fi
+            else
+                if [ "$_ppc_f" = "$_ppc_dir/data" ] && [ -d "$_ppc_f" ] && [ ! -L "$_ppc_f" ]; then
+                    continue
+                fi
+            fi
+            rm -rf "$_ppc_f" 2>/dev/null || true
+        done
+        rmdir "$_ppc_dir" 2>/dev/null || true
+    done
+    rmdir "$_ppc_base" 2>/dev/null || true
+    return 0
+}
+
+verify_preserved_container_clean() {
+    _vpcc_base=$1
+    _vpcc_kind=$2
+    [ -d "$_vpcc_base" ] || return 0
+    for _vpcc_dir in "$_vpcc_base"/* "$_vpcc_base"/.[!.]* "$_vpcc_base"/..?*; do
+        [ -e "$_vpcc_dir" ] || [ -L "$_vpcc_dir" ] || continue
+        if [ -L "$_vpcc_dir" ] || [ ! -d "$_vpcc_dir" ]; then
+            _leftovers="$_leftovers $_vpcc_dir"
+            continue
+        fi
+        for _vpcc_f in "$_vpcc_dir"/* "$_vpcc_dir"/.[!.]* "$_vpcc_dir"/..?*; do
+            [ -e "$_vpcc_f" ] || [ -L "$_vpcc_f" ] || continue
+            if [ "$_vpcc_kind" = "etc" ]; then
+                if [ "$_vpcc_f" = "$_vpcc_dir/settings.conf" ] && [ -f "$_vpcc_f" ] && [ ! -L "$_vpcc_f" ]; then
+                    continue
+                fi
+            else
+                if [ "$_vpcc_f" = "$_vpcc_dir/data" ] && [ -d "$_vpcc_f" ] && [ ! -L "$_vpcc_f" ]; then
+                    continue
+                fi
+            fi
+            _leftovers="$_leftovers $_vpcc_f"
+        done
+    done
+    return 0
+}
+
+un_find_ndmc() {
+    UN_NDMC_BIN=""
+    if [ -n "${PSIPHON_NDMC_BIN:-}" ]; then
+        if [ -x "$PSIPHON_NDMC_BIN" ]; then
+            UN_NDMC_BIN="$PSIPHON_NDMC_BIN"
+            return 0
+        fi
+        return 1
+    fi
+    if _ufn_b="$(command -v ndmc 2>/dev/null)" && [ -x "$_ufn_b" ]; then
+        UN_NDMC_BIN="$_ufn_b"
+        return 0
+    fi
+    for _ufn_p in /usr/bin/ndmc /bin/ndmc /sbin/ndmc; do
+        if [ -x "$_ufn_p" ]; then
+            UN_NDMC_BIN="$_ufn_p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_live_ndm_bindings() {
+    un_find_ndmc || return 0
+    _ulnb_to="${PSIPHON_NDMC_TIMEOUT:-15}"
+    case "$_ulnb_to" in ''|*[!0-9]*|0*) _ulnb_to=15 ;; esac
+    [ "$_ulnb_to" -le 120 ] 2>/dev/null || _ulnb_to=120
+    mkdir -p "$TMPBASE" 2>/dev/null || true
+    _ulnb_tmp="$(umask 077; mktemp "$TMPBASE/psiphon-ndm-chk.XXXXXX" 2>/dev/null)" || {
+        printf 'uninstall.sh: cannot create temp file to inspect Keenetic NDM running-config\n' >&2
+        return 1
+    }
+    _ulnb_rc=0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_ulnb_to" "$UN_NDMC_BIN" -c "show running-config" > "$_ulnb_tmp" 2>/dev/null || _ulnb_rc=$?
+    else
+        "$UN_NDMC_BIN" -c "show running-config" > "$_ulnb_tmp" 2>/dev/null &
+        _ulnb_pid=$!
+        _ulnb_w=0
+        while pid_alive "$_ulnb_pid" && [ "$_ulnb_w" -lt "$_ulnb_to" ]; do
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            _ulnb_w=$((_ulnb_w + 1))
+        done
+        if pid_alive "$_ulnb_pid"; then
+            kill -TERM "$_ulnb_pid" 2>/dev/null || true
+            sleep 1 &
+            wait $! 2>/dev/null || true
+            kill -KILL "$_ulnb_pid" 2>/dev/null || true
+            wait "$_ulnb_pid" 2>/dev/null || true
+            _ulnb_rc=124
+        else
+            wait "$_ulnb_pid" 2>/dev/null || _ulnb_rc=$?
+        fi
+    fi
+    if [ "$_ulnb_rc" -ne 0 ] || [ ! -s "$_ulnb_tmp" ]; then
+        rm -f "$_ulnb_tmp" 2>/dev/null || true
+        printf 'uninstall.sh: cannot inspect Keenetic NDM running-config via %s (rc=%s); refusing uninstall to avoid orphaning a legacy ProxyN binding\n' "$UN_NDMC_BIN" "$_ulnb_rc" >&2
+        return 1
+    fi
+    _ulnb_res="$(awk '
+        BEGIN { cur = ""; bad = 0; hits = "" }
+        /Command::Base error|Network::Interface::Base error|cannot connect to ndm|Unable to connect/ { bad = 1 }
+        /^interface Proxy[0-9]+[[:space:]]*$/ {
+            cur = $2
+            next
+        }
+        /^[^[:space:]]/ {
+            cur = ""
+            next
+        }
+        cur != "" && /^[[:space:]]+description[[:space:]]+/ {
+            line = $0
+            sub(/^[[:space:]]+description[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (substr(line, 1, 1) == "\"" && substr(line, length(line), 1) == "\"" && length(line) >= 2) {
+                line = substr(line, 2, length(line) - 2)
+            }
+            if (index(line, "psiphon-keenetic (") == 1 && substr(line, length(line), 1) == ")") {
+                iname = substr(line, 19, length(line) - 19)
+                if (iname ~ /^[a-z0-9_-]+$/) {
+                    hits = (hits == "" ? cur "(" iname ")" : hits " " cur "(" iname ")")
+                }
+            }
+        }
+        END {
+            if (bad) { print "ERR"; exit 2 }
+            if (hits != "") { print hits; exit 3 }
+            exit 0
+        }
+    ' "$_ulnb_tmp" 2>/dev/null)"
+    _ulnb_arc=$?
+    rm -f "$_ulnb_tmp" 2>/dev/null || true
+    if [ "$_ulnb_arc" -eq 3 ]; then
+        printf 'uninstall.sh: active Keenetic NDM Proxy binding detected in running-config (%s); detach any Keenetic routing policy and run psiphon [-i <name>] ndm remove --yes first\n' "$_ulnb_res" >&2
+        return 1
+    fi
+    if [ "$_ulnb_arc" -ne 0 ]; then
+        printf 'uninstall.sh: Keenetic NDM running-config scan returned an error; refusing uninstall to avoid orphaning a legacy ProxyN binding\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+check_ndm_bindings() {
+    for _cnb_m in \
+        "$SETTINGS_DIR/ndm.interface" \
+        "$SETTINGS_DIR/instances"/*/ndm.interface \
+        "$SETTINGS_DIR/.saved-instances"/*/ndm.interface; do
+        if [ -e "$_cnb_m" ] || [ -L "$_cnb_m" ]; then
+            printf 'uninstall.sh: active Keenetic NDM Proxy binding marker detected (%s); detach any Keenetic routing policy and run psiphon [-i <name>] ndm remove --yes first\n' "$_cnb_m" >&2
+            return 1
+        fi
+    done
+    check_live_ndm_bindings || return 1
+    return 0
+}
+
+check_ndm_bindings || exit 1
+if [ "$KEEP_CONFIG" = 1 ]; then
+    can_keep_all_configs || exit 2
+fi
+
 confirm_uninstall || exit 1
 
 trap 'ops_lock_release' 0
@@ -2720,12 +2993,21 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 ops_lock_acquire "uninstall" || exit 1
 
+check_ndm_bindings || exit 1
+if [ "$KEEP_CONFIG" = 1 ]; then
+    can_keep_all_configs || exit 2
+fi
+
 # 1. Stop the service through the installed init script if it still exists,
 #    then sweep any remaining project process (including untracked orphans).
+#    Fail closed BEFORE removing any files if any project process survives.
 if [ -x "$INIT_DEST" ]; then
-    "$INIT_DEST" stop </dev/null >/dev/null 2>&1 || true
+    (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
 fi
-kill_all_project_processes || true
+if ! kill_all_project_processes; then
+    printf 'uninstall.sh: cannot stop running project process(es) (PID %s); aborting uninstall before removing files\n' "$UN_SURVIVING_PIDS" >&2
+    exit 1
+fi
 
 # 2. Remove stable entrypoints and all project-owned data/state paths.
 rm -f "$BIN_DIR/psiphon" \
@@ -2747,9 +3029,17 @@ remove_temp_leftovers
 
 if [ "$KEEP_CONFIG" = 1 ]; then
     if [ -d "$SETTINGS_DIR" ]; then
+        prune_preserved_container "$SETTINGS_DIR/instances" "etc"
+        prune_preserved_container "$SETTINGS_DIR/.saved-instances" "etc"
         for _u_e in "$SETTINGS_DIR"/* "$SETTINGS_DIR"/.[!.]* "$SETTINGS_DIR"/..?*; do
             if [ -e "$_u_e" ] || [ -L "$_u_e" ]; then
                 if [ "$_u_e" = "$SETTINGS" ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
+                    continue
+                fi
+                if [ "$_u_e" = "$SETTINGS_DIR/instances" ] && [ -d "$_u_e" ] && [ ! -L "$_u_e" ]; then
+                    continue
+                fi
+                if [ "$_u_e" = "$SETTINGS_DIR/.saved-instances" ] && [ -d "$_u_e" ] && [ ! -L "$_u_e" ]; then
                     continue
                 fi
                 rm -rf "$_u_e" 2>/dev/null || true
@@ -2757,9 +3047,17 @@ if [ "$KEEP_CONFIG" = 1 ]; then
         done
     fi
     if [ -d "$VAR_DIR" ]; then
+        prune_preserved_container "$VAR_DIR/instances" "var"
+        prune_preserved_container "$VAR_DIR/.saved-instances" "var"
         for _u_e in "$VAR_DIR"/* "$VAR_DIR"/.[!.]* "$VAR_DIR"/..?*; do
             if [ -e "$_u_e" ] || [ -L "$_u_e" ]; then
                 if [ "$_u_e" = "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then
+                    continue
+                fi
+                if [ "$_u_e" = "$VAR_DIR/instances" ] && [ -d "$_u_e" ] && [ ! -L "$_u_e" ]; then
+                    continue
+                fi
+                if [ "$_u_e" = "$VAR_DIR/.saved-instances" ] && [ -d "$_u_e" ] && [ ! -L "$_u_e" ]; then
                     continue
                 fi
                 rm -rf "$_u_e" 2>/dev/null || true
@@ -2782,7 +3080,10 @@ rmdir "$PREFIX/bin" 2>/dev/null || true
 
 # 4. Final sweep in case a lingering process wrote runtime files while paths
 #    were being removed, then verify that nothing is left.
-kill_all_project_processes || true
+if ! kill_all_project_processes; then
+    printf 'uninstall.sh: project process(es) still running after uninstall sweep (PID %s); uninstall incomplete\n' "$UN_SURVIVING_PIDS" >&2
+    exit 1
+fi
 rm -rf "$TMPBASE/psiphon" 2>/dev/null || true
 remove_temp_leftovers
 
@@ -2813,6 +3114,14 @@ if [ "$KEEP_CONFIG" = 1 ]; then
                 if [ "$_lv_e" = "$SETTINGS" ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
                     continue
                 fi
+                if [ "$_lv_e" = "$SETTINGS_DIR/instances" ] && [ -d "$_lv_e" ] && [ ! -L "$_lv_e" ]; then
+                    verify_preserved_container_clean "$_lv_e" "etc"
+                    continue
+                fi
+                if [ "$_lv_e" = "$SETTINGS_DIR/.saved-instances" ] && [ -d "$_lv_e" ] && [ ! -L "$_lv_e" ]; then
+                    verify_preserved_container_clean "$_lv_e" "etc"
+                    continue
+                fi
                 _leftovers="$_leftovers $_lv_e"
             fi
         done
@@ -2821,6 +3130,14 @@ if [ "$KEEP_CONFIG" = 1 ]; then
         for _lv_e in "$VAR_DIR"/* "$VAR_DIR"/.[!.]* "$VAR_DIR"/..?*; do
             if [ -e "$_lv_e" ] || [ -L "$_lv_e" ]; then
                 if [ "$_lv_e" = "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then
+                    continue
+                fi
+                if [ "$_lv_e" = "$VAR_DIR/instances" ] && [ -d "$_lv_e" ] && [ ! -L "$_lv_e" ]; then
+                    verify_preserved_container_clean "$_lv_e" "var"
+                    continue
+                fi
+                if [ "$_lv_e" = "$VAR_DIR/.saved-instances" ] && [ -d "$_lv_e" ] && [ ! -L "$_lv_e" ]; then
+                    verify_preserved_container_clean "$_lv_e" "var"
                     continue
                 fi
                 _leftovers="$_leftovers $_lv_e"
@@ -2845,7 +3162,11 @@ if [ -n "$_leftovers" ]; then
 fi
 
 if [ "$KEEP_CONFIG" = 1 ]; then
-    printf 'psiphon-keenetic uninstalled (kept %s and %s)\n' "$SETTINGS" "$DATA_DIR"
+    if [ -d "$SETTINGS_DIR/instances" ] || [ -d "$SETTINGS_DIR/.saved-instances" ]; then
+        printf 'psiphon-keenetic uninstalled (kept %s, %s, and all named/archived instance configs and datastores)\n' "$SETTINGS" "$DATA_DIR"
+    else
+        printf 'psiphon-keenetic uninstalled (kept %s and %s)\n' "$SETTINGS" "$DATA_DIR"
+    fi
 else
     printf 'psiphon-keenetic uninstalled completely: no files, configs, logs or processes remain\n'
 fi

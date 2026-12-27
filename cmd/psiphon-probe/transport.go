@@ -19,6 +19,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/proxy"
+	"golang.org/x/net/publicsuffix"
 )
 
 // ProbeMetrics records measured network/protocol telemetry for a request.
@@ -36,11 +37,11 @@ type ProbeMetrics struct {
 // (with HTTP/2 when negotiated via ALPN, falling back to HTTP/1.1).
 // It never uses environment proxy variables and never falls back to direct WAN.
 type ProbeClient struct {
-	SocksAddr  string
-	Profile    string
-	RootCAs    *x509.CertPool
-	UserAgent  string
-	Jar        http.CookieJar
+	SocksAddr   string
+	Profile     string
+	RootCAs     *x509.CertPool
+	UserAgent   string
+	Jar         http.CookieJar
 	DialTimeout time.Duration
 }
 
@@ -139,7 +140,10 @@ func NewProbeClient(socksAddr, profile string, rootCAs *x509.CertPool, useCookie
 	}
 	var jar http.CookieJar
 	if useCookies {
-		jar, _ = cookiejar.New(nil)
+		jar, err = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+		if err != nil {
+			return nil, fmt.Errorf("cookiejar init: %w", err)
+		}
 	}
 	return &ProbeClient{
 		SocksAddr:   socksAddr,
@@ -271,26 +275,29 @@ func (c *ProbeClient) Do(ctx context.Context, method, rawURL string, headers map
 			}
 		}
 
-		// Handle redirect strictly over HTTPS & SOCKS5.
-		if isRedirectStatus(resp.StatusCode) && hop < maxRedirects {
+		// Handle redirect strictly over HTTPS & SOCKS5 when redirects are enabled.
+		if isRedirectStatus(resp.StatusCode) && maxRedirects > 0 {
 			loc := resp.Header.Get("Location")
-			if loc != "" {
-				nextURL, parseErr := parsed.Parse(loc)
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				_ = resp.Body.Close()
-				closeConn()
-				if parseErr == nil && nextURL.Scheme == "https" {
-					curURL = nextURL.String()
-					if resp.StatusCode == http.StatusSeeOther || ((resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound) && curMethod == http.MethodPost) {
-						curMethod = http.MethodGet
-						curBody = ""
-					}
-					continue
-				}
+			nextURL, parseErr := parsed.Parse(loc)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			closeConn()
+			metrics.TotalMs = time.Since(startTotal).Milliseconds()
+			if hop >= maxRedirects {
+				return nil, resp, metrics, errors.New("too-many-redirects")
 			}
+			if loc == "" || parseErr != nil || nextURL.Scheme != "https" || nextURL.Host == "" {
+				return nil, resp, metrics, errors.New("invalid-redirect")
+			}
+			curURL = nextURL.String()
+			if resp.StatusCode == http.StatusSeeOther || ((resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound) && curMethod == http.MethodPost) {
+				curMethod = http.MethodGet
+				curBody = ""
+			}
+			continue
 		}
 
-		limited := io.LimitReader(resp.Body, maxBody)
+		limited := io.LimitReader(resp.Body, maxBody+1)
 		body, readErr := io.ReadAll(limited)
 		_ = resp.Body.Close()
 		closeConn()
@@ -298,7 +305,10 @@ func (c *ProbeClient) Do(ctx context.Context, method, rawURL string, headers map
 		metrics.BytesRead = int64(len(body))
 		metrics.TotalMs = time.Since(startTotal).Milliseconds()
 		if readErr != nil {
-			return body, resp, metrics, fmt.Errorf("body-read-failed: %w", readErr)
+			return nil, resp, metrics, fmt.Errorf("body-read-failed: %w", readErr)
+		}
+		if int64(len(body)) > maxBody {
+			return nil, resp, metrics, errors.New("body-too-large")
 		}
 		return body, resp, metrics, nil
 	}

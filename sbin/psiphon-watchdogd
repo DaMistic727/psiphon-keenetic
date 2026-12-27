@@ -6,9 +6,9 @@
 # Usage: psiphon-watchdogd [--once]
 #   (default) long-running scheduler: daemon-lifetime mkdir lock + pid file,
 #             initial STARTUP_GRACE_SEC sleep, then one core check per cycle.
-#   --once    single scheduler iteration, no daemon lock, no initial grace;
-#             prints disabled and exits 1 when WATCHDOG_ENABLED != 1;
-#             exits with the core check's exit code.
+#   --once    single scheduler iteration, acquires scheduler lock (exits 75 if
+#             busy), no initial grace; prints disabled and exits 1 when
+#             WATCHDOG_ENABLED != 1; exits with the core check's exit code.
 #
 # Policy (rotation embargo and hourly cap) lives here: the core check is passed
 # --no-rotate whenever a rotation is not allowed.
@@ -21,6 +21,30 @@ set -u
 ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
+if [ -z "${PSIPHON_ROOT:-}" ]; then
+    case ":${PATH:-}:" in
+        *":/opt/bin:"*) ;;
+        *) PATH="/opt/bin${PATH:+:$PATH}" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":/opt/sbin:"*) ;;
+        *) PATH="/opt/sbin${PATH:+:$PATH}" ;;
+    esac
+    case ":$PATH:" in
+        *":/sbin:"*) ;;
+        *) PATH="$PATH:/sbin:/usr/sbin:/bin:/usr/bin" ;;
+    esac
+else
+    case ":${PATH:-}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/bin" ;;
+    esac
+    case ":${PATH:-}:" in
+        *":$PREFIX/sbin:"*) ;;
+        *) PATH="${PATH:+$PATH:}$PREFIX/sbin" ;;
+    esac
+fi
+export PATH
 
 CR="$(printf '\r')"
 
@@ -51,6 +75,8 @@ else
     STATE_DIR="$ROOT/tmp/psiphon/instances/$INSTANCE/state"
 fi
 LOCK_DIR="$RUN_DIR/watchdog.lock"
+LOCK_ARBITER="$RUN_DIR/watchdog.lock.arbiter"
+LOCK_GATE="$RUN_DIR/watchdog.lock.gate"
 PID_FILE="$RUN_DIR/watchdogd.pid"
 CORE_STATE="$STATE_DIR/watchdog.state"
 DAEMON_STATE="$STATE_DIR/watchdogd.state"
@@ -63,9 +89,12 @@ fi
 
 ONCE=0
 STOP=0
+STOP_RC=0
 SLEEP_PID=""
 CHECK_PID=""
 LOCK_OWNED=0
+LOCK_ARBITER_OWNED=0
+LOCK_ARBITER_VAL=""
 PID_OWNED=0
 CLEANED=0
 CORE_RC=0
@@ -251,31 +280,6 @@ pid_alive() {
     return 0
 }
 
-proc_identity() {
-    _pi_pid=$1
-    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ -r "/proc/$_pi_pid/stat" ]; then
-        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
-        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
-        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
-        case "$_pi_state" in ''|Z*) return 1 ;; esac
-        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
-        printf 'linux:%s\n' "$_pi_start"
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
-        [ -n "$_pi_stat" ] || return 1
-        case "$_pi_stat" in Z*) return 1 ;; esac
-        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
-        [ -n "$_pi_start" ] || _pi_start="alive"
-        printf 'ps:%s\n' "$_pi_start"
-        return 0
-    fi
-    kill -0 "$_pi_pid" 2>/dev/null || return 1
-    printf 'alive\n'
-}
-
 read_token_file() {
     _rtf_val=""
     [ -r "$1" ] || return 1
@@ -313,6 +317,43 @@ write_pid_record() {
     return 1
 }
 
+# >>> psiphon-proc (generated from lib/proc.sh; run tools/sync-proc.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/proc.sh.
+# Canonical process-identity and argv-ownership helpers for psiphon-keenetic.
+# Embedded into the 7 shell entrypoints via tools/sync-proc.sh so standalone
+# scripts (install.sh, uninstall.sh) and daemons share one exact implementation
+# without runtime dot-sourcing.
+#
+# Expected globals in caller: PREFIX, REAL_PREFIX.
+
+proc_identity() {
+    _pi_pid=$1
+    case "$_pi_pid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ -r "/proc/$_pi_pid/stat" ]; then
+        _pi_rest="$(sed 's/^.*) //' "/proc/$_pi_pid/stat" 2>/dev/null)" || return 1
+        _pi_state="$(printf '%s\n' "$_pi_rest" | awk '{print $1}')"
+        _pi_start="$(printf '%s\n' "$_pi_rest" | awk '{print $20}')"
+        case "$_pi_state" in ''|Z*) return 1 ;; esac
+        case "$_pi_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf 'linux:%s\n' "$_pi_start"
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        _pi_stat="$(ps -o stat= -p "$_pi_pid" 2>/dev/null | tr -d ' ')"
+        [ -n "$_pi_stat" ] || return 1
+        case "$_pi_stat" in Z*) return 1 ;; esac
+        _pi_start="$(ps -o lstart= -p "$_pi_pid" 2>/dev/null | tr -d ' \t\r\n')"
+        [ -n "$_pi_start" ] || _pi_start="alive"
+        printf 'ps:%s\n' "$_pi_start"
+        return 0
+    fi
+    kill -0 "$_pi_pid" 2>/dev/null || return 1
+    printf 'alive\n'
+}
+
+# Exact argv-token ownership check: matches stable /opt/sbin/<name> or a
+# versioned /opt/lib/psiphon/<version>/sbin/<name> token. It never matches a
+# substring embedded in an unrelated argument.
 cmd_matches_name() {
     _cmn_pid=$1
     _cmn_name=$2
@@ -377,6 +418,7 @@ cmd_matches_name() {
         END { exit(found ? 0 : 1) }
     ' >/dev/null 2>&1
 }
+# <<< psiphon-proc <<<
 
 load_daemon_state() {
     DS_BACKOFF_STAGE=0
@@ -521,6 +563,7 @@ wake_sleep() {
 
 on_stop() {
     STOP=1
+    STOP_RC=${1:-143}
     wake_sleep
     if [ -n "$CHECK_PID" ]; then
         kill -TERM "$CHECK_PID" 2>/dev/null || true
@@ -576,63 +619,338 @@ cleanup() {
             fi
         fi
     fi
-    if [ "$LOCK_OWNED" = 1 ]; then
-        if read_pid "$LOCK_DIR/pid"; then
-            if [ "$_rp" = "$$" ]; then
-                _cl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
-                _cl_cur="$(proc_identity "$$" 2>/dev/null || true)"
-                if [ -z "$_cl_tok" ] || [ "$_cl_tok" = "$_cl_cur" ]; then
-                    rm -rf "$LOCK_DIR"
+    if [ "$LOCK_OWNED" = 1 ] || [ "$LOCK_ARBITER_OWNED" = 1 ]; then
+        _cl_gate_held=0
+        if watchdog_lock_gate_enter 5; then
+            _cl_gate_held=1
+        fi
+        if [ "$LOCK_OWNED" = 1 ]; then
+            if read_pid "$LOCK_DIR/pid"; then
+                if [ "$_rp" = "$$" ]; then
+                    _cl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
+                    _cl_cur="$(proc_identity "$$" 2>/dev/null || true)"
+                    if [ -z "$_cl_tok" ] || [ "$_cl_tok" = "$_cl_cur" ]; then
+                        rm -rf "$LOCK_DIR" 2>/dev/null || true
+                    fi
                 fi
             fi
+            LOCK_OWNED=0
         fi
+        if [ "$LOCK_ARBITER_OWNED" = 1 ]; then
+            if [ -L "$LOCK_ARBITER" ] && [ "$(readlink "$LOCK_ARBITER" 2>/dev/null || true)" = "$LOCK_ARBITER_VAL" ]; then
+                rm -f "$LOCK_ARBITER" 2>/dev/null || true
+            fi
+            LOCK_ARBITER_OWNED=0
+            LOCK_ARBITER_VAL=""
+        fi
+        if [ "$_cl_gate_held" = 1 ]; then
+            watchdog_lock_gate_leave
+        fi
+    fi
+    rm -rf "$LOCK_DIR.tmp.$$" 2>/dev/null || true
+    watchdog_lock_gate_leave
+    return 0
+}
+
+release_arbiter() {
+    if [ "$LOCK_ARBITER_OWNED" = 1 ]; then
+        _ra_gate_held=0
+        if [ -z "${_wlg_id:-}" ] && watchdog_lock_gate_enter 5; then
+            _ra_gate_held=1
+        fi
+        if [ -L "$LOCK_ARBITER" ] && [ "$(readlink "$LOCK_ARBITER" 2>/dev/null || true)" = "$LOCK_ARBITER_VAL" ]; then
+            rm -f "$LOCK_ARBITER" 2>/dev/null || true
+        fi
+        LOCK_ARBITER_OWNED=0
+        LOCK_ARBITER_VAL=""
+        if [ "$_ra_gate_held" = 1 ]; then
+            watchdog_lock_gate_leave
+        fi
+    fi
+}
+
+_wlg_id=""
+
+watchdog_lock_gate_sid() {
+    _wlgs_s="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_wlgs_s" ] || _wlgs_s="x"
+    printf '%s\n' "$_wlgs_s"
+}
+
+watchdog_lock_gate_live() {
+    _wlgl_pid=${1%%-*}
+    _wlgl_sid=${1#*-}
+    case "$_wlgl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_wlgl_sid" ] && [ "$_wlgl_sid" != "$1" ] || return 1
+    _wlgl_cur="$(proc_identity "$_wlgl_pid" 2>/dev/null || true)"
+    [ -n "$_wlgl_cur" ] || return 1
+    _wlgl_cs="$(watchdog_lock_gate_sid "$_wlgl_cur")"
+    [ "$_wlgl_cs" = "$_wlgl_sid" ]
+}
+
+watchdog_lock_gate_leave() {
+    if [ -n "${_wlg_id:-}" ]; then
+        rm -f "$LOCK_GATE/c.$_wlg_id" "$LOCK_GATE/t.$_wlg_id" 2>/dev/null || true
+        rmdir "$LOCK_GATE" 2>/dev/null || true
+        _wlg_id=""
     fi
     return 0
 }
 
-acquire_daemon_lock() {
-    _adl_try=0
-    _adl_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
-    while [ "$_adl_try" -lt 5 ]; do
-        _adl_try=$((_adl_try + 1))
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            _adl_ok=0
-            if printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null && \
-               printf '%s\n' "$_adl_self" > "$LOCK_DIR/start" 2>/dev/null; then
-                _adl_ok=1
-            fi
-            if [ "$_adl_ok" = 1 ]; then
-                LOCK_OWNED=1
-                return 0
-            fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            return 1
+# Lamport bakery gate around LOCK_ARBITER and LOCK_DIR. Each participant uses
+# uniquely named claim files (c.<pid>-<sid>, t.<pid>-<sid>), so stale recovery
+# can never unlink a live participant's claim under arbitrary scheduling delay.
+watchdog_lock_gate_enter() {
+    _wlg_timeout=${1:-10}
+    _wlg_deadline=$(( $(date +%s) + _wlg_timeout ))
+    _wlg_pid=$$
+    _wlg_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _wlg_sid="$(watchdog_lock_gate_sid "$_wlg_self")"
+    _wlg_id="$_wlg_pid-$_wlg_sid"
+
+    # Migrate a stale legacy single-symlink gate if present.
+    if [ -L "$LOCK_GATE" ]; then
+        _wlg_leg="$(readlink "$LOCK_GATE" 2>/dev/null || true)"
+        _wlg_lpid=${_wlg_leg%%:*}
+        _wlg_lpid=${_wlg_lpid%%|*}
+        if ! pid_alive "$_wlg_lpid"; then
+            rm -f "$LOCK_GATE" 2>/dev/null || true
         fi
-        if [ -d "$LOCK_DIR" ]; then
-            if read_pid "$LOCK_DIR/pid"; then
-                _adl_pid=$_rp
-                if pid_alive "$_adl_pid"; then
-                    _adl_owner_ok=0
-                    _adl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
-                    if [ -n "$_adl_tok" ]; then
-                        _adl_cur="$(proc_identity "$_adl_pid" 2>/dev/null || true)"
-                        [ -n "$_adl_cur" ] && [ "$_adl_cur" = "$_adl_tok" ] && _adl_owner_ok=1
-                    else
-                        _adl_owner_ok=1
-                    fi
-                    if [ "$_adl_owner_ok" = 1 ] && \
-                       cmd_matches_name "$_adl_pid" "psiphon-watchdogd"; then
-                        echo "psiphon-watchdogd: already running (PID $_adl_pid)"
-                        return 2
-                    fi
-                fi
-            fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-        else
-            rm -f "$LOCK_DIR" 2>/dev/null || true
+    fi
+
+    _wlg_made=0
+    _wlg_n=0
+    while [ "$_wlg_n" -lt 3 ]; do
+        _wlg_n=$((_wlg_n + 1))
+        mkdir -p "$LOCK_GATE" 2>/dev/null || continue
+        rm -f "$LOCK_GATE/c.$_wlg_id" "$LOCK_GATE/t.$_wlg_id" 2>/dev/null || true
+        if ln -s "choosing" "$LOCK_GATE/c.$_wlg_id" 2>/dev/null; then
+            _wlg_made=1
+            break
         fi
     done
-    return 1
+    if [ "$_wlg_made" != 1 ]; then
+        _wlg_id=""
+        return 1
+    fi
+
+    _wlg_max=0
+    for _wlg_f in "$LOCK_GATE"/t.*; do
+        [ -e "$_wlg_f" ] || [ -L "$_wlg_f" ] || continue
+        _wlg_b=${_wlg_f##*/}
+        _wlg_fid=${_wlg_b#t.}
+        [ "$_wlg_fid" = "$_wlg_id" ] && continue
+        if ! watchdog_lock_gate_live "$_wlg_fid"; then
+            rm -f "$_wlg_f" 2>/dev/null || true
+            continue
+        fi
+        _wlg_tval="$(readlink "$_wlg_f" 2>/dev/null || true)"
+        case "$_wlg_tval" in ''|*[!0-9]*) _wlg_tval=0 ;; esac
+        if [ "$_wlg_tval" -gt "$_wlg_max" ] 2>/dev/null; then
+            _wlg_max=$_wlg_tval
+        fi
+    done
+    _wlg_ticket=$((_wlg_max + 1))
+    if ! ln -s "$_wlg_ticket" "$LOCK_GATE/t.$_wlg_id" 2>/dev/null; then
+        watchdog_lock_gate_leave
+        return 1
+    fi
+    rm -f "$LOCK_GATE/c.$_wlg_id" 2>/dev/null || true
+
+    _wlg_spin=0
+    while :; do
+        _wlg_waiting=0
+        for _wlg_f in "$LOCK_GATE"/c.*; do
+            [ -e "$_wlg_f" ] || [ -L "$_wlg_f" ] || continue
+            _wlg_b=${_wlg_f##*/}
+            _wlg_fid=${_wlg_b#c.}
+            [ "$_wlg_fid" = "$_wlg_id" ] && continue
+            if watchdog_lock_gate_live "$_wlg_fid"; then
+                _wlg_waiting=1
+            else
+                rm -f "$_wlg_f" 2>/dev/null || true
+            fi
+        done
+        _wlg_ahead=0
+        for _wlg_f in "$LOCK_GATE"/t.*; do
+            [ -e "$_wlg_f" ] || [ -L "$_wlg_f" ] || continue
+            _wlg_b=${_wlg_f##*/}
+            _wlg_fid=${_wlg_b#t.}
+            [ "$_wlg_fid" = "$_wlg_id" ] && continue
+            if ! watchdog_lock_gate_live "$_wlg_fid"; then
+                rm -f "$_wlg_f" 2>/dev/null || true
+                continue
+            fi
+            _wlg_tval="$(readlink "$_wlg_f" 2>/dev/null || true)"
+            case "$_wlg_tval" in ''|*[!0-9]*) _wlg_tval=0 ;; esac
+            _wlg_fpid=${_wlg_fid%%-*}
+            if [ "$_wlg_tval" -lt "$_wlg_ticket" ] 2>/dev/null; then
+                _wlg_ahead=1
+            elif [ "$_wlg_tval" -eq "$_wlg_ticket" ] 2>/dev/null && \
+                 [ "$_wlg_fpid" -lt "$_wlg_pid" ] 2>/dev/null; then
+                _wlg_ahead=1
+            fi
+        done
+        if [ "$_wlg_waiting" = 0 ] && [ "$_wlg_ahead" = 0 ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$_wlg_deadline" ] 2>/dev/null; then
+            watchdog_lock_gate_leave
+            return 1
+        fi
+        if [ "$_wlg_spin" -lt 8 ]; then
+            _wlg_spin=$((_wlg_spin + 1))
+            continue
+        fi
+        interruptible_sleep 1
+    done
+}
+
+cleanup_stale_lock_staging() {
+    for _csls_d in "$LOCK_DIR".tmp.*; do
+        [ -d "$_csls_d" ] || [ -L "$_csls_d" ] || continue
+        _csls_pid=${_csls_d##*.tmp.}
+        case "$_csls_pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$_csls_pid" = "$$" ] && continue
+        if ! pid_alive "$_csls_pid"; then
+            rm -rf "$_csls_d" 2>/dev/null || true
+        fi
+    done
+}
+
+acquire_daemon_lock() {
+    _adl_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _adl_val="$$|$_adl_self|$INSTANCE"
+    _adl_inc_wait=0
+
+    while :; do
+        if ! watchdog_lock_gate_enter 10; then
+            echo "psiphon-watchdogd: cannot enter lock gate $LOCK_GATE" >&2
+            return 1
+        fi
+
+        # Clean dead staging dirs from prior SIGKILL inside the gate.
+        cleanup_stale_lock_staging
+
+        # Check symlink arbiter inside the bakery gate.
+        if [ -L "$LOCK_ARBITER" ]; then
+            _adl_cur_val="$(readlink "$LOCK_ARBITER" 2>/dev/null || true)"
+            _adl_arb_pid=${_adl_cur_val%%|*}
+            if [ "$_adl_arb_pid" != "$_adl_cur_val" ]; then
+                _adl_arb_rest=${_adl_cur_val#*|}
+                _adl_arb_tok=${_adl_arb_rest%%|*}
+            else
+                _adl_arb_pid=${_adl_cur_val%%:*}
+                _adl_arb_tok=${_adl_cur_val#*:}
+                [ "$_adl_arb_tok" = "$_adl_cur_val" ] && _adl_arb_tok=""
+            fi
+            _adl_arb_live=0
+            case "$_adl_arb_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if pid_alive "$_adl_arb_pid"; then
+                        _adl_arb_ok=0
+                        if [ -n "$_adl_arb_tok" ] && [ "$_adl_arb_tok" != "alive" ]; then
+                            _adl_arb_id="$(proc_identity "$_adl_arb_pid" 2>/dev/null || true)"
+                            [ -n "$_adl_arb_id" ] && [ "$_adl_arb_id" = "$_adl_arb_tok" ] && _adl_arb_ok=1
+                        else
+                            _adl_arb_ok=1
+                        fi
+                        if [ "$_adl_arb_ok" = 1 ] && cmd_matches_name "$_adl_arb_pid" "psiphon-watchdogd"; then
+                            _adl_arb_live=1
+                        fi
+                    fi
+                    ;;
+            esac
+            if [ "$_adl_arb_live" = 1 ]; then
+                watchdog_lock_gate_leave
+                echo "psiphon-watchdogd: already running (PID $_adl_arb_pid)"
+                return 2
+            fi
+            rm -f "$LOCK_ARBITER" 2>/dev/null || {
+                watchdog_lock_gate_leave
+                return 1
+            }
+        elif [ -e "$LOCK_ARBITER" ]; then
+            watchdog_lock_gate_leave
+            echo "psiphon-watchdogd: unexpected non-symlink arbiter $LOCK_ARBITER" >&2
+            return 1
+        fi
+
+        # Inspect legacy-compatible LOCK_DIR inside the bakery gate.
+        if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+            if [ ! -d "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+                watchdog_lock_gate_leave
+                echo "psiphon-watchdogd: unexpected lock path $LOCK_DIR" >&2
+                return 1
+            fi
+            if ! read_pid "$LOCK_DIR/pid"; then
+                # External/legacy incomplete lock directory (no pid yet): leave
+                # the gate while waiting boundedly and fail closed rather than
+                # deleting an in-progress writer's directory.
+                watchdog_lock_gate_leave
+                if [ "$_adl_inc_wait" -ge 2 ] || [ "$STOP" = 1 ]; then
+                    echo "psiphon-watchdogd: incomplete lock directory $LOCK_DIR; refusing to overwrite" >&2
+                    return 1
+                fi
+                _adl_inc_wait=$((_adl_inc_wait + 1))
+                interruptible_sleep 1
+                continue
+            fi
+            _adl_pid=$_rp
+            if pid_alive "$_adl_pid"; then
+                _adl_tok="$(read_token_file "$LOCK_DIR/start" 2>/dev/null || true)"
+                _adl_owner_ok=0
+                if [ -n "$_adl_tok" ]; then
+                    _adl_cur="$(proc_identity "$_adl_pid" 2>/dev/null || true)"
+                    [ -n "$_adl_cur" ] && [ "$_adl_cur" = "$_adl_tok" ] && _adl_owner_ok=1
+                else
+                    _adl_owner_ok=1
+                fi
+                if [ "$_adl_owner_ok" = 1 ] && cmd_matches_name "$_adl_pid" "psiphon-watchdogd"; then
+                    watchdog_lock_gate_leave
+                    echo "psiphon-watchdogd: already running (PID $_adl_pid)"
+                    return 2
+                fi
+            fi
+            # Confirmed dead PID or reused/non-watchdogd PID: safe to clear stale LOCK_DIR.
+            rm -rf "$LOCK_DIR" 2>/dev/null || {
+                watchdog_lock_gate_leave
+                return 1
+            }
+        fi
+
+        # Atomically publish populated LOCK_DIR (stage + rename) and LOCK_ARBITER
+        # while holding the bakery gate so our own crash can never leave an
+        # incomplete LOCK_DIR.
+        _adl_stage="$LOCK_DIR.tmp.$$"
+        rm -rf "$_adl_stage" 2>/dev/null || true
+        if ! mkdir "$_adl_stage" 2>/dev/null || \
+           ! printf '%s\n' "$$" > "$_adl_stage/pid" 2>/dev/null || \
+           ! printf '%s\n' "$_adl_self" > "$_adl_stage/start" 2>/dev/null; then
+            rm -rf "$_adl_stage" 2>/dev/null || true
+            watchdog_lock_gate_leave
+            return 1
+        fi
+        if ! ln -s "$_adl_val" "$LOCK_ARBITER" 2>/dev/null; then
+            rm -rf "$_adl_stage" 2>/dev/null || true
+            watchdog_lock_gate_leave
+            return 1
+        fi
+        if ! mv "$_adl_stage" "$LOCK_DIR" 2>/dev/null; then
+            rm -f "$LOCK_ARBITER" 2>/dev/null || true
+            rm -rf "$_adl_stage" 2>/dev/null || true
+            watchdog_lock_gate_leave
+            return 1
+        fi
+        LOCK_ARBITER_OWNED=1
+        LOCK_ARBITER_VAL="$_adl_val"
+        LOCK_OWNED=1
+        watchdog_lock_gate_leave
+        return 0
+    done
 }
 
 run_core() {
@@ -651,8 +969,8 @@ run_core() {
     if [ "$STOP" = 1 ]; then
         kill -TERM "$CHECK_PID" 2>/dev/null || true
     fi
-    wait "$CHECK_PID" 2>/dev/null
-    CORE_RC=$?
+    CORE_RC=0
+    wait "$CHECK_PID" 2>/dev/null || CORE_RC=$?
     if [ "$STOP" = 1 ]; then
         _rc_i=0
         while pid_alive "$CHECK_PID" && [ "$_rc_i" -lt 5 ]; do
@@ -665,8 +983,13 @@ run_core() {
         if pid_alive "$CHECK_PID"; then
             kill -KILL "$CHECK_PID" 2>/dev/null || true
         fi
-        wait "$CHECK_PID" 2>/dev/null || true
-        CORE_RC=$?
+        _rc_wait2=0
+        wait "$CHECK_PID" 2>/dev/null || _rc_wait2=$?
+        if [ "$_rc_wait2" -ne 0 ] && [ "$_rc_wait2" -ne 127 ]; then
+            CORE_RC=$_rc_wait2
+        elif [ "$CORE_RC" -eq 0 ]; then
+            CORE_RC=${STOP_RC:-143}
+        fi
     fi
     CHECK_PID=""
     return 0
@@ -700,6 +1023,17 @@ run_iteration() {
     _ri_hour=$((_ri_now - _ri_now % 3600))
     load_settings
     normalize_settings
+    if [ "$WATCHDOG_ENABLED" != "1" ]; then
+        log_msg "watchdog disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); stopping scheduler"
+        CORE_RC=1
+        STOP=1
+        return 1
+    fi
+    if [ "$ONCE" != 1 ] && [ "$WATCHDOG_MODE" != "daemon" ]; then
+        log_msg "WATCHDOG_MODE=${WATCHDOG_MODE} (not daemon); stopping daemon"
+        STOP=1
+        return 1
+    fi
     load_daemon_state
     normalize_schedule_clock
     _ri_now=$(date +%s)
@@ -721,10 +1055,12 @@ run_iteration() {
     fi
 
     if [ "$STOP" = 1 ]; then
+        [ "$CORE_RC" -ne 0 ] || CORE_RC=${STOP_RC:-143}
         return 1
     fi
     run_core
     if [ "$STOP" = 1 ]; then
+        [ "$CORE_RC" -ne 0 ] || CORE_RC=${STOP_RC:-143}
         return 1
     fi
 
@@ -740,8 +1076,13 @@ run_iteration() {
         DS_OK_STREAK=0
         DS_OK_GEN=0
     fi
-    if [ "$CORE_RC" -eq 75 ] || [ "$CORE_RC" -lt 0 ] || [ "$CORE_RC" -gt 4 ]; then
-        # Lock busy / signal / killed: never post-process stale core state.
+    if [ "$CORE_RC" -eq 75 ]; then
+        # Lock busy: preserve existing watchdogd.state untouched.
+        LAST_DELAY=$RETRY_INTERVAL_SEC
+        return 0
+    fi
+    if [ "$CORE_RC" -lt 0 ] || [ "$CORE_RC" -gt 4 ]; then
+        # Signal / killed / state write failure: never post-process stale core state.
         _ri_delay=$RETRY_INTERVAL_SEC
         _ri_rot=0
     else
@@ -858,7 +1199,8 @@ run_iteration() {
     return 0
 }
 
-trap 'on_stop' INT TERM
+trap 'on_stop 130' INT
+trap 'on_stop 143' TERM
 trap '' HUP
 trap 'cleanup' 0
 
@@ -885,6 +1227,7 @@ fi
 umask 077
 
 if [ "$ONCE" = 1 ]; then
+    trap 'on_stop 129' HUP
     load_settings
     normalize_settings
     if [ "$WATCHDOG_ENABLED" != "1" ]; then
@@ -896,8 +1239,31 @@ if [ "$ONCE" = 1 ]; then
         exit 1
     }
     chmod 700 "$RUN_DIR" "$STATE_DIR" 2>/dev/null || true
+    acquire_daemon_lock
+    _acq_rc=$?
+    if [ "$_acq_rc" = 2 ]; then
+        exit 75
+    fi
+    if [ "$_acq_rc" != 0 ]; then
+        echo "psiphon-watchdogd: cannot acquire lock $LOCK_DIR" >&2
+        exit 1
+    fi
     run_iteration || true
+    if [ "$STOP" = 1 ] && [ "$CORE_RC" -eq 0 ]; then
+        CORE_RC=${STOP_RC:-143}
+    fi
     exit "$CORE_RC"
+fi
+
+load_settings
+normalize_settings
+if [ "$WATCHDOG_ENABLED" != "1" ]; then
+    echo "psiphon-watchdogd: disabled (WATCHDOG_ENABLED=${WATCHDOG_ENABLED}); not starting daemon"
+    exit 0
+fi
+if [ "$WATCHDOG_MODE" != "daemon" ]; then
+    echo "psiphon-watchdogd: WATCHDOG_MODE=${WATCHDOG_MODE} (not daemon); not starting daemon"
+    exit 0
 fi
 
 mkdir -p "$RUN_DIR" "$STATE_DIR" 2>/dev/null || {

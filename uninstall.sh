@@ -2203,7 +2203,10 @@ cmd_matches_any_project() {
             function known(n) {
                 return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
                        n == "psiphon-watchdog" || n == "psiphon-run" || \
-                       n == "psiphon-tunnel-core"
+                       n == "psiphon-tunnel-core" || \
+                       n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+                       n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+                       n == "psiphon-probe"
             }
             function projpath(t, sp, lp, rest, slash, ver, tail) {
                 if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2616,7 +2619,10 @@ collect_project_pids() {
 function known(n) {
     return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
            n == "psiphon-watchdog" || n == "psiphon-run" || \
-           n == "psiphon-tunnel-core"
+           n == "psiphon-tunnel-core" || \
+           n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+           n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+           n == "psiphon-probe"
 }
 function projpath(t, sp, lp, rest, slash, ver, tail) {
     if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2652,15 +2658,19 @@ function is_shell(t) {
     done | sort -u
 }
 
+UN_SURVIVING_PIDS=""
+
 # Stop and, if needed, force-kill every matching process. Returns 1 if any
-# matching PID survives all rounds.
+# matching PID survives all rounds, recording surviving PIDs in UN_SURVIVING_PIDS.
 kill_all_project_processes() {
+    UN_SURVIVING_PIDS=""
     _ka_round=0
     while [ "$_ka_round" -lt 3 ]; do
         _ka_round=$((_ka_round + 1))
         _ka_pids="$(collect_project_pids)"
         [ -n "$_ka_pids" ] || return 0
         for _ka_pid in $_ka_pids; do
+            cmd_matches_any_project "$_ka_pid" || continue
             if [ "$_ka_round" -eq 1 ]; then
                 kill -TERM "$_ka_pid" 2>/dev/null || true
             else
@@ -2680,7 +2690,11 @@ kill_all_project_processes() {
         fi
     done
     _ka_pids="$(collect_project_pids)"
-    [ -z "$_ka_pids" ]
+    if [ -n "$_ka_pids" ]; then
+        UN_SURVIVING_PIDS="$(printf '%s' "$_ka_pids" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+        return 1
+    fi
+    return 0
 }
 
 confirm_uninstall() {
@@ -2986,10 +3000,14 @@ fi
 
 # 1. Stop the service through the installed init script if it still exists,
 #    then sweep any remaining project process (including untracked orphans).
+#    Fail closed BEFORE removing any files if any project process survives.
 if [ -x "$INIT_DEST" ]; then
     (unset PSIPHON_INSTANCE; "$INIT_DEST" stop </dev/null >/dev/null 2>&1) || true
 fi
-kill_all_project_processes || true
+if ! kill_all_project_processes; then
+    printf 'uninstall.sh: cannot stop running project process(es) (PID %s); aborting uninstall before removing files\n' "$UN_SURVIVING_PIDS" >&2
+    exit 1
+fi
 
 # 2. Remove stable entrypoints and all project-owned data/state paths.
 rm -f "$BIN_DIR/psiphon" \
@@ -3062,7 +3080,10 @@ rmdir "$PREFIX/bin" 2>/dev/null || true
 
 # 4. Final sweep in case a lingering process wrote runtime files while paths
 #    were being removed, then verify that nothing is left.
-kill_all_project_processes || true
+if ! kill_all_project_processes; then
+    printf 'uninstall.sh: project process(es) still running after uninstall sweep (PID %s); uninstall incomplete\n' "$UN_SURVIVING_PIDS" >&2
+    exit 1
+fi
 rm -rf "$TMPBASE/psiphon" 2>/dev/null || true
 remove_temp_leftovers
 

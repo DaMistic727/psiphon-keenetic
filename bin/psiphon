@@ -398,7 +398,10 @@ cmd_matches_any_project() {
             function known(n) {
                 return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
                        n == "psiphon-watchdog" || n == "psiphon-run" || \
-                       n == "psiphon-tunnel-core"
+                       n == "psiphon-tunnel-core" || \
+                       n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+                       n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+                       n == "psiphon-probe"
             }
             function projpath(t, sp, lp, rest, slash, ver, tail) {
                 if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2905,6 +2908,8 @@ kill_tracked_pid() {
     if [ "$_kt_match" != 1 ]; then
         return 0
     fi
+    _kt_init="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+    [ -n "$_kt_init" ] || return 1
     kill -TERM "$_kt_pid" 2>/dev/null || true
     _kt_i=0
     while pid_alive "$_kt_pid" && [ "$_kt_i" -lt 5 ]; do
@@ -2912,8 +2917,24 @@ kill_tracked_pid() {
         _kt_i=$((_kt_i + 1))
     done
     if pid_alive "$_kt_pid"; then
-        kill -KILL "$_kt_pid" 2>/dev/null || true
-        sleep 1
+        _kt_cur="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+        if [ -n "$_kt_cur" ] && [ "$_kt_cur" != "$_kt_init" ]; then
+            return 0
+        fi
+        if [ -z "$_kt_cur" ]; then
+            return 1
+        fi
+        if cmd_matches_name "$_kt_pid" "$_kt_name1" || \
+           { [ -n "$_kt_name2" ] && cmd_matches_name "$_kt_pid" "$_kt_name2"; }; then
+            kill -KILL "$_kt_pid" 2>/dev/null || true
+            sleep 1
+        fi
+    fi
+    if pid_alive "$_kt_pid"; then
+        _kt_after="$(proc_identity "$_kt_pid" 2>/dev/null || true)"
+        if [ -z "$_kt_after" ] || [ "$_kt_after" = "$_kt_init" ]; then
+            return 1
+        fi
     fi
     return 0
 }
@@ -2938,7 +2959,10 @@ un_collect_pids() {
 function known(n) {
     return n == "psiphon-supervisor" || n == "psiphon-watchdogd" || \
            n == "psiphon-watchdog" || n == "psiphon-run" || \
-           n == "psiphon-tunnel-core"
+           n == "psiphon-tunnel-core" || \
+           n == "psiphon-check-youtube" || n == "psiphon-check-gemini" || \
+           n == "psiphon-check-custom" || n == "psiphon-ndm" || \
+           n == "psiphon-probe"
 }
 function projpath(t, sp, lp, rest, slash, ver, tail) {
     if (index(t, sp) == 1) return known(substr(t, length(sp) + 1))
@@ -2974,13 +2998,17 @@ function is_shell(t) {
     done | sort -u
 }
 
+UN_SURVIVING_PIDS=""
+
 un_kill_remaining() {
+    UN_SURVIVING_PIDS=""
     _ukr_round=0
     while [ "$_ukr_round" -lt 3 ]; do
         _ukr_round=$((_ukr_round + 1))
         _ukr_pids="$(un_collect_pids)"
         [ -n "$_ukr_pids" ] || return 0
         for _ukr_pid in $_ukr_pids; do
+            cmd_matches_any_project "$_ukr_pid" || continue
             if [ "$_ukr_round" -eq 1 ]; then
                 kill -TERM "$_ukr_pid" 2>/dev/null || true
             else
@@ -3000,7 +3028,11 @@ un_kill_remaining() {
         fi
     done
     _ukr_pids="$(un_collect_pids)"
-    [ -z "$_ukr_pids" ]
+    if [ -n "$_ukr_pids" ]; then
+        UN_SURVIVING_PIDS="$(printf '%s' "$_ukr_pids" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+        return 1
+    fi
+    return 0
 }
 
 un_remove_temp_leftovers() {
@@ -3285,11 +3317,14 @@ do_uninstall() {
     if [ -x "$INIT_SCRIPT" ]; then
         (unset PSIPHON_INSTANCE; "$INIT_SCRIPT" stop </dev/null >/dev/null 2>&1) || true
     fi
-    kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" ""
-    kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run"
-    kill_tracked_pid "$WATCHDOGD_PID_FILE" "psiphon-watchdogd" ""
-    kill_tracked_pid "$WATCHDOGD_LOCK_DIR/pid" "psiphon-watchdogd" ""
-    un_kill_remaining || true
+    kill_tracked_pid "$SUP_PID_FILE" "psiphon-supervisor" "" || true
+    kill_tracked_pid "$CLIENT_PID_FILE" "psiphon-tunnel-core" "psiphon-run" || true
+    kill_tracked_pid "$WATCHDOGD_PID_FILE" "psiphon-watchdogd" "" || true
+    kill_tracked_pid "$WATCHDOGD_LOCK_DIR/pid" "psiphon-watchdogd" "" || true
+    if ! un_kill_remaining; then
+        echo "psiphon: cannot stop running project process(es) (PID $UN_SURVIVING_PIDS); aborting uninstall before removing files" >&2
+        return 1
+    fi
 
     rm -f "$PREFIX/sbin/psiphon-run" \
         "$PREFIX/sbin/psiphon-supervisor" \
@@ -3363,7 +3398,10 @@ do_uninstall() {
 
     # Final sweep: a lingering process may have recreated runtime files while
     # paths were being removed.
-    un_kill_remaining || true
+    if ! un_kill_remaining; then
+        echo "psiphon: project process(es) still running after uninstall sweep (PID $UN_SURVIVING_PIDS); uninstall incomplete" >&2
+        return 1
+    fi
     rm -rf "$ROOT/tmp/psiphon" 2>/dev/null || true
     un_remove_temp_leftovers
 

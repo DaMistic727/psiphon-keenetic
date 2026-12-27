@@ -274,4 +274,171 @@ assert_file_absent "A-75: supervisor.lock cleaned on normal TERM exit" \
     "$_a75_root/tmp/psiphon/run/supervisor.lock"
 rm -rf "$_a75_root"
 
+# ---------------------------------------------------------------------------
+# A-27 / Point 1: watchdogd atomic LOCK_DIR publish, bakery gate & stale .tmp recovery
+# ---------------------------------------------------------------------------
+printf '\n--- A-27 (targeted): watchdogd bakery gate, atomic LOCK_DIR, stale .tmp cleanup ---\n'
+_a27b_root=$(mktemp -d "${TMPDIR:-/tmp}/a27b.XXXXXX")
+mkdir -p "$_a27b_root/opt/etc/psiphon" "$_a27b_root/opt/sbin" \
+         "$_a27b_root/tmp/psiphon/run" "$_a27b_root/tmp/psiphon/state" \
+         "$_a27b_root/tmp/psiphon/log"
+cp "$REPO_DIR/etc/psiphon/settings.conf" "$_a27b_root/opt/etc/psiphon/settings.conf"
+cp "$REPO_DIR/sbin/psiphon-watchdogd" "$_a27b_root/opt/sbin/psiphon-watchdogd"
+chmod 755 "$_a27b_root/opt/sbin/psiphon-watchdogd"
+cat > "$_a27b_root/opt/sbin/psiphon-watchdog" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$$" >> "$A27B_CORE_LOG"
+sleep 1
+exit 0
+EOF
+chmod 755 "$_a27b_root/opt/sbin/psiphon-watchdog"
+A27B_CORE_LOG="$_a27b_root/core.log"
+export A27B_CORE_LOG
+
+# Seed stale arbiter, stale staging dir from crashed SIGKILL, and a stale bakery claim
+ln -s "999999:linux:1" "$_a27b_root/tmp/psiphon/run/watchdog.lock.arbiter"
+mkdir -p "$_a27b_root/tmp/psiphon/run/watchdog.lock.tmp.999999"
+mkdir -p "$_a27b_root/tmp/psiphon/run/watchdog.lock.gate"
+ln -s "1" "$_a27b_root/tmp/psiphon/run/watchdog.lock.gate/t.999999-linux1"
+
+# Launch 3 concurrent watchdogd --once processes at a synchronized barrier
+_a27b_go="$_a27b_root/go"
+_a27b_pids=""
+for _i in 1 2 3; do
+    (
+        while [ ! -f "$_a27b_go" ]; do :; done
+        exec env PSIPHON_ROOT="$_a27b_root" "$TEST_SHELL_BIN" "$_a27b_root/opt/sbin/psiphon-watchdogd" --once \
+            </dev/null >"$_a27b_root/wd.$_i.out" 2>"$_a27b_root/wd.$_i.err"
+    ) &
+    _a27b_pids="$_a27b_pids $!"
+done
+: > "$_a27b_go"
+_a27b_ok=0
+_a27b_busy=0
+_a27b_other=0
+for _p in $_a27b_pids; do
+    _rc=0
+    wait "$_p" || _rc=$?
+    case "$_rc" in
+        0) _a27b_ok=$((_a27b_ok + 1)) ;;
+        75) _a27b_busy=$((_a27b_busy + 1)) ;;
+        *) _a27b_other=$((_a27b_other + 1)) ;;
+    esac
+done
+assert_eq "A-27 (targeted): exactly 1 watchdogd --once won lock over stale arbiter/gate" "1" "$_a27b_ok"
+assert_eq "A-27 (targeted): 2 concurrent watchdogd --once exited 75 (busy)" "2" "$_a27b_busy"
+assert_eq "A-27 (targeted): 0 unexpected watchdogd errors" "0" "$_a27b_other"
+assert_path_gone "A-27 (targeted): stale staging dir watchdog.lock.tmp.999999 cleaned" \
+    "$_a27b_root/tmp/psiphon/run/watchdog.lock.tmp.999999"
+assert_path_gone "A-27 (targeted): stale bakery claim cleaned" \
+    "$_a27b_root/tmp/psiphon/run/watchdog.lock.gate/t.999999-linux1"
+assert_path_gone "A-27 (targeted): watchdog.lock released after --once" \
+    "$_a27b_root/tmp/psiphon/run/watchdog.lock"
+assert_path_gone "A-27 (targeted): watchdog.lock.arbiter released after --once" \
+    "$_a27b_root/tmp/psiphon/run/watchdog.lock.arbiter"
+rm -rf "$_a27b_root"
+
+# ---------------------------------------------------------------------------
+# A-75 / Point 7: supervisor crash orphan cleanup & cross-instance isolation
+# ---------------------------------------------------------------------------
+printf '\n--- A-75 (targeted): direct recovery reaps own orphan client and isolates other instances ---\n'
+_a75b_root=$(mktemp -d "${TMPDIR:-/tmp}/a75b.XXXXXX")
+mkdir -p "$_a75b_root/opt/etc/psiphon" "$_a75b_root/opt/etc/psiphon/instances/ai" \
+         "$_a75b_root/opt/sbin" "$_a75b_root/opt/etc/init.d" \
+         "$_a75b_root/tmp/psiphon/run" "$_a75b_root/tmp/psiphon/log" \
+         "$_a75b_root/tmp/psiphon/instances/ai/run" "$_a75b_root/tmp/psiphon/instances/ai/log"
+cp "$REPO_DIR/etc/psiphon/settings.conf" "$_a75b_root/opt/etc/psiphon/settings.conf"
+cp "$REPO_DIR/etc/psiphon/settings.conf" "$_a75b_root/opt/etc/psiphon/instances/ai/settings.conf"
+cp "$REPO_DIR/etc/psiphon/psiphon.config.in" "$_a75b_root/opt/etc/psiphon/psiphon.config.in"
+cp "$REPO_DIR/sbin/psiphon-supervisor" "$_a75b_root/opt/sbin/psiphon-supervisor"
+cp "$REPO_DIR/etc/init.d/S99psiphon" "$_a75b_root/opt/etc/init.d/S99psiphon"
+chmod 755 "$_a75b_root/opt/sbin/psiphon-supervisor" "$_a75b_root/opt/etc/init.d/S99psiphon"
+cat > "$_a75b_root/opt/sbin/psiphon-run" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${PSIPHON_INSTANCE:-default}" "$$" >> "$A75B_LOG"
+trap 'exit 0' TERM INT
+while :; do
+    sleep 10 &
+    wait $! 2>/dev/null || true
+done
+EOF
+chmod 755 "$_a75b_root/opt/sbin/psiphon-run"
+A75B_LOG="$_a75b_root/launches.log"
+export A75B_LOG
+
+# Start both default and ai supervisors directly
+PSIPHON_ROOT="$_a75b_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_a75b_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_a75b_root/def.out" 2>"$_a75b_root/def.err" &
+_def_sup=$!
+PSIPHON_ROOT="$_a75b_root" PSIPHON_INSTANCE=ai \
+    "$TEST_SHELL_BIN" "$_a75b_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_a75b_root/ai.out" 2>"$_a75b_root/ai.err" &
+_ai_sup=$!
+
+wait_for_file "$_a75b_root/tmp/psiphon/run/client.pid" 50 || true
+wait_for_file "$_a75b_root/tmp/psiphon/instances/ai/run/client.pid" 50 || true
+_def_cli_old=$(cat "$_a75b_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+_ai_cli=$(cat "$_a75b_root/tmp/psiphon/instances/ai/run/client.pid" 2>/dev/null || true)
+assert_ne "A-75 (targeted) prep: default client running" "" "$_def_cli_old"
+assert_ne "A-75 (targeted) prep: ai client running" "" "$_ai_cli"
+
+# Verify supervisor.lock token encodes instance name
+_def_lk="$(readlink "$_a75b_root/tmp/psiphon/run/supervisor.lock" 2>/dev/null || true)"
+assert_contains "A-75 (targeted): default supervisor.lock encodes instance" "$_def_lk" "|default"
+
+# Crash default supervisor with SIGKILL (leaving default orphan client alive!)
+kill -KILL "$_def_sup" 2>/dev/null || true
+wait "$_def_sup" 2>/dev/null || true
+if test_pid_alive "$_def_cli_old"; then
+    pass "A-75 (targeted): default orphan client survived supervisor SIGKILL"
+else
+    fail "A-75 (targeted): default orphan client unexpectedly died"
+fi
+
+# Direct restart of default supervisor MUST reap default's orphan client before launching new one,
+# AND leave ai supervisor + ai client completely untouched!
+PSIPHON_ROOT="$_a75b_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_a75b_root/opt/sbin/psiphon-supervisor" \
+    </dev/null >"$_a75b_root/def2.out" 2>"$_a75b_root/def2.err" &
+_def_sup2=$!
+sleep 2
+if wait_pid_gone "$_def_cli_old" 30; then
+    pass "A-75 (targeted): direct supervisor recovery reaped own orphan client ($_def_cli_old)"
+else
+    fail "A-75 (targeted): orphan client $_def_cli_old leaked alongside new supervisor"
+fi
+_def_cli_new=$(cat "$_a75b_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+assert_ne "A-75 (targeted): new default client launched with new PID" "$_def_cli_old" "$_def_cli_new"
+if test_pid_alive "$_def_cli_new"; then
+    pass "A-75 (targeted): new default client is alive ($_def_cli_new)"
+else
+    fail "A-75 (targeted): new default client not alive"
+fi
+if test_pid_alive "$_ai_sup" && test_pid_alive "$_ai_cli"; then
+    pass "A-75 (targeted): ai supervisor and client survived default crash+recovery"
+else
+    fail "A-75 (targeted): ai affected by default crash+recovery (sup=$_ai_sup cli=$_ai_cli)"
+fi
+
+# Now crash ai supervisor with SIGKILL (leaving ai orphan client alive) and stop default via S99psiphon!
+kill -KILL "$_ai_sup" 2>/dev/null || true
+wait "$_ai_sup" 2>/dev/null || true
+PSIPHON_ROOT="$_a75b_root" PSIPHON_INSTANCE=default \
+    "$TEST_SHELL_BIN" "$_a75b_root/opt/etc/init.d/S99psiphon" stop \
+    </dev/null >"$_a75b_root/s99stop.out" 2>"$_a75b_root/s99stop.err"
+assert_rc "A-75 (targeted): S99psiphon default stop exits 0" 0 "$?"
+if test_pid_alive "$_ai_cli"; then
+    pass "A-75 (targeted): ai orphan client survived S99psiphon default stop after ai supervisor crash"
+else
+    fail "A-75 (targeted): ai orphan client was killed by default stop!"
+fi
+
+# Clean up remaining test processes
+kill -TERM "$_def_sup2" "$_def_cli_old" "$_def_cli_new" "$_ai_cli" 2>/dev/null || true
+sleep 1
+kill -KILL "$_def_sup2" "$_def_cli_old" "$_def_cli_new" "$_ai_cli" 2>/dev/null || true
+wait "$_def_sup2" 2>/dev/null || true
+rm -rf "$_a75b_root"
+
 finish_tests

@@ -119,14 +119,160 @@ ndm_proc_identity() {
     printf 'alive\n'
 }
 
+_nlg_id=""
+NDM_LOCK_GATE="${NDM_LOCK}.gate"
+
+ndm_gate_sid() {
+    _ngs_s="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_ngs_s" ] || _ngs_s="x"
+    printf '%s\n' "$_ngs_s"
+}
+
+ndm_gate_live() {
+    _ngl_pid=${1%%-*}
+    _ngl_sid=${1#*-}
+    case "$_ngl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_ngl_sid" ] && [ "$_ngl_sid" != "$1" ] || return 1
+    _ngl_cur="$(ndm_proc_identity "$_ngl_pid" 2>/dev/null || true)"
+    [ -n "$_ngl_cur" ] || return 1
+    _ngl_cs="$(ndm_gate_sid "$_ngl_cur")"
+    [ "$_ngl_cs" = "$_ngl_sid" ]
+}
+
+ndm_gate_leave() {
+    if [ -n "${_nlg_id:-}" ]; then
+        rm -f "$NDM_LOCK_GATE/c.$_nlg_id" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null || true
+        rmdir "$NDM_LOCK_GATE" 2>/dev/null || true
+        _nlg_id=""
+    fi
+    return 0
+}
+
+ndm_gate_enter() {
+    _nge_timeout=${1:-10}
+    _nge_deadline=$(( $(date +%s) + _nge_timeout ))
+    _nge_pid=$$
+    _nge_self="$(ndm_proc_identity "$$" 2>/dev/null || printf 'alive')"
+    _nge_sid="$(ndm_gate_sid "$_nge_self")"
+    _nlg_id="$_nge_pid-$_nge_sid"
+
+    if [ -L "$NDM_LOCK_GATE" ]; then
+        _nge_leg="$(readlink "$NDM_LOCK_GATE" 2>/dev/null || true)"
+        _nge_lpid=${_nge_leg%%|*}
+        _nge_lpid=${_nge_lpid%%:*}
+        if ! ndm_pid_alive "$_nge_lpid"; then
+            rm -f "$NDM_LOCK_GATE" 2>/dev/null || true
+        fi
+    fi
+
+    _nge_made=0
+    _nge_n=0
+    while [ "$_nge_n" -lt 3 ]; do
+        _nge_n=$((_nge_n + 1))
+        mkdir -p "$NDM_LOCK_GATE" 2>/dev/null || continue
+        rm -f "$NDM_LOCK_GATE/c.$_nlg_id" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null || true
+        if ln -s "choosing" "$NDM_LOCK_GATE/c.$_nlg_id" 2>/dev/null; then
+            _nge_made=1
+            break
+        fi
+    done
+    if [ "$_nge_made" != 1 ]; then
+        _nlg_id=""
+        return 1
+    fi
+
+    _nge_max=0
+    set +f
+    for _nge_f in "$NDM_LOCK_GATE"/t.*; do
+        [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+        _nge_b=${_nge_f##*/}
+        _nge_fid=${_nge_b#t.}
+        [ "$_nge_fid" = "$_nlg_id" ] && continue
+        if ! ndm_gate_live "$_nge_fid"; then
+            rm -f "$_nge_f" 2>/dev/null || true
+            continue
+        fi
+        _nge_tval="$(readlink "$_nge_f" 2>/dev/null || true)"
+        case "$_nge_tval" in ''|*[!0-9]*) _nge_tval=0 ;; esac
+        if [ "$_nge_tval" -gt "$_nge_max" ] 2>/dev/null; then
+            _nge_max=$_nge_tval
+        fi
+    done
+    set -f
+    _nge_ticket=$((_nge_max + 1))
+    if ! ln -s "$_nge_ticket" "$NDM_LOCK_GATE/t.$_nlg_id" 2>/dev/null; then
+        ndm_gate_leave
+        return 1
+    fi
+    rm -f "$NDM_LOCK_GATE/c.$_nlg_id" 2>/dev/null || true
+
+    _nge_spin=0
+    while :; do
+        _nge_waiting=0
+        _nge_ahead=0
+        set +f
+        for _nge_f in "$NDM_LOCK_GATE"/c.*; do
+            [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+            _nge_b=${_nge_f##*/}
+            _nge_fid=${_nge_b#c.}
+            [ "$_nge_fid" = "$_nlg_id" ] && continue
+            if ndm_gate_live "$_nge_fid"; then
+                _nge_waiting=1
+            else
+                rm -f "$_nge_f" 2>/dev/null || true
+            fi
+        done
+        for _nge_f in "$NDM_LOCK_GATE"/t.*; do
+            [ -e "$_nge_f" ] || [ -L "$_nge_f" ] || continue
+            _nge_b=${_nge_f##*/}
+            _nge_fid=${_nge_b#t.}
+            [ "$_nge_fid" = "$_nlg_id" ] && continue
+            if ! ndm_gate_live "$_nge_fid"; then
+                rm -f "$_nge_f" 2>/dev/null || true
+                continue
+            fi
+            _nge_tval="$(readlink "$_nge_f" 2>/dev/null || true)"
+            case "$_nge_tval" in ''|*[!0-9]*) _nge_tval=0 ;; esac
+            _nge_fpid=${_nge_fid%%-*}
+            if [ "$_nge_tval" -lt "$_nge_ticket" ] 2>/dev/null; then
+                _nge_ahead=1
+            elif [ "$_nge_tval" -eq "$_nge_ticket" ] 2>/dev/null && \
+                 [ "$_nge_fpid" -lt "$_nge_pid" ] 2>/dev/null; then
+                _nge_ahead=1
+            fi
+        done
+        set -f
+        if [ "$_nge_waiting" = 0 ] && [ "$_nge_ahead" = 0 ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$_nge_deadline" ] 2>/dev/null; then
+            ndm_gate_leave
+            return 1
+        fi
+        if [ "$_nge_spin" -lt 8 ]; then
+            _nge_spin=$((_nge_spin + 1))
+            continue
+        fi
+        sleep 1
+    done
+}
+
 ndm_lock_release() {
     if [ "$NDM_LOCK_OWNED" = 1 ] && [ -n "$NDM_LOCK_TOKEN" ]; then
+        _nlr_gate=0
+        if [ -z "${_nlg_id:-}" ] && ndm_gate_enter 5; then
+            _nlr_gate=1
+        fi
         if [ -L "$NDM_LOCK" ] && [ "$(readlink "$NDM_LOCK" 2>/dev/null || true)" = "$NDM_LOCK_TOKEN" ]; then
             rm -f "$NDM_LOCK" 2>/dev/null || true
+        fi
+        if [ "$_nlr_gate" = 1 ]; then
+            ndm_gate_leave
         fi
     fi
     NDM_LOCK_OWNED=0
     NDM_LOCK_TOKEN=""
+    ndm_gate_leave
 }
 
 ndm_lock_acquire() {
@@ -135,19 +281,12 @@ ndm_lock_acquire() {
     chmod 700 "${NDM_LOCK%/*}" 2>/dev/null || true
     _nla_self="$(ndm_proc_identity "$$" 2>/dev/null || printf 'alive')"
     _nla_tok="$$|$_nla_self|$_nla_op"
-    _nla_gate="${NDM_LOCK}.gate"
     _nla_try=0
     while [ "$_nla_try" -lt 15 ]; do
         _nla_try=$((_nla_try + 1))
-        if ln -s "$_nla_tok" "$NDM_LOCK" 2>/dev/null; then
-            NDM_LOCK_OWNED=1
-            NDM_LOCK_TOKEN="$_nla_tok"
-            return 0
-        fi
-        if [ ! -L "$NDM_LOCK" ] && [ ! -e "$NDM_LOCK" ]; then
-            # Filesystem/permission error creating symlink; do not busy-spin.
-            printf 'psiphon-ndm: cannot create lock %s\n' "$NDM_LOCK" >&2
-            return 1
+        if ! ndm_gate_enter 5; then
+            sleep 1
+            continue
         fi
         if [ -L "$NDM_LOCK" ]; then
             _nla_cur="$(readlink "$NDM_LOCK" 2>/dev/null || true)"
@@ -171,23 +310,26 @@ ndm_lock_acquire() {
                         fi
                     fi ;;
             esac
-            if [ "$_nla_live" = 0 ]; then
-                if ln -s "$$|$_nla_self" "$_nla_gate" 2>/dev/null; then
-                    if [ -L "$NDM_LOCK" ] && [ "$(readlink "$NDM_LOCK" 2>/dev/null || true)" = "$_nla_cur" ]; then
-                        rm -f "$NDM_LOCK" 2>/dev/null || true
-                    fi
-                    rm -f "$_nla_gate" 2>/dev/null || true
-                    continue
-                elif [ -L "$_nla_gate" ]; then
-                    _nla_gcur="$(readlink "$_nla_gate" 2>/dev/null || true)"
-                    _nla_gpid=${_nla_gcur%%|*}
-                    if ! ndm_pid_alive "$_nla_gpid"; then
-                        rm -f "$_nla_gate" 2>/dev/null || true
-                    fi
-                fi
+            if [ "$_nla_live" = 1 ]; then
+                ndm_gate_leave
+                sleep 1
+                continue
             fi
+            rm -f "$NDM_LOCK" 2>/dev/null || true
+        elif [ -e "$NDM_LOCK" ]; then
+            ndm_gate_leave
+            printf 'psiphon-ndm: unexpected non-symlink lock %s\n' "$NDM_LOCK" >&2
+            return 1
         fi
-        sleep 1
+        if ln -s "$_nla_tok" "$NDM_LOCK" 2>/dev/null; then
+            NDM_LOCK_OWNED=1
+            NDM_LOCK_TOKEN="$_nla_tok"
+            ndm_gate_leave
+            return 0
+        fi
+        ndm_gate_leave
+        printf 'psiphon-ndm: cannot create lock %s\n' "$NDM_LOCK" >&2
+        return 1
     done
     printf 'psiphon-ndm: another NDM operation is in progress (%s)\n' "$NDM_LOCK" >&2
     return 1

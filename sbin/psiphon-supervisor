@@ -744,95 +744,182 @@ wait_for_child() {
     done
 }
 
+_slg_id=""
+
+sup_lock_gate_sid() {
+    _slgs_s="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$_slgs_s" ] || _slgs_s="x"
+    printf '%s\n' "$_slgs_s"
+}
+
+sup_lock_gate_live() {
+    _slgl_pid=${1%%-*}
+    _slgl_sid=${1#*-}
+    case "$_slgl_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_slgl_sid" ] && [ "$_slgl_sid" != "$1" ] || return 1
+    _slgl_cur="$(proc_identity "$_slgl_pid" 2>/dev/null || true)"
+    [ -n "$_slgl_cur" ] || return 1
+    _slgl_cs="$(sup_lock_gate_sid "$_slgl_cur")"
+    [ "$_slgl_cs" = "$_slgl_sid" ]
+}
+
+sup_lock_gate_leave() {
+    if [ -n "${_slg_id:-}" ]; then
+        rm -f "$SUP_LOCK_GATE/c.$_slg_id" "$SUP_LOCK_GATE/t.$_slg_id" 2>/dev/null || true
+        rmdir "$SUP_LOCK_GATE" 2>/dev/null || true
+        _slg_id=""
+    fi
+    return 0
+}
+
+# Lamport bakery gate around SUP_LOCK so concurrent direct starts and releases
+# are strictly serialized even under arbitrary scheduling delays.
 sup_lock_gate_enter() {
+    _slg_timeout=${1:-10}
+    _slg_deadline=$(( $(date +%s) + _slg_timeout ))
+    _slg_pid=$$
     _slg_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
-    _slg_val="$$:$_slg_self"
-    _slg_try=0
-    while [ "$_slg_try" -lt 10 ]; do
-        _slg_try=$((_slg_try + 1))
-        if ln -s "$_slg_val" "$SUP_LOCK_GATE" 2>/dev/null; then
+    _slg_sid="$(sup_lock_gate_sid "$_slg_self")"
+    _slg_id="$_slg_pid-$_slg_sid"
+
+    if [ -L "$SUP_LOCK_GATE" ]; then
+        _slg_leg="$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)"
+        _slg_lpid=${_slg_leg%%:*}
+        _slg_lpid=${_slg_lpid%%|*}
+        if ! pid_alive "$_slg_lpid"; then
+            rm -f "$SUP_LOCK_GATE" 2>/dev/null || true
+        fi
+    fi
+
+    _slg_made=0
+    _slg_n=0
+    while [ "$_slg_n" -lt 3 ]; do
+        _slg_n=$((_slg_n + 1))
+        mkdir -p "$SUP_LOCK_GATE" 2>/dev/null || continue
+        rm -f "$SUP_LOCK_GATE/c.$_slg_id" "$SUP_LOCK_GATE/t.$_slg_id" 2>/dev/null || true
+        if ln -s "choosing" "$SUP_LOCK_GATE/c.$_slg_id" 2>/dev/null; then
+            _slg_made=1
+            break
+        fi
+    done
+    if [ "$_slg_made" != 1 ]; then
+        _slg_id=""
+        return 1
+    fi
+
+    _slg_max=0
+    for _slg_f in "$SUP_LOCK_GATE"/t.*; do
+        [ -e "$_slg_f" ] || [ -L "$_slg_f" ] || continue
+        _slg_b=${_slg_f##*/}
+        _slg_fid=${_slg_b#t.}
+        [ "$_slg_fid" = "$_slg_id" ] && continue
+        if ! sup_lock_gate_live "$_slg_fid"; then
+            rm -f "$_slg_f" 2>/dev/null || true
+            continue
+        fi
+        _slg_tval="$(readlink "$_slg_f" 2>/dev/null || true)"
+        case "$_slg_tval" in ''|*[!0-9]*) _slg_tval=0 ;; esac
+        if [ "$_slg_tval" -gt "$_slg_max" ] 2>/dev/null; then
+            _slg_max=$_slg_tval
+        fi
+    done
+    _slg_ticket=$((_slg_max + 1))
+    if ! ln -s "$_slg_ticket" "$SUP_LOCK_GATE/t.$_slg_id" 2>/dev/null; then
+        sup_lock_gate_leave
+        return 1
+    fi
+    rm -f "$SUP_LOCK_GATE/c.$_slg_id" 2>/dev/null || true
+
+    _slg_spin=0
+    while :; do
+        _slg_waiting=0
+        for _slg_f in "$SUP_LOCK_GATE"/c.*; do
+            [ -e "$_slg_f" ] || [ -L "$_slg_f" ] || continue
+            _slg_b=${_slg_f##*/}
+            _slg_fid=${_slg_b#c.}
+            [ "$_slg_fid" = "$_slg_id" ] && continue
+            if sup_lock_gate_live "$_slg_fid"; then
+                _slg_waiting=1
+            else
+                rm -f "$_slg_f" 2>/dev/null || true
+            fi
+        done
+        _slg_ahead=0
+        for _slg_f in "$SUP_LOCK_GATE"/t.*; do
+            [ -e "$_slg_f" ] || [ -L "$_slg_f" ] || continue
+            _slg_b=${_slg_f##*/}
+            _slg_fid=${_slg_b#t.}
+            [ "$_slg_fid" = "$_slg_id" ] && continue
+            if ! sup_lock_gate_live "$_slg_fid"; then
+                rm -f "$_slg_f" 2>/dev/null || true
+                continue
+            fi
+            _slg_tval="$(readlink "$_slg_f" 2>/dev/null || true)"
+            case "$_slg_tval" in ''|*[!0-9]*) _slg_tval=0 ;; esac
+            _slg_fpid=${_slg_fid%%-*}
+            if [ "$_slg_tval" -lt "$_slg_ticket" ] 2>/dev/null; then
+                _slg_ahead=1
+            elif [ "$_slg_tval" -eq "$_slg_ticket" ] 2>/dev/null && \
+                 [ "$_slg_fpid" -lt "$_slg_pid" ] 2>/dev/null; then
+                _slg_ahead=1
+            fi
+        done
+        if [ "$_slg_waiting" = 0 ] && [ "$_slg_ahead" = 0 ]; then
             return 0
         fi
-        if [ -L "$SUP_LOCK_GATE" ]; then
-            _slg_cur="$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)"
-            _slg_pid=${_slg_cur%%:*}
-            _slg_tok=${_slg_cur#*:}
-            [ "$_slg_tok" = "$_slg_cur" ] && _slg_tok=""
-            _slg_live=0
-            case "$_slg_pid" in
-                ''|*[!0-9]*) ;;
-                *)
-                    if pid_alive "$_slg_pid"; then
-                        if [ -n "$_slg_tok" ] && [ "$_slg_tok" != "alive" ]; then
-                            _slg_id="$(proc_identity "$_slg_pid" 2>/dev/null || true)"
-                            [ -n "$_slg_id" ] && [ "$_slg_id" = "$_slg_tok" ] && _slg_live=1
-                        else
-                            _slg_live=1
-                        fi
-                    fi ;;
-            esac
-            if [ "$_slg_live" = 0 ] && [ "$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)" = "$_slg_cur" ]; then
-                rm -f "$SUP_LOCK_GATE" 2>/dev/null || true
-                continue
-            fi
-        elif [ -d "$SUP_LOCK_GATE" ]; then
-            if read_pid "$SUP_LOCK_GATE/pid" && pid_alive "$_rp"; then
-                :
-            else
-                rm -rf "$SUP_LOCK_GATE" 2>/dev/null || true
-                continue
-            fi
+        if [ "$(date +%s)" -ge "$_slg_deadline" ] 2>/dev/null; then
+            sup_lock_gate_leave
+            return 1
+        fi
+        if [ "$_slg_spin" -lt 8 ]; then
+            _slg_spin=$((_slg_spin + 1))
+            continue
         fi
         sleep 1 &
         _slg_sp=$!
         wait "$_slg_sp" 2>/dev/null || true
     done
-    return 1
-}
-
-sup_lock_gate_leave() {
-    if [ -L "$SUP_LOCK_GATE" ]; then
-        _slgl_cur="$(readlink "$SUP_LOCK_GATE" 2>/dev/null || true)"
-        case "$_slgl_cur" in
-            "$$:"*) rm -f "$SUP_LOCK_GATE" 2>/dev/null || true ;;
-        esac
-    else
-        rm -rf "$SUP_LOCK_GATE" 2>/dev/null || true
-    fi
 }
 
 release_supervisor_lock() {
     if [ "$SUP_LOCK_OWNED" = 1 ]; then
+        _rsl_gate_held=0
+        if [ -z "${_slg_id:-}" ] && sup_lock_gate_enter 5; then
+            _rsl_gate_held=1
+        fi
         if [ -L "$SUP_LOCK" ] && [ "$(readlink "$SUP_LOCK" 2>/dev/null || true)" = "$SUP_LOCK_VAL" ]; then
             rm -f "$SUP_LOCK" 2>/dev/null || true
         fi
         SUP_LOCK_OWNED=0
         SUP_LOCK_VAL=""
+        if [ "$_rsl_gate_held" = 1 ]; then
+            sup_lock_gate_leave
+        fi
     fi
+    sup_lock_gate_leave
 }
 
 acquire_supervisor_lock() {
     _asl_self="$(proc_identity "$$" 2>/dev/null || printf 'alive')"
-    _asl_val="$$:$_asl_self"
-    _asl_try=0
-    while [ "$_asl_try" -lt 5 ]; do
-        _asl_try=$((_asl_try + 1))
-        if ln -s "$_asl_val" "$SUP_LOCK" 2>/dev/null; then
-            SUP_LOCK_OWNED=1
-            SUP_LOCK_VAL="$_asl_val"
-            return 0
-        fi
-        if [ ! -L "$SUP_LOCK" ]; then
-            if [ -e "$SUP_LOCK" ]; then
-                echo "psiphon-supervisor: unexpected non-symlink lock $SUP_LOCK" >&2
-                return 1
-            fi
-            continue
-        fi
+    _asl_val="$$|$_asl_self|$INSTANCE"
+    if ! sup_lock_gate_enter 10; then
+        echo "psiphon-supervisor: cannot enter lock gate $SUP_LOCK_GATE" >&2
+        return 1
+    fi
+    if [ -L "$SUP_LOCK" ]; then
         _asl_cur="$(readlink "$SUP_LOCK" 2>/dev/null || true)"
-        _asl_pid=${_asl_cur%%:*}
-        _asl_tok=${_asl_cur#*:}
-        [ "$_asl_tok" = "$_asl_cur" ] && _asl_tok=""
+        _asl_pid=${_asl_cur%%|*}
+        _asl_inst=""
+        if [ "$_asl_pid" != "$_asl_cur" ]; then
+            _asl_rest=${_asl_cur#*|}
+            _asl_tok=${_asl_rest%%|*}
+            _asl_inst=${_asl_rest#*|}
+            [ "$_asl_inst" = "$_asl_rest" ] && _asl_inst=""
+        else
+            _asl_pid=${_asl_cur%%:*}
+            _asl_tok=${_asl_cur#*:}
+            [ "$_asl_tok" = "$_asl_cur" ] && _asl_tok=""
+        fi
         case "$_asl_pid" in
             ''|*[!0-9]*) ;;
             *)
@@ -844,29 +931,95 @@ acquire_supervisor_lock() {
                     else
                         _asl_ok=1
                     fi
+                    if [ "$_asl_ok" = 1 ] && [ -n "$_asl_inst" ] && [ "$_asl_inst" != "$INSTANCE" ]; then
+                        _asl_ok=0
+                    fi
                     if [ "$_asl_ok" = 1 ] && cmd_matches_name "$_asl_pid" "psiphon-supervisor"; then
+                        sup_lock_gate_leave
                         echo "psiphon-supervisor: already running (PID $_asl_pid)" >&2
                         return 2
                     fi
                 fi
                 ;;
         esac
-        if sup_lock_gate_enter; then
-            if [ -L "$SUP_LOCK" ] && [ "$(readlink "$SUP_LOCK" 2>/dev/null || true)" = "$_asl_cur" ]; then
-                rm -f "$SUP_LOCK" 2>/dev/null || true
-            fi
+        rm -f "$SUP_LOCK" 2>/dev/null || {
             sup_lock_gate_leave
-        else
+            echo "psiphon-supervisor: cannot remove stale lock $SUP_LOCK" >&2
             return 1
-        fi
-    done
+        }
+    elif [ -e "$SUP_LOCK" ]; then
+        sup_lock_gate_leave
+        echo "psiphon-supervisor: unexpected non-symlink lock $SUP_LOCK" >&2
+        return 1
+    fi
+    if ln -s "$_asl_val" "$SUP_LOCK" 2>/dev/null; then
+        SUP_LOCK_OWNED=1
+        SUP_LOCK_VAL="$_asl_val"
+        sup_lock_gate_leave
+        return 0
+    fi
+    sup_lock_gate_leave
     echo "psiphon-supervisor: cannot acquire lock $SUP_LOCK" >&2
     return 1
 }
 
+reap_orphan_client() {
+    if ! pid_record_read "$CLIENT_PID_FILE"; then
+        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+        return 0
+    fi
+    _roc_pid=$REC_PID
+    _roc_name=""
+    if cmd_matches_name "$_roc_pid" "psiphon-tunnel-core"; then
+        _roc_name="psiphon-tunnel-core"
+    elif cmd_matches_name "$_roc_pid" "psiphon-run"; then
+        _roc_name="psiphon-run"
+    else
+        rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+        return 0
+    fi
+    _roc_init="$(proc_identity "$_roc_pid" 2>/dev/null || true)"
+    [ -n "$_roc_init" ] || return 1
+    log_msg "found surviving orphan client pid=$_roc_pid ($INSTANCE); stopping before restart"
+    for _roc_sig in TERM KILL; do
+        pid_alive "$_roc_pid" || break
+        _roc_cur="$(proc_identity "$_roc_pid" 2>/dev/null || true)"
+        if [ "$_roc_cur" != "$_roc_init" ] || ! cmd_matches_name "$_roc_pid" "$_roc_name"; then
+            pid_alive "$_roc_pid" || break
+            log_msg "orphan client pid=$_roc_pid identity changed; refusing SIG$_roc_sig"
+            return 1
+        fi
+        kill "-$_roc_sig" "$_roc_pid" 2>/dev/null || true
+        _roc_limit=$TERM_TIMEOUT
+        [ "$_roc_sig" = "KILL" ] && _roc_limit=3
+        _roc_deadline=$(( $(mono_now) + _roc_limit ))
+        while pid_alive "$_roc_pid" && [ "$(mono_now)" -lt "$_roc_deadline" ]; do
+            sleep 1 &
+            SLEEP_PID=$!
+            wait "$SLEEP_PID" 2>/dev/null || true
+            if [ -n "$SLEEP_PID" ]; then
+                kill "$SLEEP_PID" 2>/dev/null || true
+                wait "$SLEEP_PID" 2>/dev/null || true
+            fi
+            SLEEP_PID=""
+        done
+    done
+    if pid_alive "$_roc_pid" && [ "$(proc_identity "$_roc_pid" 2>/dev/null || true)" = "$_roc_init" ]; then
+        log_msg "orphan client pid=$_roc_pid did not exit after SIGKILL; aborting startup"
+        return 1
+    fi
+    rm -f "$CLIENT_PID_FILE" "$CLIENT_PID_FILE.start" 2>/dev/null || true
+    return 0
+}
+
+early_lock_cleanup() {
+    release_supervisor_lock
+    rotate_lock_release 2>/dev/null || true
+}
+
 cleanup() {
     _cl_rc=${1:-0}
-    trap '' HUP INT TERM USR1 USR2
+    trap '' 0 HUP INT TERM USR1 USR2
     if [ -n "$TIMER_PID" ]; then
         kill "$TIMER_PID" 2>/dev/null || true
         wait "$TIMER_PID" 2>/dev/null || true
@@ -892,7 +1045,11 @@ cleanup() {
     if read_pid "$SUP_PID_FILE"; then
         _cl_self=$_rp
         if [ "$_cl_self" = "$$" ]; then
-            rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
+            _cl_stok="$(read_token_file "$SUP_PID_FILE.start" 2>/dev/null || true)"
+            _cl_sid="$(proc_identity "$$" 2>/dev/null || true)"
+            if [ -z "$_cl_stok" ] || [ "$_cl_stok" = "$_cl_sid" ]; then
+                rm -f "$SUP_PID_FILE" "$SUP_PID_FILE.start"
+            fi
         fi
     fi
     release_supervisor_lock
@@ -907,6 +1064,13 @@ mkdir -p "$RUN_DIR" "$LOG_DIR" || {
     exit 1
 }
 chmod 700 "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
+
+# Install early cleanup traps before lock acquisition so an early TERM/INT
+# never leaks SUP_LOCK or bakery gate claims.
+trap 'early_lock_cleanup' 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap '' HUP
 
 # Atomic per-instance ownership lock (protects direct invocation outside init).
 _asl_rc=0
@@ -947,6 +1111,12 @@ if ! write_pid_record "$SUP_PID_FILE" "$$"; then
     echo "psiphon-supervisor: cannot write $SUP_PID_FILE" >&2
     release_supervisor_lock
     exit 1
+fi
+
+# If a prior supervisor for THIS instance crashed (SIGKILL), stop its tracked
+# orphan client cleanly before spawning a fresh client (never touch other instances).
+if ! reap_orphan_client; then
+    cleanup 1
 fi
 
 load_log_settings

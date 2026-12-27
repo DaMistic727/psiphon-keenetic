@@ -1017,19 +1017,31 @@ pid_belongs_to_instance() {
         return 1
     fi
 
-    # 3. Fallback without /proc/<pid>/environ (e.g. macOS): never blindly kill
-    # another instance's one-shot psiphon-watchdog during single-instance ops.
-    if cmd_matches_name "$_pbi_pid" "psiphon-watchdog"; then
-        if [ -L "$RUN_DIR/watchdog.check.lock" ]; then
-            _pbi_wl="$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
-            [ "${_pbi_wl%%|*}" = "$_pbi_pid" ] && return 0
-        elif [ -d "$RUN_DIR/watchdog.check.lock" ] && read_pid "$RUN_DIR/watchdog.check.lock/pid"; then
-            [ "$_rp" = "$_pbi_pid" ] && return 0
-        fi
-        if [ "$INIT_ALL_INSTANCES" != "1" ]; then
-            if [ "$INSTANCE" != "default" ] || [ -d "$PREFIX/etc/psiphon/instances" ]; then
-                return 1
-            fi
+    # 3. Fallback without /proc/<pid>/environ (e.g. macOS): match explicit
+    # per-instance lock/PID records first, and never blindly kill an
+    # unidentifiable project process during single-instance operations when
+    # named instances exist.
+    if [ -L "$RUN_DIR/watchdog.check.lock" ]; then
+        _pbi_wl="$(readlink "$RUN_DIR/watchdog.check.lock" 2>/dev/null || true)"
+        [ "${_pbi_wl%%|*}" = "$_pbi_pid" ] && return 0
+    elif [ -d "$RUN_DIR/watchdog.check.lock" ] && read_pid "$RUN_DIR/watchdog.check.lock/pid"; then
+        [ "$_rp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ -L "$RUN_DIR/supervisor.lock" ]; then
+        _pbi_sl="$(readlink "$RUN_DIR/supervisor.lock" 2>/dev/null || true)"
+        _pbi_sp=${_pbi_sl%%|*}
+        _pbi_sp=${_pbi_sp%%:*}
+        [ "$_pbi_sp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ -L "$RUN_DIR/watchdog.lock.arbiter" ]; then
+        _pbi_wa="$(readlink "$RUN_DIR/watchdog.lock.arbiter" 2>/dev/null || true)"
+        _pbi_wp=${_pbi_wa%%|*}
+        _pbi_wp=${_pbi_wp%%:*}
+        [ "$_pbi_wp" = "$_pbi_pid" ] && return 0
+    fi
+    if [ "$INIT_ALL_INSTANCES" != "1" ]; then
+        if [ "$INSTANCE" != "default" ] || [ -d "$PREFIX/etc/psiphon/instances" ]; then
+            return 1
         fi
     fi
 

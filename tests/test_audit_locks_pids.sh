@@ -380,6 +380,16 @@ wait_for_file "$_a75b_root/tmp/psiphon/run/client.pid" 50 || true
 wait_for_file "$_a75b_root/tmp/psiphon/instances/ai/run/client.pid" 50 || true
 _def_cli_old=$(cat "$_a75b_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
 _ai_cli=$(cat "$_a75b_root/tmp/psiphon/instances/ai/run/client.pid" 2>/dev/null || true)
+_a75b_w=0
+while [ "$_a75b_w" -lt 50 ]; do
+    if [ -n "$_def_cli_old" ] && [ -n "$_ai_cli" ] && \
+       grep -q "^default $_def_cli_old\$" "$A75B_LOG" 2>/dev/null && \
+       grep -q "^ai $_ai_cli\$" "$A75B_LOG" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _a75b_w=$((_a75b_w + 1))
+done
 assert_ne "A-75 (targeted) prep: default client running" "" "$_def_cli_old"
 assert_ne "A-75 (targeted) prep: ai client running" "" "$_ai_cli"
 
@@ -493,6 +503,16 @@ wait_for_file "$_pr1_root/tmp/psiphon/instances/ai/run/client.pid" 50 || true
 _pr1_def_cli=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
 _pr1_def_tok=$(cat "$_pr1_root/tmp/psiphon/run/client.pid.start" 2>/dev/null || true)
 _pr1_ai_cli=$(cat "$_pr1_root/tmp/psiphon/instances/ai/run/client.pid" 2>/dev/null || true)
+_pr1_w=0
+while [ "$_pr1_w" -lt 50 ]; do
+    if [ -n "$_pr1_def_cli" ] && [ -n "$_pr1_ai_cli" ] && \
+       grep -q "^default $_pr1_def_cli " "$PR1_LOG" 2>/dev/null && \
+       grep -q "^ai $_pr1_ai_cli " "$PR1_LOG" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _pr1_w=$((_pr1_w + 1))
+done
 assert_ne "PR16-1 prep: default client PID recorded" "" "$_pr1_def_cli"
 assert_ne "PR16-1 prep: default client start token recorded" "" "$_pr1_def_tok"
 assert_ne "PR16-1 prep: ai client PID recorded" "" "$_pr1_ai_cli"
@@ -614,7 +634,9 @@ _pr1_w=0
 _pr1_def_cli3=""
 while [ "$_pr1_w" -lt 50 ]; do
     _pr1_def_cli3=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
-    if [ -n "$_pr1_def_cli3" ] && [ "$_pr1_def_cli3" != "$_pr1_def_cli" ] && test_pid_alive "$_pr1_def_cli3"; then
+    if [ -n "$_pr1_def_cli3" ] && [ "$_pr1_def_cli3" != "$_pr1_def_cli" ] && \
+       test_pid_alive "$_pr1_def_cli3" && \
+       grep -q "^default $_pr1_def_cli3 " "$PR1_LOG" 2>/dev/null; then
         break
     fi
     sleep 0.1 2>/dev/null || sleep 1
@@ -650,6 +672,14 @@ if [ -d /proc ]; then
     _pr1_usup=$!
     wait_for_file "$_pr1_root/tmp/psiphon/run/client.pid" 50 || true
     _pr1_ucli=$(cat "$_pr1_root/tmp/psiphon/run/client.pid" 2>/dev/null || true)
+    _pr1_w=0
+    while [ "$_pr1_w" -lt 50 ]; do
+        if [ -n "$_pr1_ucli" ] && grep -q "^default $_pr1_ucli " "$PR1_LOG" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        _pr1_w=$((_pr1_w + 1))
+    done
     kill -KILL "$_pr1_usup" 2>/dev/null || true
     wait "$_pr1_usup" 2>/dev/null || true
     rm -f "$_pr1_root/tmp/psiphon/run/client.pid" "$_pr1_root/tmp/psiphon/run/client.pid.start"

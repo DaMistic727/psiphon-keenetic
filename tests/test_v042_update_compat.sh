@@ -451,8 +451,19 @@ done
 
 # When the CI minimal job requires real stock BusyBox od, assert that.
 if [ "${PSIPHON_REQUIRE_BUSYBOX_OD:-0}" = "1" ]; then
+    # Keenetic uses the default BusyBox od build (no ENABLE_DESKTOP): options
+    # -A/-t/-j/-N are unavailable and the original v0.4.1 `od -An` failed.
+    # Some distro BusyBox builds (e.g. Alpine) enable desktop options; either
+    # way `od -b` must work and our wrapper always enforces the default build.
+    _bb_od_oct=$(printf '\005\000' | "$P3_REAL_OD" -b 2>/dev/null | awk 'NF > 1 {
+        for (i = 2; i <= NF; i++) {
+            if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i
+        }
+    }')
+    assert_eq "PSIPHON_REQUIRE_BUSYBOX_OD: real BusyBox od -b parses SOCKS5 reply" \
+        "005000" "$_bb_od_oct"
     if "$P3_REAL_OD" -An -tx1 </dev/null >/dev/null 2>&1; then
-        fail "PSIPHON_REQUIRE_BUSYBOX_OD: stock BusyBox od unexpectedly accepts GNU -An"
+        pass "PSIPHON_REQUIRE_BUSYBOX_OD: distro BusyBox has desktop od; wrapper still enforces default Keenetic build"
     else
         pass "PSIPHON_REQUIRE_BUSYBOX_OD: reproduced original GNU od -An rejection on stock BusyBox"
     fi

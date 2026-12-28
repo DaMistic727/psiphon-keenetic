@@ -659,6 +659,20 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
 - **Признаки неисправности:** непрерывный рост `rss`/`fds`, накопление `z`, рост `log_kb` выше лимитов, регулярная смена inode `psiphon.config`.
 - **Восстановление:** остановить сборщик `kill <soak_collector_pid>` и удалить `/tmp/t25-soak.log`, `/tmp/t25-cfg-start.txt`.
 
+### T-26 · Обновление v0.4.0/v0.4.1 → v0.4.2 и экспериментальная DPI-защита (`v0.4.2`)
+- **Локально проверено:** `tests/test_v042_update_compat.sh` (BusyBox `od`/`-b`, SOCKS5 handshake, `v0.4.0`/`v0.4.1 → v0.4.2`, legacy/stuck transactions, corrupt archive, interrupted download, rollback, MIPS endian), `tests/test_v042_dpi.sh` (config/CLI/TUI/status/doctor/installer flag), Alpine BusyBox jobs.
+- **На роутере проверить:**
+  1. Штатное обновление `psiphon update --version 0.4.2` (или `psiphon update`); убедиться, что нет `od: invalid option -- 'A'`, транзакция завершена, `settings.conf`/data/`AUTOSTART_ENABLED` сохранены, сервис работает.
+  2. При необходимости — bootstrap из `docs/dpi-protection.md` (проверенный `install.sh --update --version 0.4.2`).
+  3. Включить `psiphon config set DPI_PROTECTION experimental`, `psiphon restart`, зафиксировать `psiphon status --json` и 3–5 циклов `psiphon restart; time psiphon wait --timeout 180`.
+  4. Сравнить с `default` по `protocol.transport`, `establish_sec`, `dial_attempts`, `dial_failures`, `fragmentor_events`, `last_connect_error`; проверить реальный трафик через SOCKS5.
+  5. Вернуть `DPI_PROTECTION=default`, перезапустить, убедиться, что экспериментальные поля исчезли из `psiphon.config`, а поведение вернулось к штатному.
+- **Предварительные условия:** для сценария обновления — сохранённый бэкап/известная версия v0.4.0 или v0.4.1; для DPI — живая сеть провайдера с предполагаемой фильтрацией.
+- **Ожидаемый результат:** обновление/восстановление завершается без ошибок BusyBox `od`; переключение режима требует перезапуска и отражается в `status`/`doctor`; в экспериментальном режиме видны счётчики/протокол/время установления, но нет сырых сообщений, IP и токенов.
+- **Критерии успешности:** `v0.4.0 → v0.4.2` и `v0.4.1 → v0.4.2` без ручного вмешательства; `DPI_PROTECTION=default` возвращает штатный конфиг; `DPI_PROTECTION=experimental` не ломает подключение (или фиксирует объективные ошибки/ухудшение без ложного вывода «DPI побеждён»).
+- **Признаки неисправности:** повторный `od: invalid option`, застрявший `.transaction`, потеря настроек/data, бесконечный повтор обновления, отсутствие переключения после `restart`, утечка сырых логов/IP в `status`.
+- **Ограничение:** режим экспериментальный; улучшенная фрагментация не гарантирует обход ТСПУ/DPI и не помогает при блокировке по IP. Подробная таблица параметров и процедура — в [docs/dpi-protection.md](dpi-protection.md).
+
 ---
 
 ## Шаблон протокола фиксации результата (для каждого `T-xx`)

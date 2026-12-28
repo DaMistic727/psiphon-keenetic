@@ -69,20 +69,25 @@ case "$TOOL" in
         exit 0
         ;;
     od)
+        log_call "args=$*"
+        # Emulate stock BusyBox 1.38 od, which has no GNU-only -A/-t/-j/-N.
         case " $* " in
-            *" -j5 "*) ;;
-            *)
-                _od_real=${P3_REAL_OD:-/usr/bin/od}
-                exec "$_od_real" "$@"
+            *" -A"*|*" -t"*|*" -j"*|*" -N"*)
+                echo "od: invalid option -- 'A'" >&2
+                exit 1
                 ;;
         esac
-        log_call "args=$*"
         if [ "$(conf_get od_fail 0)" = "1" ]; then
             exit 1
         fi
-        conf_get od_byte 1
-        printf '\n'
-        exit 0
+        if [ -n "$CONF" ] && [ -r "$CONF/od_byte" ]; then
+            _od_byte=$(conf_get od_byte 1)
+            _od_oct=$(printf '%03o' "$_od_byte" 2>/dev/null || printf '001')
+            printf '0000000 %s\n' "$_od_oct"
+            exit 0
+        fi
+        _od_real=${P3_REAL_OD:-/usr/bin/od}
+        exec "$_od_real" "$@"
         ;;
     df)
         log_call "args=$*"

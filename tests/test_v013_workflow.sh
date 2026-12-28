@@ -66,6 +66,10 @@ assert_file_contains "BusyBox tar CI job verifies BusyBox tar help" "$WF" \
     "tar is not BusyBox tar"
 assert_file_contains "BusyBox tar CI job runs regression test" "$WF" \
     "ash tests/test_v021_busybox.sh"
+assert_file_contains "BusyBox CI job requires stock BusyBox od" "$WF" \
+    "-e PSIPHON_REQUIRE_BUSYBOX_OD=1"
+assert_file_contains "BusyBox CI job runs update compatibility test" "$WF" \
+    "ash tests/test_v042_update_compat.sh"
 assert_file_contains "BusyBox tar CI job checks installer suites" "$WF" \
     "ash tests/test_p3_install.sh"
 assert_file_contains "release job reads versioned release notes" "$WF" \
@@ -151,7 +155,7 @@ done
 assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
 
 printf '\n--- version, docs, security and issue templates ---\n'
-assert_eq "VERSION is 0.4.1" "0.4.1" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+assert_eq "VERSION is 0.4.2" "0.4.2" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
 for _rel in \
     CHANGELOG.md \
     SECURITY.md \
@@ -178,6 +182,10 @@ assert_file_contains "CHANGELOG records 0.2.2" "$REPO_DIR/CHANGELOG.md" "## 0.2.
 assert_file_contains "CHANGELOG records 0.3.0" "$REPO_DIR/CHANGELOG.md" "## 0.3.0"
 assert_file_contains "CHANGELOG records 0.4.0" "$REPO_DIR/CHANGELOG.md" "## 0.4.0"
 assert_file_contains "CHANGELOG records 0.4.1" "$REPO_DIR/CHANGELOG.md" "## 0.4.1"
+assert_file_contains "CHANGELOG records 0.4.2" "$REPO_DIR/CHANGELOG.md" "## 0.4.2"
+RELEASE_NOTES_V042="$REPO_DIR/.github/release-notes/v0.4.2.md"
+assert_file_exists "v0.4.2 release notes present" "$RELEASE_NOTES_V042"
+assert_file_contains "v0.4.2 release notes describe DPI protection" "$RELEASE_NOTES_V042" "DPI_PROTECTION"
 RELEASE_NOTES_V041="$REPO_DIR/.github/release-notes/v0.4.1.md"
 assert_file_exists "v0.4.1 release notes present" "$RELEASE_NOTES_V041"
 assert_file_contains "v0.4.1 release notes title" "$RELEASE_NOTES_V041" \

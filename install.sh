@@ -1411,6 +1411,9 @@ ui_t_en() {
         cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Pool auto fallback" ;;
         cfg_PROTOCOL_POLICY) UI_MSG="Protocol policy" ;;
         cfg_DISABLE_TACTICS) UI_MSG="Disable tactics" ;;
+        cfg_DPI_PROTECTION) UI_MSG="DPI protection" ;;
+        dpi_default) UI_MSG="Default" ;;
+        dpi_experimental) UI_MSG="Experimental" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Fail threshold" ;;
         cfg_TURBO_MODE) UI_MSG="Turbo mode" ;;
         cfg_BULK_TEST_MB) UI_MSG="Bulk test size" ;;
@@ -1795,6 +1798,9 @@ ui_t_ru() {
         cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Fallback на auto" ;;
         cfg_PROTOCOL_POLICY) UI_MSG="Политика протоколов" ;;
         cfg_DISABLE_TACTICS) UI_MSG="Отключить тактики" ;;
+        cfg_DPI_PROTECTION) UI_MSG="DPI-защита" ;;
+        dpi_default) UI_MSG="По умолчанию" ;;
+        dpi_experimental) UI_MSG="Экспериментально" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Порог ошибок" ;;
         cfg_TURBO_MODE) UI_MSG="Turbo-режим" ;;
         cfg_BULK_TEST_MB) UI_MSG="Объём speed-теста" ;;
@@ -3305,6 +3311,8 @@ SEEK_GL_RU_FLAG="0"
 HAVE_SEEK_GL_RU=0
 PROTOCOL_POLICY_FLAG=""
 HAVE_PROTOCOL_POLICY=0
+DPI_PROTECTION_FLAG=""
+HAVE_DPI_PROTECTION=0
 SOCKS_FLAG="10810"
 HAVE_SOCKS=0
 HTTP_FLAG=""
@@ -3343,6 +3351,7 @@ usage: install.sh [options]
   --turbo                   enable Turbo Mode (TURBO_MODE=1, BULK_TEST_MB=1)
   --seek-gl-ru              enable YouTube GL=RU seeking (SEEK_GL_RU=1, removes RU from DENY_REGIONS)
   --protocol-policy POLICY  protocol policy (dpi-auto|no-inproxy|direct-tcp)
+  --dpi-protection MODE    DPI protection mode (default|experimental)
   --socks-port N            loopback SOCKS5 port (default 10810)
   --http-port N             enable loopback HTTP proxy on port N
   --no-watchdog             disable the watchdog (WATCHDOG_ENABLED=0)
@@ -3479,6 +3488,16 @@ while [ "$#" -gt 0 ]; do
             HAVE_PROTOCOL_POLICY=1
             shift 2
             ;;
+        --dpi-protection)
+            [ "$#" -ge 2 ] || usage_error "option --dpi-protection requires an argument"
+            case "$2" in
+                default|experimental) ;;
+                *) usage_error "invalid DPI protection mode: $2 (expected default or experimental)" ;;
+            esac
+            DPI_PROTECTION_FLAG="$2"
+            HAVE_DPI_PROTECTION=1
+            shift 2
+            ;;
         --socks-port)
             [ "$#" -ge 2 ] || usage_error "option --socks-port requires an argument"
             valid_port "$2" || usage_error "invalid SOCKS port: $2 (expected 1..65535 without leading zeros)"
@@ -3536,8 +3555,8 @@ fi
 if [ "$UPDATE" = 1 ]; then
     if [ "$HAVE_REGION" = 1 ] || [ "$HAVE_SOCKS" = 1 ] || [ "$HAVE_HTTP" = 1 ] || \
        [ "$HAVE_WATCHDOG" = 1 ] || [ "$HAVE_PROFILE" = 1 ] || [ "$HAVE_TURBO" = 1 ] || \
-       [ "$HAVE_SEEK_GL_RU" = 1 ] || [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
-        usage_error "--update cannot be combined with --region/--profile/--turbo/--seek-gl-ru/--protocol-policy/--socks-port/--http-port/--no-watchdog"
+       [ "$HAVE_SEEK_GL_RU" = 1 ] || [ "$HAVE_PROTOCOL_POLICY" = 1 ] || [ "$HAVE_DPI_PROTECTION" = 1 ]; then
+        usage_error "--update cannot be combined with --region/--profile/--turbo/--seek-gl-ru/--protocol-policy/--dpi-protection/--socks-port/--http-port/--no-watchdog"
     fi
 fi
 
@@ -3755,9 +3774,26 @@ if [ -z "$ARCH" ]; then
             elif [ -n "$OPKG_BIN" ]; then
                 _opkg_file="$OPKG_BIN"
             fi
-            if [ -n "$_opkg_file" ]; then
-                _endian="$(od -An -tu1 -j5 -N1 "$_opkg_file" 2>/dev/null | tr -d ' \t\r\n')"
-                _endian="$(printf '%s' "$_endian" | sed 's/^0*//')"
+            if [ -n "$_opkg_file" ] && [ -r "$_opkg_file" ] && \
+               command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+                # BusyBox od (default build) supports only legacy formats such
+                # as -b; GNU-only -A/-t/-j/-N are not available on Keenetic.
+                _endian_oct="$(dd if="$_opkg_file" bs=1 skip=5 count=1 2>/dev/null | \
+                    od -b 2>/dev/null | awk 'NF > 1 {
+                        for (i = 2; i <= NF; i++) {
+                            if ($i ~ /^[0-7][0-7][0-7]$/) { print $i; exit }
+                        }
+                    }')"
+                case "$_endian_oct" in
+                    ''|*[!0-7]*) _endian="" ;;
+                    *)
+                        _endian="$(awk -v o="$_endian_oct" 'BEGIN {
+                            n = 0
+                            for (i = 1; i <= length(o); i++) n = n * 8 + substr(o, i, 1)
+                            print n
+                        }')"
+                        ;;
+                esac
                 case "$_endian" in
                     1) ARCH="mipsel" ;;
                     2) ARCH="mips" ;;
@@ -4658,14 +4694,21 @@ socks5_greeting_ok() {
         fi
     fi
     if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
-        _sgo_hex=""
-        if command -v timeout >/dev/null 2>&1; then
-            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
-        else
-            _sgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        _sgo_od_ok="$(printf '\005' | od -b 2>/dev/null | awk 'NF > 1 {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^[0-7][0-7][0-7]$/) { print $i; exit }
+            }
+        }')"
+        if [ "$_sgo_od_ok" = "005" ]; then
+            _sgo_oct=""
+            if command -v timeout >/dev/null 2>&1; then
+                _sgo_oct="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
+            else
+                _sgo_oct="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_sgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
+            fi
+            [ "$_sgo_oct" = "005000" ]
+            return $?
         fi
-        [ "$_sgo_hex" = "0500" ]
-        return $?
     fi
     if [ "$_sgo_inst" = "default" ]; then
         _sgo_log="$TMPBASE/psiphon/log/client.log"
@@ -5169,6 +5212,9 @@ if [ "$HAS_EXISTING_SETTINGS" = 0 ] && [ "$UPDATE" = 0 ]; then
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
     fi
+    if [ "$HAVE_DPI_PROTECTION" = 1 ]; then
+        set_setting DPI_PROTECTION "\"$DPI_PROTECTION_FLAG\"" || _activate_failed "cannot write DPI_PROTECTION"
+    fi
     set_setting SOCKS_PORT "$RES_SOCKS" || _activate_failed "cannot write SOCKS_PORT"
     set_setting HTTP_ENABLED "$RES_HTTP_ENABLED" || _activate_failed "cannot write HTTP_ENABLED"
     set_setting HTTP_PORT "$RES_HTTP_PORT" || _activate_failed "cannot write HTTP_PORT"
@@ -5195,6 +5241,9 @@ elif [ "$HAS_EXISTING_SETTINGS" = 1 ] && [ "$UPDATE" != 1 ]; then
     fi
     if [ "$HAVE_PROTOCOL_POLICY" = 1 ]; then
         set_setting PROTOCOL_POLICY "\"$PROTOCOL_POLICY_FLAG\"" || _activate_failed "cannot write PROTOCOL_POLICY"
+    fi
+    if [ "$HAVE_DPI_PROTECTION" = 1 ]; then
+        set_setting DPI_PROTECTION "\"$DPI_PROTECTION_FLAG\"" || _activate_failed "cannot write DPI_PROTECTION"
     fi
     if [ "$HAVE_SOCKS" = 1 ]; then
         set_setting SOCKS_PORT "$SOCKS_FLAG" || _activate_failed "cannot write SOCKS_PORT"

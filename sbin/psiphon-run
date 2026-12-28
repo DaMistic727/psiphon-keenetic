@@ -125,6 +125,7 @@ load_settings() {
             DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
             PROTOCOL_POLICY) PROTOCOL_POLICY="$_ls_val" ;;
             DISABLE_TACTICS) DISABLE_TACTICS="$_ls_val" ;;
+            DPI_PROTECTION) DPI_PROTECTION="$_ls_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
@@ -144,6 +145,7 @@ DENY_REGIONS="RU BY IR SY CU KP CN VE"
 DEVICE_REGION=""
 PROTOCOL_POLICY="dpi-auto"
 DISABLE_TACTICS="0"
+DPI_PROTECTION="default"
 SOCKS_PORT="10810"
 HTTP_ENABLED="0"
 HTTP_PORT="8080"
@@ -158,6 +160,7 @@ valid_region "$DEVICE_REGION" || die "DEVICE_REGION must be empty or two upperca
 case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) die "REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
 case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) die "PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
 case "$DISABLE_TACTICS" in 0|1) ;; *) die "DISABLE_TACTICS must be 0 or 1" ;; esac
+case "$DPI_PROTECTION" in default|experimental) ;; *) die "DPI_PROTECTION must be default or experimental" ;; esac
 
 region_in_list() {
     _ril_c=$1
@@ -237,6 +240,19 @@ case "$PROTOCOL_POLICY" in
         EFF_LIMIT_PROTOCOLS='["SSH","OSSH","TLS-OSSH","SHADOWSOCKS-OSSH","FRONTED-MEEK-OSSH","FRONTED-MEEK-HTTP-OSSH","UNFRONTED-MEEK-OSSH","UNFRONTED-MEEK-HTTPS-OSSH","UNFRONTED-MEEK-SESSION-TICKET-OSSH"]'
         ;;
 esac
+
+# Canonical experimental DPI-protection profile for Psiphon Tunnel Core
+# v2.0.44. All values are fixed, validated by the core, and documented in
+# docs/dpi-protection.md. Only initial handshake bytes are fragmented; default
+# mode leaves every field unset (nil) so upstream behavior is unchanged.
+# Server tactics are applied after config values by Config.SetParameters, so
+# tactics may still override individual parameters.
+EFF_DPI_FIELDS=""
+case "$DPI_PROTECTION" in
+    experimental)
+        EFF_DPI_FIELDS='"FragmentorProbability": 1.0, "FragmentorMinTotalBytes": 1024, "FragmentorMaxTotalBytes": 2048, "FragmentorMinWriteBytes": 64, "FragmentorMaxWriteBytes": 192, "FragmentorMinDelayMicroseconds": 1000, "FragmentorMaxDelayMicroseconds": 5000, "TLSFragmentClientHelloProbability": 1.0, "TLSTunnelTrafficShapingProbability": 1.0, "TLSTunnelMinTLSPadding": 128, "TLSTunnelMaxTLSPadding": 512, "MeekTrafficShapingProbability": 1.0, "MeekMinTLSPadding": 128, "MeekMaxTLSPadding": 512, "ObfuscatedSSHMinPadding": 512, "ObfuscatedSSHMaxPadding": 8192, "EmitDiagnosticNotices": true,'
+        ;;
+esac
 valid_uint "$SOCKS_PORT" 1 65535 || die "SOCKS_PORT must be an integer in 1..65535"
 valid_uint "$HTTP_PORT" 1 65535 || die "HTTP_PORT must be an integer in 1..65535"
 case "$HTTP_ENABLED" in
@@ -304,6 +320,7 @@ PSIPHON_CHANNEL_WINDOW="$SSH_CHANNEL_WINDOW" \
 PSIPHON_TUNNEL_POOL_SIZE="$TUNNEL_POOL_SIZE" \
 PSIPHON_DISABLE_TACTICS="$EFF_DISABLE_TACTICS" \
 PSIPHON_LIMIT_PROTOCOLS="$EFF_LIMIT_PROTOCOLS" \
+PSIPHON_DPI_FIELDS="$EFF_DPI_FIELDS" \
 awk '
     function rep(s, token, val,    i, out) {
         out = ""
@@ -328,6 +345,9 @@ awk '
         if (index(line, "\"DisableTactics\":") > 0) {
             if (ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] != "") {
                 print "  \"LimitTunnelProtocols\": " ENVIRON["PSIPHON_LIMIT_PROTOCOLS"] ","
+            }
+            if (ENVIRON["PSIPHON_DPI_FIELDS"] != "") {
+                print "  " ENVIRON["PSIPHON_DPI_FIELDS"]
             }
             sub(/"DisableTactics":[[:space:]]*(true|false|@DISABLE_TACTICS@)/, "\"DisableTactics\": " ENVIRON["PSIPHON_DISABLE_TACTICS"], line)
         }

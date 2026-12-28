@@ -194,7 +194,8 @@ p3_run_install --version 0.4.0
 PATH=$_saved_path
 export PATH
 assert_rc "A-73 case3: non-executable opkg works as MIPS ELF sample" 0 "$WD_RC"
-assert_file_contains "A-73 case3: od inspected PREFIX/bin/opkg" "$P3_MOCKCONF/od.log" "$P3_PREFIX/bin/opkg"
+assert_file_contains "A-73 case3: od used BusyBox -b format for PREFIX/bin/opkg" "$P3_MOCKCONF/od.log" "args=-b"
+assert_file_not_contains "A-73 case3: od did not use GNU-only flags" "$P3_MOCKCONF/od.log" "-A"
 p3_stop_service
 
 # Case 4: executable opkg fails update/install -> stderr error is surfaced (not swallowed)

@@ -1416,6 +1416,9 @@ ui_t_en() {
         cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Pool auto fallback" ;;
         cfg_PROTOCOL_POLICY) UI_MSG="Protocol policy" ;;
         cfg_DISABLE_TACTICS) UI_MSG="Disable tactics" ;;
+        cfg_DPI_PROTECTION) UI_MSG="DPI protection" ;;
+        dpi_default) UI_MSG="Default" ;;
+        dpi_experimental) UI_MSG="Experimental" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Fail threshold" ;;
         cfg_TURBO_MODE) UI_MSG="Turbo mode" ;;
         cfg_BULK_TEST_MB) UI_MSG="Bulk test size" ;;
@@ -1800,6 +1803,9 @@ ui_t_ru() {
         cfg_REGION_POOL_FALLBACK_AUTO) UI_MSG="Fallback на auto" ;;
         cfg_PROTOCOL_POLICY) UI_MSG="Политика протоколов" ;;
         cfg_DISABLE_TACTICS) UI_MSG="Отключить тактики" ;;
+        cfg_DPI_PROTECTION) UI_MSG="DPI-защита" ;;
+        dpi_default) UI_MSG="По умолчанию" ;;
+        dpi_experimental) UI_MSG="Экспериментально" ;;
         cfg_FAIL_THRESHOLD) UI_MSG="Порог ошибок" ;;
         cfg_TURBO_MODE) UI_MSG="Turbo-режим" ;;
         cfg_BULK_TEST_MB) UI_MSG="Объём speed-теста" ;;

@@ -116,8 +116,8 @@ p3_conf_set opkg_arch_output "arch x86_64 10"
 p3_conf_set uname_m mips
 p3_conf_set od_byte 1
 assert_arch_installed "uname mips + od byte 1 -> mipsel" mipsel
-assert_file_contains "mips ambiguity called od with -j5" "$P3_MOCKCONF/od.log" "-j5"
-assert_file_contains "mips ambiguity called od with -N1" "$P3_MOCKCONF/od.log" "-N1"
+assert_file_contains "mips ambiguity called od with BusyBox -b format" "$P3_MOCKCONF/od.log" "args=-b"
+assert_file_not_contains "mips ambiguity avoided GNU-only od flags" "$P3_MOCKCONF/od.log" "-A"
 
 # Ambiguous uname mips with od ELF endianness byte 2 -> mips.
 prepare_arch_root
@@ -125,7 +125,7 @@ p3_conf_set opkg_arch_output "arch x86_64 10"
 p3_conf_set uname_m mips
 p3_conf_set od_byte 2
 assert_arch_installed "uname mips + od byte 2 -> mips" mips
-assert_file_contains "mips big-endian detection called od" "$P3_MOCKCONF/od.log" "-j5"
+assert_file_contains "mips big-endian detection called od with BusyBox -b" "$P3_MOCKCONF/od.log" "args=-b"
 
 # ---------------------------------------------------------------------------
 # 3. Unsupported architecture and invalid/unavailable MIPS endianness fail

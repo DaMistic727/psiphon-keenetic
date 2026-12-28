@@ -976,9 +976,10 @@ jobs:
           fi
           docker run --rm -v "$PWD:/repo" -w /repo \
             -e PSIPHON_REQUIRE_BUSYBOX_TAR=1 \
+            -e PSIPHON_REQUIRE_BUSYBOX_OD=1 \
             alpine:3.20 sh -c '
               set -eu
-              apk add --no-cache python3 >/dev/null
+              apk add --no-cache python3 netcat-openbsd >/dev/null
               if apk info -e tar >/dev/null 2>&1; then
                 echo "::error::GNU tar package must not be installed in BusyBox tar job" >&2
                 exit 1
@@ -1006,6 +1007,7 @@ jobs:
               ash tests/test_p3_install.sh
               ash tests/test_p3_update.sh
               ash tests/test_v013_installer.sh
+              ash tests/test_v042_update_compat.sh
             '
 
   release:

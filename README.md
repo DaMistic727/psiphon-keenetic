@@ -12,7 +12,7 @@
 - **Надёжные обновления и откат:** одна предыдущая рабочая версия сохраняется, активация транзакционная, незавершённые операции восстанавливаются, остановленный сервис остаётся остановленным, доступна команда `psiphon rollback`.
 - **Логи с ограничением размера даже без watchdog:** supervisor ротирует `client.log`/`supervisor.log` по `LOG_MAX_KB`/`LOG_KEEP_KB`.
 - **Понятное состояние сервиса:** процесс supervisor, процесс клиента и готовность туннеля различаются; `psiphon status --json` отдаёт стабильный JSON для автоматизации.
-- **Обход DPI из коробки:** включены тактики Psiphon (`DisableTactics: false`) и полный набор протоколов.
+- **Обход DPI из коробки + экспериментальный профиль:** по умолчанию включены тактики Psiphon (`DisableTactics: false`) и полный набор протоколов; опционально доступен `DPI_PROTECTION=experimental` с нативной фрагментацией/TLS padding/OSSH padding самого Psiphon Tunnel Core (см. [docs/dpi-protection.md](docs/dpi-protection.md)).
 - **Проверяемые security-обновления зависимостей:** upstream `psiphon-tunnel-core` закреплён на `v2.0.44`, а минимальный downstream-патч зависимостей/Go toolchain воспроизводимо применяется в CI (`patches/UPSTREAM_PATCH.md`), проверяется `govulncheck` и попадает в manifest/provenance артефактов.
 
 ## Требования и архитектуры
@@ -25,13 +25,13 @@
 
 ## Установка
 
-Перед запуском загрузите `install.sh` полностью во временный каталог и проверьте его контрольную сумму SHA-256 по независимо полученному значению из релиза (`SHA256SUMS` на странице [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/tag/v0.4.1)):
+Перед запуском загрузите `install.sh` полностью во временный каталог и проверьте его контрольную сумму SHA-256 по независимо полученному значению из релиза (`SHA256SUMS` на странице [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/tag/v0.4.2)):
 
 ```sh
 (
     set -eu
     umask 077
-    ver=0.4.1
+    ver=0.4.2
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     : "${INSTALL_SHA256:?set INSTALL_SHA256 from an independently verified SHA256SUMS first}"
     dir=$(mktemp -d /tmp/psiphon-bootstrap.XXXXXX)
@@ -59,7 +59,8 @@ sh install.sh --region DE,NL,FR --profile ai --turbo --protocol-policy dpi-auto
 - `--profile lite|generic|google|youtube|gemini|aistudio|ai|custom` — профиль watchdog (по умолчанию `lite`);
 - `--turbo` — включает `TURBO_MODE=1` и `BULK_TEST_MB=1` (быстрая ротация с 1-го подтверждённого медленного замера);
 - `--seek-gl-ru` — включает поиск YouTube `GL=RU` (`SEEK_GL_RU=1`, убирает `RU` из `DENY_REGIONS`);
-- `--protocol-policy dpi-auto|no-inproxy|direct-tcp` — политика протоколов Psiphon (по умолчанию `dpi-auto`).
+- `--protocol-policy dpi-auto|no-inproxy|direct-tcp` — политика протоколов Psiphon (по умолчанию `dpi-auto`);
+- `--dpi-protection default|experimental` — режим DPI-защиты (по умолчанию `default`; экспериментальный профиль включается осознанно, см. [docs/dpi-protection.md](docs/dpi-protection.md)).
 
 После первого запуска подождите **30–90 секунд** для холодного старта через DPI, затем проверьте туннель:
 
@@ -144,8 +145,43 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 - **Service-aware проверки (чистый POSIX `sh` + Entware `curl`, без `curl-impersonate`):** `WATCHDOG_PROFILE=youtube|gemini|aistudio|ai|custom` или независимые флаги `CHECK_YOUTUBE`, `CHECK_GEMINI`, `CHECK_AISTUDIO`, `CHECK_CUSTOM` с отдельными интервалами кэширования в пределах `generation`. Внешние 5xx/таймауты одного ресурса классифицируются как `inconclusive` и не вызывают ложных ротаций.
 - **Post-rotation валидация, Turbo Mode и адаптивные интервалы:** `MAX_IMMEDIATE_ROTATIONS` (`1..5`, по умолчанию `1`) ограничивает цепочку быстрых ротаций с жёстким учётом `MAX_ROTATIONS_PER_HOUR` и повторной проверкой WAN; `TURBO_MODE=1` (требует `BULK_TEST_MB >= 1`) ротирует с 1-го подтверждённого медленного замера; `MIN_THROUGHPUT_KBPS=0` отключает проверку порога скорости; `STABLE_CHECK_INTERVAL_SEC` увеличивает интервал проверок после ≥ 6 последовательных `OK` в одном `generation`, а при длительном `UPSTREAM_DOWN` интервал плавно растёт `RETRY → min(2×RETRY, CHECK) → CHECK`.
 - **Политика протоколов (`PROTOCOL_POLICY`):** `dpi-auto` (по умолчанию, DPI-устойчивый режим с тактиками), `no-inproxy` (исключает волонтёрские `INPROXY-*`) или `direct-tcp` (только прямые TCP-протоколы).
+- **Экспериментальная DPI-защита (`DPI_PROTECTION`):** `default` (по умолчанию, штатное поведение Psiphon) или `experimental` (опциональный профиль нативной фрагментации начального участка соединения, TLS ClientHello fragmentation, TLS/Meek padding и OSSH padding). Не добавляет демонов/зависимостей и не требует WARP/Zapret; подробности, параметры и ограничения — в [docs/dpi-protection.md](docs/dpi-protection.md).
 
-> Примечание: функции Watchdog 2.0 (`v0.3.0`), Advanced Networking (`v0.4.0`, включая `experimental` NDM Proxy) и стабилизационные исправления аудита (`v0.4.1`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`, Go `-race`, `govulncheck`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом (см. [docs/hardware-field-test-nc1812.md](docs/hardware-field-test-nc1812.md)).
+> Примечание: функции Watchdog 2.0 (`v0.3.0`), Advanced Networking (`v0.4.0`, включая `experimental` NDM Proxy), стабилизационные исправления аудита (`v0.4.1`) и исправление BusyBox-совместимости обновлений/экспериментальная DPI-защита (`v0.4.2`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`/`od`, Go `-race`, `govulncheck`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом (см. [docs/hardware-field-test-nc1812.md](docs/hardware-field-test-nc1812.md) и [docs/dpi-protection.md](docs/dpi-protection.md)).
+
+### Экспериментальная DPI-защита (`DPI_PROTECTION`)
+
+Опциональный режим усиления устойчивости к DPI **средствами самого
+`psiphon-tunnel-core`** (без WARP/Zapret/tpws/nfqws и без новых демонов):
+
+```sh
+psiphon config set DPI_PROTECTION experimental   # effect=restart-service
+psiphon restart
+psiphon status                                   # строка dpi: ...
+psiphon status --json                            # protocol.transport/establish_sec/...
+psiphon config set DPI_PROTECTION default        # вернуть штатный режим
+psiphon restart
+```
+
+Или в TUI: `Settings → Proxy settings → DPI protection`. Значение сохраняется
+в `settings.conf` и переживает обновления; в старых конфигурациях без ключа
+используется `default`. Требуется перезапуск сервиса, если
+`protocol.dpi_restart_required=1`.
+
+Экспериментальный профиль централизован в `sbin/psiphon-run` и использует
+только документированные параметры ядра v2.0.44: фрагментацию первых
+1–2 КиБ соединения (`Fragmentor*`), фрагментацию TLS ClientHello по SNI
+(`TLSFragmentClientHello*`), TLS padding для TLS-OSSH (`TLSTunnel*`) и Meek
+(`Meek*`), OSSH padding (`ObfuscatedSSH*`) и локальные диагностические notices
+без сетевых параметров (`EmitDiagnosticNotices`). Серверные Tactics остаются
+включены и могут переопределять часть параметров; `PROTOCOL_POLICY` и
+`DISABLE_TACTICS` работают как раньше. Подробное описание семантики,
+значений, ограничений и процедуры проверки — в
+[docs/dpi-protection.md](docs/dpi-protection.md).
+
+> Улучшенная фрагментация **не гарантирует** обход ТСПУ/DPI и не помогает при
+> блокировке по IP-адресу; эффективность нужно проверять на конкретной сети.
+> Новый режим — экспериментальный, сам релиз `v0.4.2` является стабильным.
 
 ### Обновление, rollback и транзакции
 
@@ -155,6 +191,15 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 - `psiphon rollback` переключает указатель и симлинки на предыдущую версию, сохраняя состояние сервиса; без предыдущей версии команда возвращает ошибку.
 - Прерванное обновление/SIGKILL восстанавливается при следующем запуске `install.sh`, `psiphon start`/`update`/`rollback` или standalone init-скрипта. Для повторной установки с явными флагами конфигурации прежний `settings.conf` заранее сохраняется в защищённый snapshot и восстанавливается при откате/после SIGKILL; ошибка восстановления backup/snapshot не маскируется под успешный recovery.
 - `psiphon update --check` только проверяет доступную версию и не скачивает установщик.
+- **Переход с `v0.4.0`/`v0.4.1`:** ошибка `od: invalid option -- 'A'` в v0.4.1
+  была вызвана GNU-опциями `od` (`-A/-t/-j/-N`), отсутствующими в штатном
+  BusyBox на Keenetic. В `v0.4.2` все проверки переведены на `dd` + `od -b`
+  (с fallback на `ListeningSocksProxyPort`), поэтому старый CLI, скачавший
+  `install.sh` v0.4.2, успешно обновляется; незавершённые транзакции
+  `v0.4.0` (`version=1`) восстанавливаются автоматически. Если старый CLI не
+  может завершить восстановление, запустите проверенный `install.sh` v0.4.2
+  напрямую с `--update --version 0.4.2` — команда и проверка SHA-256 приведены
+  в [docs/dpi-protection.md](docs/dpi-protection.md).
 
 ### Ротация сервера (ограничение)
 
@@ -176,7 +221,7 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 (
     set -eu
     umask 077
-    ver=0.4.1
+    ver=0.4.2
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     : "${UNINSTALL_SHA256:?set UNINSTALL_SHA256 from an independently verified SHA256SUMS first}"
     dir=$(mktemp -d /tmp/psiphon-uninstall.XXXXXX)
@@ -261,7 +306,7 @@ psiphon config set GOMEMLIMIT 96MiB --apply
 
 ### Опциональный `psiphon-probe` (`uTLS` + HTTP/2)
 
-Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно скачать отдельный статический архив `psiphon-probe-0.4.1-<arch>.tar.gz` (`aarch64`, `armv7`, `mipsel` или `mips`) со страницы [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/latest), проверить контрольную сумму по `SHA256SUMS` и установить бинарник в `/opt/sbin/psiphon-probe`:
+Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно скачать отдельный статический архив `psiphon-probe-0.4.2-<arch>.tar.gz` (`aarch64`, `armv7`, `mipsel` или `mips`) со страницы [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/latest), проверить контрольную сумму по `SHA256SUMS` и установить бинарник в `/opt/sbin/psiphon-probe`:
 
 ```sh
 ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
@@ -269,7 +314,7 @@ ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
     set -eu
     umask 077
     case "$ARCH" in aarch64|armv7|mipsel|mips) ;; *) echo "unsupported ARCH: $ARCH" >&2; exit 2 ;; esac
-    ver=0.4.1
+    ver=0.4.2
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     name="psiphon-probe-${ver}-${ARCH}"
     dir=$(mktemp -d /tmp/psiphon-probe.XXXXXX)
@@ -329,6 +374,10 @@ psiphon ndm remove --yes     # безопасно удаляет только и
 **`psiphon: recovering unfinished update transaction`**
 
 Предыдущее обновление было прервано. Команда восстановит последнюю подтверждённую версию (и перезапустит сервис, если он был запущен). Проверьте результат через `psiphon doctor` и `psiphon status`.
+
+**Обновление с `v0.4.0`/`v0.4.1` и ошибка `od: invalid option -- 'A'`**
+
+В `v0.4.1` проверка готовности SOCKS5 использовала GNU-опции `od`, которых нет в BusyBox Keenetic. Обновляйтесь на `v0.4.2`: новый `install.sh` совместим с BusyBox, восстанавливает прерванную транзакцию и сохраняет настройки/datastore. Если `psiphon update` на старом релизе не может завершить восстановление, выполните bootstrap-команду из [docs/dpi-protection.md](docs/dpi-protection.md) (`install.sh --update --version 0.4.2` после проверки SHA-256).
 
 **`psiphon wait` завершился по таймауту**
 

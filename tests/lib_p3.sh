@@ -68,7 +68,6 @@ p3_reset_mock_conf() {
     printf '1000\n' > "$P3_MOCKCONF/id_u"
     printf '1048576\n' > "$P3_MOCKCONF/df_avail"
     printf 'aarch64\n' > "$P3_MOCKCONF/uname_m"
-    printf '1\n' > "$P3_MOCKCONF/od_byte"
     printf '%s\n' "$P3_RELEASE_BASE" > "$P3_MOCKCONF/release_base"
     {
         printf 'PID USER TIME COMMAND\n'

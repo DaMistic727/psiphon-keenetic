@@ -103,6 +103,8 @@ audit_no_match "no date -d" 'date[[:space:]]+-d([^A-Za-z]|$)' $PROD_FILES
 audit_no_match "no sed -i" 'sed[[:space:]]+-i([^A-Za-z]|$)' $PROD_FILES
 audit_no_match "no GNU-only grep flags (-P/-r/-R/-o)" \
     'grep[[:space:]]+-[A-Za-z]*[PrRo]' $PROD_FILES
+audit_no_match "no GNU-only od flags (-A/-t/-j/-N)" \
+    '(^|[^A-Za-z0-9_])od[[:space:]]+-[A-Za-z]*[AtjN]' $PROD_FILES
 audit_no_match "settings files are never sourced" \
     '^[[:space:]]*(source[[:space:]]|\.[[:space:]])[^)]*SETTINGS' $PROD_FILES
 # The pattern above is narrow; also assert there is no bare dot-command anywhere.

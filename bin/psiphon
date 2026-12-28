@@ -184,6 +184,18 @@ STATUS_ERROR_CLASS="none"
 STATUS_CONFIG_VALID=1
 STATUS_AUTOSTART_ENABLED=1
 STATUS_HTTP_ENABLED=0
+STATUS_DPI_PROTECTION="default"
+STATUS_DPI_ACTIVE="unknown"
+STATUS_DPI_RESTART_REQUIRED=0
+STATUS_DPI_TRANSPORT=""
+STATUS_DPI_IS_REPLAY=""
+STATUS_DPI_ESTABLISH_SEC=""
+STATUS_DPI_ATTEMPTS=""
+STATUS_DPI_SUCCESSES=""
+STATUS_DPI_FAILURES=""
+STATUS_DPI_RECONNECTS=""
+STATUS_DPI_FRAGMENTOR=""
+STATUS_DPI_LAST_ERROR=""
 
 REAL_PREFIX="$PREFIX"
 if [ -d "$PREFIX" ]; then
@@ -767,6 +779,7 @@ load_settings() {
     DEVICE_REGION=""
     PROTOCOL_POLICY="dpi-auto"
     DISABLE_TACTICS="0"
+    DPI_PROTECTION="default"
     SOCKS_PORT="10810"
     HTTP_ENABLED="0"
     HTTP_PORT="8080"
@@ -843,6 +856,7 @@ load_settings() {
             DEVICE_REGION) DEVICE_REGION="$_ls_val" ;;
             PROTOCOL_POLICY) PROTOCOL_POLICY="$_ls_val" ;;
             DISABLE_TACTICS) DISABLE_TACTICS="$_ls_val" ;;
+            DPI_PROTECTION) DPI_PROTECTION="$_ls_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_ls_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_ls_val" ;;
             HTTP_PORT) HTTP_PORT="$_ls_val" ;;
@@ -1477,6 +1491,7 @@ settings_validation_check() {
     case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
     case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
     case "$DISABLE_TACTICS" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="DISABLE_TACTICS must be 0 or 1" ;; esac
+    case "${DPI_PROTECTION:-default}" in default|experimental) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="DPI_PROTECTION must be default or experimental" ;; esac
     valid_port_value "$SOCKS_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid SOCKS_PORT"; }
     case "$HTTP_ENABLED" in 0|1) ;; *) _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="HTTP_ENABLED must be 0 or 1" ;; esac
     valid_port_value "$HTTP_PORT" || { _svc_bad=1; [ -n "$_svc_err" ] || _svc_err="invalid HTTP_PORT"; }
@@ -1743,6 +1758,48 @@ compute_status_extras() {
             STATUS_POOL_UNIQUE_IPS=$_cse_pu
         fi
     fi
+
+    # DPI protection profile and native-core diagnostic notices. Only safe
+    # whitelisted values (mode, protocol name, timings, counters, error class)
+    # are exposed; raw diagnostic messages are never printed.
+    STATUS_DPI_PROTECTION="${DPI_PROTECTION:-default}"
+    case "$STATUS_DPI_PROTECTION" in default|experimental) ;; *) STATUS_DPI_PROTECTION="default" ;; esac
+    STATUS_DPI_ACTIVE="unknown"
+    if [ -r "$CONFIG_FILE" ]; then
+        if grep -q '"FragmentorMaxTotalBytes"' "$CONFIG_FILE" 2>/dev/null; then
+            STATUS_DPI_ACTIVE="experimental"
+        elif grep -q '"UseIndistinguishableTLS"' "$CONFIG_FILE" 2>/dev/null; then
+            STATUS_DPI_ACTIVE="default"
+        fi
+    fi
+    STATUS_DPI_RESTART_REQUIRED=0
+    if [ "$STATUS_SERVICE_RUNNING" = 1 ] && [ "$STATUS_DPI_ACTIVE" != "unknown" ] && \
+       [ "$STATUS_DPI_PROTECTION" != "$STATUS_DPI_ACTIVE" ]; then
+        STATUS_DPI_RESTART_REQUIRED=1
+    fi
+    STATUS_DPI_TRANSPORT=""
+    STATUS_DPI_IS_REPLAY=""
+    STATUS_DPI_ESTABLISH_SEC=""
+    STATUS_DPI_ATTEMPTS=""
+    STATUS_DPI_SUCCESSES=""
+    STATUS_DPI_FAILURES=""
+    STATUS_DPI_RECONNECTS=""
+    STATUS_DPI_FRAGMENTOR=""
+    STATUS_DPI_LAST_ERROR=""
+    if [ "$STATUS_DPI_ACTIVE" = "experimental" ] && [ "$STATUS_CLIENT_RUNNING" = 1 ] && \
+       [ "$STATUS_CLIENT_STARTED" -gt 0 ] 2>/dev/null; then
+        if notices_parse_dpi "$STATUS_CLIENT_STARTED" "$_cse_now"; then
+            STATUS_DPI_TRANSPORT="$NOTICE_DPI_TRANSPORT"
+            STATUS_DPI_IS_REPLAY="$NOTICE_DPI_IS_REPLAY"
+            STATUS_DPI_ESTABLISH_SEC="$NOTICE_DPI_ESTABLISH_SEC"
+            STATUS_DPI_ATTEMPTS="$NOTICE_DPI_ATTEMPTS"
+            STATUS_DPI_SUCCESSES="$NOTICE_DPI_SUCCESSES"
+            STATUS_DPI_FAILURES="$NOTICE_DPI_FAILURES"
+            STATUS_DPI_RECONNECTS="$NOTICE_DPI_RECONNECTS"
+            STATUS_DPI_FRAGMENTOR="$NOTICE_DPI_FRAGMENTOR"
+            STATUS_DPI_LAST_ERROR="$NOTICE_DPI_LAST_ERROR"
+        fi
+    fi
     return 0
 }
 
@@ -1806,6 +1863,22 @@ print_status_kv() {
     kv_emit services.custom "$STATUS_SVC_CUSTOM"
     kv_emit protocol.policy "${PROTOCOL_POLICY:-dpi-auto}"
     kv_emit protocol.disable_tactics "$(_pskv_bool "${DISABLE_TACTICS:-0}")"
+    kv_emit protocol.dpi_protection "${STATUS_DPI_PROTECTION:-default}"
+    kv_emit protocol.dpi_protection_active "$STATUS_DPI_ACTIVE"
+    kv_emit protocol.dpi_restart_required "$(_pskv_bool "$STATUS_DPI_RESTART_REQUIRED")"
+    kv_emit protocol.transport "$STATUS_DPI_TRANSPORT"
+    case "$STATUS_DPI_IS_REPLAY" in
+        true) kv_emit protocol.is_replay 1 ;;
+        false) kv_emit protocol.is_replay 0 ;;
+        *) kv_emit protocol.is_replay "" ;;
+    esac
+    kv_emit protocol.establish_sec "$STATUS_DPI_ESTABLISH_SEC"
+    kv_emit protocol.dial_attempts "$STATUS_DPI_ATTEMPTS"
+    kv_emit protocol.dial_successes "$STATUS_DPI_SUCCESSES"
+    kv_emit protocol.dial_failures "$STATUS_DPI_FAILURES"
+    kv_emit protocol.reconnects "$STATUS_DPI_RECONNECTS"
+    kv_emit protocol.fragmentor_events "$STATUS_DPI_FRAGMENTOR"
+    kv_emit protocol.last_connect_error "$STATUS_DPI_LAST_ERROR"
     kv_emit version.project "$STATUS_VERSION_PROJECT"
     kv_emit version.installed "$STATUS_VERSION_INSTALLED"
     kv_emit version.previous "$STATUS_VERSION_PREVIOUS"
@@ -1910,9 +1983,34 @@ print_status_json() {
         "$([ -n "$STATUS_SVC_GEMINI" ] && json_string "$STATUS_SVC_GEMINI" || printf null)" \
         "$([ -n "$STATUS_SVC_AISTUDIO" ] && json_string "$STATUS_SVC_AISTUDIO" || printf null)" \
         "$([ -n "$STATUS_SVC_CUSTOM" ] && json_string "$STATUS_SVC_CUSTOM" || printf null)"
-    printf '  "protocol": {"policy": %s, "disable_tactics": %s},\n' \
+    _psj_dpi_active="null"
+    case "$STATUS_DPI_ACTIVE" in
+        default|experimental) _psj_dpi_active=$(json_string "$STATUS_DPI_ACTIVE") ;;
+    esac
+    _psj_dpi_transport="null"
+    [ -n "$STATUS_DPI_TRANSPORT" ] && _psj_dpi_transport=$(json_string "$STATUS_DPI_TRANSPORT")
+    _psj_dpi_replay="null"
+    case "$STATUS_DPI_IS_REPLAY" in
+        true) _psj_dpi_replay=true ;;
+        false) _psj_dpi_replay=false ;;
+    esac
+    _psj_dpi_err="null"
+    [ -n "$STATUS_DPI_LAST_ERROR" ] && _psj_dpi_err=$(json_string "$STATUS_DPI_LAST_ERROR")
+    printf '  "protocol": {"policy": %s, "disable_tactics": %s, "dpi_protection": %s, "dpi_protection_active": %s, "dpi_restart_required": %s, "transport": %s, "is_replay": %s, "establish_sec": %s, "dial_attempts": %s, "dial_successes": %s, "dial_failures": %s, "reconnects": %s, "fragmentor_events": %s, "last_connect_error": %s},\n' \
         "$(json_string "${PROTOCOL_POLICY:-dpi-auto}")" \
-        "$([ "${DISABLE_TACTICS:-0}" = 1 ] && printf true || printf false)"
+        "$([ "${DISABLE_TACTICS:-0}" = 1 ] && printf true || printf false)" \
+        "$(json_string "$STATUS_DPI_PROTECTION")" \
+        "$_psj_dpi_active" \
+        "$([ "$STATUS_DPI_RESTART_REQUIRED" = 1 ] && printf true || printf false)" \
+        "$_psj_dpi_transport" \
+        "$_psj_dpi_replay" \
+        "$(json_uint_or_null "$STATUS_DPI_ESTABLISH_SEC")" \
+        "$(json_uint_or_null "$STATUS_DPI_ATTEMPTS")" \
+        "$(json_uint_or_null "$STATUS_DPI_SUCCESSES")" \
+        "$(json_uint_or_null "$STATUS_DPI_FAILURES")" \
+        "$(json_uint_or_null "$STATUS_DPI_RECONNECTS")" \
+        "$(json_uint_or_null "$STATUS_DPI_FRAGMENTOR")" \
+        "$_psj_dpi_err"
     printf '  "version": {"installed": %s, "upstream_tag": %s, "upstream_rev": %s, "upstream_sha": %s, "go_version": %s, "arch": %s},\n' \
         "$([ -n "$_psj_ver" ] && json_string "$_psj_ver" || printf null)" \
         "$([ -n "$DOC_MF_UPSTREAM_TAG" ] && json_string "$DOC_MF_UPSTREAM_TAG" || printf null)" \
@@ -1996,6 +2094,18 @@ do_status() {
             echo "path      : SOCKS5 127.0.0.1:${SOCKS_PORT}; HTTP disabled"
         fi
         echo "memory    : GOMEMLIMIT=${GOMEMLIMIT} GOGC=50; channel window=${SSH_CHANNEL_WINDOW}; rss=${STATUS_RSS_KB:-unknown}kB; restarts=$STATUS_RESTARTS"
+        _st_dpi="protection=${STATUS_DPI_PROTECTION:-default} active=${STATUS_DPI_ACTIVE:-unknown} restart_required=${STATUS_DPI_RESTART_REQUIRED:-0}"
+        [ -n "$STATUS_DPI_TRANSPORT" ] && _st_dpi="$_st_dpi transport=$STATUS_DPI_TRANSPORT"
+        case "$STATUS_DPI_IS_REPLAY" in
+            true) _st_dpi="$_st_dpi replay=yes" ;;
+            false) _st_dpi="$_st_dpi replay=no" ;;
+        esac
+        [ -n "$STATUS_DPI_ESTABLISH_SEC" ] && _st_dpi="$_st_dpi establish_sec=$STATUS_DPI_ESTABLISH_SEC"
+        [ -n "$STATUS_DPI_ATTEMPTS" ] && _st_dpi="$_st_dpi attempts=$STATUS_DPI_ATTEMPTS successes=$STATUS_DPI_SUCCESSES failures=$STATUS_DPI_FAILURES"
+        [ -n "$STATUS_DPI_RECONNECTS" ] && _st_dpi="$_st_dpi reconnects=$STATUS_DPI_RECONNECTS"
+        [ -n "$STATUS_DPI_FRAGMENTOR" ] && _st_dpi="$_st_dpi fragmentor=$STATUS_DPI_FRAGMENTOR"
+        [ -n "$STATUS_DPI_LAST_ERROR" ] && _st_dpi="$_st_dpi last_connect_error=$STATUS_DPI_LAST_ERROR"
+        echo "dpi       : $_st_dpi"
 
         if [ -n "$STATUS_GENERATION" ]; then
             echo "generation: $STATUS_GENERATION"
@@ -3855,6 +3965,7 @@ doctor_validate_settings() {
     DEVICE_REGION=""
     PROTOCOL_POLICY="dpi-auto"
     DISABLE_TACTICS="0"
+    DPI_PROTECTION="default"
     DENY_REGIONS="RU BY IR SY CU KP CN VE"
     SOCKS_PORT="10810"
     HTTP_ENABLED="0"
@@ -3922,6 +4033,7 @@ doctor_validate_settings() {
             DEVICE_REGION) DEVICE_REGION="$_dvs_val" ;;
             PROTOCOL_POLICY) PROTOCOL_POLICY="$_dvs_val" ;;
             DISABLE_TACTICS) DISABLE_TACTICS="$_dvs_val" ;;
+            DPI_PROTECTION) DPI_PROTECTION="$_dvs_val" ;;
             DENY_REGIONS) DENY_REGIONS="$_dvs_val" ;;
             SOCKS_PORT) SOCKS_PORT="$_dvs_val" ;;
             HTTP_ENABLED) HTTP_ENABLED="$_dvs_val" ;;
@@ -4034,6 +4146,7 @@ doctor_validate_settings() {
     case "$REGION_POOL_FALLBACK_AUTO" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="REGION_POOL_FALLBACK_AUTO must be 0 or 1" ;; esac
     case "$PROTOCOL_POLICY" in dpi-auto|no-inproxy|direct-tcp) ;; *) [ -n "$_dvs_err" ] || _dvs_err="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp" ;; esac
     case "$DISABLE_TACTICS" in 0|1) ;; *) [ -n "$_dvs_err" ] || _dvs_err="DISABLE_TACTICS must be 0 or 1" ;; esac
+    case "$DPI_PROTECTION" in default|experimental) ;; *) [ -n "$_dvs_err" ] || _dvs_err="DPI_PROTECTION must be default or experimental" ;; esac
     if [ -n "$REGION_POOL" ]; then
         if ! normalize_region_pool "$REGION_POOL"; then
             [ -n "$_dvs_err" ] || _dvs_err="invalid REGION_POOL '$REGION_POOL'"
@@ -4081,6 +4194,25 @@ doctor_validate_settings() {
         doc_fail "config: invalid settings ($_dvs_err)"
     else
         doc_ok "config: settings valid (SOCKS_PORT=$SOCKS_PORT, HTTP_ENABLED=$HTTP_ENABLED, WATCHDOG_ENABLED=$WATCHDOG_ENABLED)"
+        if [ "$DPI_PROTECTION" = "experimental" ]; then
+            doc_ok "dpi: protection=experimental (native fragmentor/TLS ClientHello/OSSH padding; opt-in experimental mode, no DPI-bypass guarantee)"
+            if [ "$DISABLE_TACTICS" = "1" ]; then
+                doc_warn "dpi: DPI_PROTECTION=experimental with DISABLE_TACTICS=1 disables server tactics"
+            fi
+        else
+            doc_ok "dpi: protection=default (upstream Psiphon behavior)"
+        fi
+    fi
+    _dvs_dpi_active="unknown"
+    if [ -r "$CONFIG_FILE" ]; then
+        if grep -q '"FragmentorMaxTotalBytes"' "$CONFIG_FILE" 2>/dev/null; then
+            _dvs_dpi_active="experimental"
+        elif grep -q '"UseIndistinguishableTLS"' "$CONFIG_FILE" 2>/dev/null; then
+            _dvs_dpi_active="default"
+        fi
+    fi
+    if [ "$_dvs_dpi_active" != "unknown" ] && [ "$_dvs_dpi_active" != "$DPI_PROTECTION" ]; then
+        doc_warn "dpi: rendered psiphon.config is $_dvs_dpi_active but settings request $DPI_PROTECTION; restart service to apply"
     fi
     _dvs_deny_up="$(printf '%s' "$DENY_REGIONS" | LC_ALL=C tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
     if [ -n "$EGRESS_REGION" ] && region_word_in_list "$EGRESS_REGION" "$_dvs_deny_up"; then
@@ -4761,14 +4893,21 @@ cli_socks5_greeting_ok() {
         fi
     fi
     if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
-        _csgo_hex=""
-        if command -v timeout >/dev/null 2>&1; then
-            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
-        else
-            _csgo_hex="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' )"
+        _csgo_od_ok="$(printf '\005' | od -b 2>/dev/null | awk 'NF > 1 {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^[0-7][0-7][0-7]$/) { print $i; exit }
+            }
+        }')"
+        if [ "$_csgo_od_ok" = "005" ]; then
+            _csgo_oct=""
+            if command -v timeout >/dev/null 2>&1; then
+                _csgo_oct="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
+            else
+                _csgo_oct="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
+            fi
+            [ "$_csgo_oct" = "005000" ]
+            return $?
         fi
-        [ "$_csgo_hex" = "0500" ]
-        return $?
     fi
     if [ -r "$CLIENT_LOG" ]; then
         awk -v port="$_csgo_port" '
@@ -5488,7 +5627,7 @@ do_menu() {
 
 config_effect_for() {
     case "$1" in
-        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|TUNNEL_POOL_SIZE|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS) CONFIG_EFFECT="restart-service" ;;
+        SOCKS_PORT|HTTP_ENABLED|HTTP_PORT|SSH_CHANNEL_WINDOW|TUNNEL_POOL_SIZE|GOMEMLIMIT|PROTOCOL_POLICY|DISABLE_TACTICS|DPI_PROTECTION) CONFIG_EFFECT="restart-service" ;;
         WATCHDOG_ENABLED|WATCHDOG_MODE) CONFIG_EFFECT="watchdog-immediate" ;;
         WATCHDOG_PROFILE|PROBE_ENGINE|PROBE_TLS_PROFILE|POOL_PROBE_SAMPLES|CHECK_INTERVAL_SEC|STABLE_CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|DENY_REGIONS|REGION_POOL|REGION_POOL_FALLBACK_AUTO|FAIL_THRESHOLD|TURBO_MODE|BULK_TEST_MB|MIN_THROUGHPUT_KBPS|GOOGLE_CHECK_INTERVAL_SEC|CHECK_YOUTUBE|YOUTUBE_CHECK_INTERVAL_SEC|YOUTUBE_CAPTCHA_CHECK|YOUTUBE_COMMENTS_CHECK|YOUTUBE_COMMENTS_ROTATE|SEEK_GL_RU|CHECK_GEMINI|GEMINI_CHECK_INTERVAL_SEC|CHECK_AISTUDIO|AISTUDIO_CHECK_INTERVAL_SEC|CHECK_CUSTOM|CUSTOM_CHECK_URL|CUSTOM_CHECK_EXPECT_CODE|CUSTOM_CHECK_EXPECT_SUBSTR|CUSTOM_CHECK_TIMEOUT_SEC|CUSTOM_CHECK_INTERVAL_SEC|CUSTOM_CHECK_ROTATE|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC|MAX_IMMEDIATE_ROTATIONS|MAX_ROTATIONS_PER_HOUR) CONFIG_EFFECT="next-check" ;;
         LOG_MAX_KB|LOG_KEEP_KB) CONFIG_EFFECT="next-rotation" ;;
@@ -5577,6 +5716,8 @@ config_schema_print() {
     _csp_row PROTOCOL_POLICY "$PROTOCOL_POLICY" dpi-auto "dpi-auto|no-inproxy|direct-tcp" "$CONFIG_EFFECT" 1
     config_effect_for DISABLE_TACTICS
     _csp_row DISABLE_TACTICS "$DISABLE_TACTICS" 0 "0|1" "$CONFIG_EFFECT" 1
+    config_effect_for DPI_PROTECTION
+    _csp_row DPI_PROTECTION "${DPI_PROTECTION:-default}" default "default|experimental" "$CONFIG_EFFECT" 1
     config_effect_for FAIL_THRESHOLD
     _csp_row FAIL_THRESHOLD "$FAIL_THRESHOLD" 2 "1..10" "$CONFIG_EFFECT" 1
     config_effect_for TURBO_MODE
@@ -5689,6 +5830,8 @@ config_validate_setting() {
             [ "${#_cvs_val}" -le 128 ] || { CONFIG_VALIDATION_ERROR="CUSTOM_CHECK_EXPECT_SUBSTR must be <= 128 chars"; return 2; } ;;
         PROTOCOL_POLICY)
             case "$_cvs_val" in dpi-auto|no-inproxy|direct-tcp) ;; *) CONFIG_VALIDATION_ERROR="PROTOCOL_POLICY must be dpi-auto, no-inproxy or direct-tcp"; return 2 ;; esac ;;
+        DPI_PROTECTION)
+            case "$_cvs_val" in default|experimental) ;; *) CONFIG_VALIDATION_ERROR="DPI_PROTECTION must be default or experimental"; return 2 ;; esac ;;
         REGION_POOL)
             if [ -n "$_cvs_val" ]; then
                 if ! normalize_region_pool "$_cvs_val"; then
@@ -6110,6 +6253,32 @@ do_regions() {
     printf 'confirmed=1\ngeneration=%s\nstale=%s\nregions=%s\nobserved=%s\n' \
         "$_reg_gen_out" "$_reg_stale" "$REGIONS_LIST" "$REGIONS_EPOCH"
     return 0
+}
+
+# Parses whitelisted DPI diagnostic fields from client logs via lib/notices.sh.
+notices_parse_dpi() {
+    NOTICE_DPI_TRANSPORT=""
+    NOTICE_DPI_IS_REPLAY=""
+    NOTICE_DPI_ESTABLISH_SEC=""
+    NOTICE_DPI_ATTEMPTS=""
+    NOTICE_DPI_SUCCESSES=""
+    NOTICE_DPI_FAILURES=""
+    NOTICE_DPI_RECONNECTS=""
+    NOTICE_DPI_FRAGMENTOR=""
+    NOTICE_DPI_LAST_ERROR=""
+    _npd_started=$1
+    _npd_now=$2
+    is_canonical_uint "$_npd_started" && [ "$_npd_started" -gt 0 ] 2>/dev/null || return 1
+    is_canonical_uint "$_npd_now" || return 1
+    _npd_files=""
+    if [ -r "$CLIENT_LOG.1" ]; then _npd_files="$CLIENT_LOG.1"; fi
+    if [ -r "$CLIENT_LOG" ]; then
+        if [ -n "$_npd_files" ]; then _npd_files="$_npd_files $CLIENT_LOG"; else _npd_files="$CLIENT_LOG"; fi
+    fi
+    [ -n "$_npd_files" ] || return 1
+    cli_load_notices || return 1
+    # shellcheck disable=SC2086  # fixed list of local log paths
+    notices_parse_dpi_logs "$_npd_started" "$((_npd_now + 300))" $_npd_files
 }
 
 # Parses fresh NoticeConnectedServerRegion and NoticeTunnels from client logs

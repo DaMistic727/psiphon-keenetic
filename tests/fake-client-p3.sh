@@ -51,12 +51,13 @@ http_port = int(sys.argv[3]) if sys.argv[3] else 0
 orig_args = sys.argv[4:]
 tcp_file = os.environ.get("PSIPHON_NET_TCP_FILE", "")
 use_mock_table = bool(tcp_file and tcp_file != "/proc/net/tcp")
+serve_socks = os.environ.get("PSIPHON_FAKE_SOCKS5", "0") == "1"
 
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-bind_port = 0 if use_mock_table else socks_port
+bind_port = socks_port if serve_socks else (0 if use_mock_table else socks_port)
 s.bind(("127.0.0.1", bind_port))
-s.listen(4)
+s.listen(8)
 fd = s.fileno()
 os.set_inheritable(fd, True)
 ino = os.fstat(fd).st_ino
@@ -74,9 +75,84 @@ if use_mock_table:
         for ln in lines:
             f.write(ln)
 
+if serve_socks:
+    child = os.fork()
+    if child == 0:
+        ppid = os.getppid()
+        s.settimeout(0.05)
+        while True:
+            try:
+                os.kill(ppid, 0)
+            except OSError:
+                break
+            try:
+                conn, _ = s.accept()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            try:
+                conn.settimeout(1)
+                data = conn.recv(3)
+                if data == b"\x05\x01\x00":
+                    conn.sendall(b"\x05\x00")
+                    try:
+                        conn.recv(1)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        os._exit(0)
+
 os.execv("/bin/sh", ["/bin/sh", script, "--fake-bound", str(ino)] + orig_args)
 ' "$0" "$_fc_socks" "${_fc_http:-}" "$@"
     elif [ -n "${PSIPHON_NET_TCP_FILE:-}" ] && [ "$PSIPHON_NET_TCP_FILE" != "/proc/net/tcp" ]; then
+        _fc_socks_pid=""
+        if [ "${PSIPHON_FAKE_SOCKS5:-0}" = "1" ] && command -v python3 >/dev/null 2>&1; then
+            python3 -c '
+import os, socket, sys, time
+port = int(sys.argv[1])
+ppid = int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+s.settimeout(0.25)
+while True:
+    try:
+        os.kill(ppid, 0)
+    except OSError:
+        break
+    try:
+        conn, _ = s.accept()
+    except socket.timeout:
+        continue
+    except Exception:
+        break
+    try:
+        conn.settimeout(1)
+        data = conn.recv(3)
+        if data == b"\x05\x01\x00":
+            conn.sendall(b"\x05\x00")
+            try:
+                conn.recv(1)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+' "$_fc_socks" "$$" >/dev/null 2>&1 &
+            _fc_socks_pid=$!
+        fi
         # Non-procfs fallback (e.g. macOS): register loopback LISTEN entries in mock net_tcp.
         _fc_bound_ino="${$}001"
         if [ ! -f "$PSIPHON_NET_TCP_FILE" ]; then
@@ -114,6 +190,9 @@ _sleep_pid=""
 on_term() {
     if [ -n "$_sleep_pid" ]; then
         kill "$_sleep_pid" 2>/dev/null || true
+    fi
+    if [ -n "${_fc_socks_pid:-}" ]; then
+        kill "$_fc_socks_pid" 2>/dev/null || true
     fi
     _cleanup_mock_table
     exit 0

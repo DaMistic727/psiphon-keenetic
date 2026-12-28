@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034  # NOTICE_* globals are consumed by callers
 # Shared POSIX awk parser for Psiphon core notices (NoticeConnectedServerRegion,
 # NoticeTunnels, NoticeAvailableEgressRegions).
 # Trusted internal library; sourced only by bin/psiphon and sbin/psiphon-watchdog.
@@ -191,5 +192,175 @@ notices_parse_available_regions() {
     NOTICE_REGIONS_LIST=$(printf '%s\n' "$_npar_out" | sed -n '2p')
     case "$NOTICE_REGIONS_EPOCH" in ''|*[!0-9]*) return 1 ;; esac
     [ -n "$NOTICE_REGIONS_LIST" ] || return 1
+    return 0
+}
+
+# Parses whitelisted DPI diagnostic fields from client logs for the current
+# client generation. Only counts/timings, transport protocol name, replay flag,
+# fragmentor event count and a coarse error class are returned; raw diagnostic
+# messages (which may include server/network details) are never exposed.
+# Usage: notices_parse_dpi_logs <client_started_epoch> <max_epoch> <file...>
+# Sets: NOTICE_DPI_TRANSPORT, NOTICE_DPI_IS_REPLAY, NOTICE_DPI_ESTABLISH_SEC,
+#       NOTICE_DPI_ATTEMPTS, NOTICE_DPI_SUCCESSES, NOTICE_DPI_FAILURES,
+#       NOTICE_DPI_RECONNECTS, NOTICE_DPI_FRAGMENTOR, NOTICE_DPI_LAST_ERROR
+notices_parse_dpi_logs() {
+    NOTICE_DPI_TRANSPORT=""
+    NOTICE_DPI_IS_REPLAY=""
+    NOTICE_DPI_ESTABLISH_SEC=""
+    NOTICE_DPI_ATTEMPTS=""
+    NOTICE_DPI_SUCCESSES=""
+    NOTICE_DPI_FAILURES=""
+    NOTICE_DPI_RECONNECTS=""
+    NOTICE_DPI_FRAGMENTOR=""
+    NOTICE_DPI_LAST_ERROR=""
+    _npd_start=$1
+    _npd_max=$2
+    shift 2
+    [ "$#" -ge 1 ] || return 1
+    case "$_npd_start" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_npd_max" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_npd_start" -gt 0 ] 2>/dev/null || return 1
+    _npd_min=$((_npd_start - 2))
+    _npd_out=$(LC_ALL=C awk -v min_ep="$_npd_min" -v max_ep="$_npd_max" -v start_ep="$_npd_start" '
+        function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+            if (m <= 2) y = y - 1
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            if (m > 2) m = m - 3
+            else m = m + 9
+            doy = int((153 * m + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function iso_epoch(ts,    y, mo, d, h, mi, se) {
+            if (length(ts) < 19) return -1
+            if (substr(ts, 5, 1) != "-" || substr(ts, 8, 1) != "-" || substr(ts, 11, 1) != "T" || substr(ts, 14, 1) != ":" || substr(ts, 17, 1) != ":") return -1
+            y = substr(ts, 1, 4) + 0
+            mo = substr(ts, 6, 2) + 0
+            d = substr(ts, 9, 2) + 0
+            h = substr(ts, 12, 2) + 0
+            mi = substr(ts, 15, 2) + 0
+            se = substr(ts, 18, 2) + 0
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return -1
+            return days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+        }
+        function reset_all(    unused) {
+            transport = ""
+            isreplay = ""
+            first_conn = -1
+            attempts = 0
+            successes = 0
+            failures = 0
+            starts = 0
+            frag = 0
+            errclass = ""
+        }
+        function classify(line, low) {
+            low = tolower(line)
+            if (low ~ /deadline exceeded|timed out|timeout/) return "timeout"
+            if (low ~ /connection refused/) return "refused"
+            if (low ~ /connection reset|reset by peer|broken pipe/) return "reset"
+            if (low ~ /unexpected eof|eof/) return "eof"
+            if (low ~ /no such host|server misbehaving|dns|resolv/) return "dns"
+            if (low ~ /x509|certificate|tls:|handshake failure/) return "tls"
+            if (low ~ /network is unreachable|no route to host/) return "network"
+            if (low ~ /context canceled|context deadline/) return "canceled"
+            return "other"
+        }
+        function take_protocol(line,    p) {
+            if (match(line, /"protocol":"[A-Za-z0-9_-]+"/)) {
+                p = substr(line, RSTART + 12, RLENGTH - 13)
+                if (p ~ /^[A-Za-z0-9_-]+$/) transport = p
+            }
+        }
+        BEGIN { reset_all() }
+        {
+            if (index($0, "psiphon-run: starting ") > 0) {
+                reset_all()
+                next
+            }
+            is_conn = (index($0, "\"noticeType\":\"ConnectingServer\"") > 0)
+            is_connected = (index($0, "\"noticeType\":\"ConnectedServer\"") > 0)
+            is_active = (index($0, "\"noticeType\":\"ActiveTunnel\"") > 0)
+            is_frag = (index($0, "\"noticeType\":\"Fragmentor\"") > 0)
+            is_warn = (index($0, "\"noticeType\":\"Warning\"") > 0)
+            is_err = (index($0, "\"noticeType\":\"Error\"") > 0)
+            is_info = (index($0, "\"noticeType\":\"Info\"") > 0)
+            if (!is_conn && !is_connected && !is_active && !is_frag && !is_warn && !is_err && !is_info) next
+            if (!match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) next
+            ts = substr($0, RSTART + 13, RLENGTH - 13)
+            ep = iso_epoch(ts)
+            if (ep < 0 || ep < min_ep || ep > max_ep) next
+            if (is_conn) {
+                attempts++
+            } else if (is_connected) {
+                successes++
+                if (first_conn < 0 || ep < first_conn) first_conn = ep
+                take_protocol($0)
+                if (index($0, "\"isReplay\":true") > 0) isreplay = "true"
+                else if (index($0, "\"isReplay\":false") > 0) isreplay = "false"
+            } else if (is_active) {
+                if (transport == "") take_protocol($0)
+            } else if (is_frag) {
+                frag++
+            } else if (is_info || is_warn || is_err) {
+                if (index($0, "failed to connect to ") > 0 || index($0, "failed to activate ") > 0) {
+                    failures++
+                    errclass = classify($0)
+                } else if (is_info && index($0, "\"message\":\"start establishing\"") > 0) {
+                    starts++
+                }
+            }
+        }
+        END {
+            est = -1
+            if (first_conn >= 0) {
+                est = first_conn - start_ep
+                if (est < 0) est = 0
+            }
+            reconnects = (starts > 0 ? starts - 1 : 0)
+            if (failures == 0) errclass = "none"
+            else if (errclass == "") errclass = "other"
+            if (transport == "") transport = "-"
+            if (isreplay == "") isreplay = "-"
+            printf "%s\n%s\n%d\n%d\n%d\n%d\n%d\n%d\n%s\n", \
+                transport, isreplay, est, attempts, successes, failures, reconnects, frag, errclass
+        }
+    ' "$@" 2>/dev/null) || return 1
+    _npd_l1=$(printf '%s\n' "$_npd_out" | sed -n '1p')
+    _npd_l2=$(printf '%s\n' "$_npd_out" | sed -n '2p')
+    _npd_l3=$(printf '%s\n' "$_npd_out" | sed -n '3p')
+    _npd_l4=$(printf '%s\n' "$_npd_out" | sed -n '4p')
+    _npd_l5=$(printf '%s\n' "$_npd_out" | sed -n '5p')
+    _npd_l6=$(printf '%s\n' "$_npd_out" | sed -n '6p')
+    _npd_l7=$(printf '%s\n' "$_npd_out" | sed -n '7p')
+    _npd_l8=$(printf '%s\n' "$_npd_out" | sed -n '8p')
+    _npd_l9=$(printf '%s\n' "$_npd_out" | sed -n '9p')
+    [ "$_npd_l1" = "-" ] || NOTICE_DPI_TRANSPORT=$_npd_l1
+    [ "$_npd_l2" = "-" ] || NOTICE_DPI_IS_REPLAY=$_npd_l2
+    if [ "$_npd_l3" != "-1" ]; then
+        case "$_npd_l3" in ''|*[!0-9]*) ;; *) NOTICE_DPI_ESTABLISH_SEC=$_npd_l3 ;; esac
+    fi
+    for _npd_pair in \
+        "attempts:$_npd_l4" "successes:$_npd_l5" "failures:$_npd_l6" \
+        "reconnects:$_npd_l7" "fragmentor:$_npd_l8"; do
+        _npd_k=${_npd_pair%%:*}
+        _npd_v=${_npd_pair#*:}
+        case "$_npd_v" in
+            ''|*[!0-9]*) _npd_v=0 ;;
+        esac
+        case "$_npd_k" in
+            attempts) NOTICE_DPI_ATTEMPTS=$_npd_v ;;
+            successes) NOTICE_DPI_SUCCESSES=$_npd_v ;;
+            failures) NOTICE_DPI_FAILURES=$_npd_v ;;
+            reconnects) NOTICE_DPI_RECONNECTS=$_npd_v ;;
+            fragmentor) NOTICE_DPI_FRAGMENTOR=$_npd_v ;;
+        esac
+    done
+    case "$_npd_l9" in
+        timeout|refused|reset|eof|dns|tls|network|canceled|other|none)
+            NOTICE_DPI_LAST_ERROR=$_npd_l9 ;;
+        *) NOTICE_DPI_LAST_ERROR="other" ;;
+    esac
     return 0
 }

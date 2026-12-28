@@ -2,6 +2,61 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.4.2 — 2026-12-29
+
+Update reliability and native experimental DPI-protection release. Maintains
+full backward compatibility with `v0.4.0`/`v0.4.1` settings, datastore, NDM
+Proxy status, `schema_version=1` JSON/KV API, transactional updates/rollback,
+and pinned upstream `psiphon-tunnel-core` `v2.0.44`.
+
+### Fixed
+
+- **BusyBox-compatible update/readiness checks (fixes `od: invalid option -- 'A'`):**
+  - Replaced all GNU-only `od` invocations (`od -An -tx1`, `od -An -tu1 -j5 -N1`)
+    in `install.sh` and `bin/psiphon` with `dd` + stock BusyBox-compatible
+    `od -b` parsing plus availability/format validation; SOCKS5 readiness falls
+    back to `ListeningSocksProxyPort` in `client.log` if no compatible `od` is
+    available.
+  - Fixed MIPS ELF endianness detection (`mipsel`/`mips`) under BusyBox `od`.
+  - Fixed the v0.4.1 infinite-update loop: `socks5_greeting_ok` failed under
+    BusyBox `od`, causing activation and rollback verification to fail and
+    leaving an activating transaction that every retry recovered and re-failed.
+  - Audited production scripts for GNU-only system utility options; `df -Pk`,
+    `mktemp -d`, `awk`, `tar -tzf/-tzvf/-xzf`, `sha256sum` and other update-path
+    utilities are BusyBox/Entware compatible.
+  - Added regression suites for BusyBox `od` wrapper, real SOCKS5 checks,
+    `v0.4.0`/`v0.4.1 → v0.4.2` updates, legacy `version=1` and stuck
+    activating transaction recovery, corrupt archive, interrupted download,
+    failed-activation retry, rollback, settings/datastore/autostart preservation
+    and MIPS detection.
+
+### Added
+
+- **Experimental opt-in DPI protection (`DPI_PROTECTION=default|experimental`):**
+  - New documented setting (`default` preserves upstream behavior; old
+    `settings.conf` without the key reads as `default`), CLI `config set/schema`
+    with `restart-service` effect and `restart_required` reporting, TUI
+    `Settings → Proxy settings → DPI protection`, and installer flag
+    `--dpi-protection` (rejected with `--update`).
+  - Centralized profile in `sbin/psiphon-run` using only native
+    `psiphon-tunnel-core` `v2.0.44` configuration fields: initial-connection
+    `Fragmentor*` (1–2 KiB, 64–192 byte writes, 1–5 ms delays),
+    `TLSFragmentClientHelloProbability=1.0`, TLS/Meek ClientHello padding
+    128–512 bytes, OSSH padding 512–8192 bytes, and local diagnostic notices
+    without network parameters. Leaves `LimitTunnelProtocols`,
+    `InitialLimitTunnelProtocols`, `DisableTactics`, Replay and server Tactics
+    untouched; server tactics retain override precedence.
+  - Added safe status diagnostics (`protocol.dpi_protection`,
+    `dpi_protection_active`, `dpi_restart_required`, `transport`, `is_replay`,
+    `establish_sec`, `dial_attempts`, `dial_successes`, `dial_failures`,
+    `reconnects`, `fragmentor_events`, `last_connect_error`) in plain/JSON/KV
+    output and `doctor` guidance, with no raw diagnostic messages, IPs,
+    hostnames, or tokens exposed.
+  - Added `docs/dpi-protection.md` covering upstream parameter semantics,
+    defaults, supported protocols, constraints, Tactics/Replay interaction,
+    enable/disable/diagnostics, limitations (no guarantee against DPI/IP blocks),
+    `v0.4.0`/`v0.4.1` update/bootstrap recovery, and hardware test procedure.
+
 ## 0.4.1 — 2026-12-27
 
 Stabilization and security hardening release (PR #16) addressing all 80 findings

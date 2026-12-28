@@ -144,9 +144,13 @@ if [ -n "$archive" ] && [ "$has_z" = 0 ] && [ -n "$mode" ]; then
     esac
     if [ "$is_gzip" = 0 ] && [ -n "${PSIPHON_TEST_REAL_OD:-}" ]; then
         magic=$(dd if="$archive" bs=1 count=2 2>/dev/null | \
-            "$PSIPHON_TEST_REAL_OD" -An -tx1 2>/dev/null | tr -d ' \t\r\n')
+            "$PSIPHON_TEST_REAL_OD" -b 2>/dev/null | awk 'NF > 1 {
+                for (i = 2; i <= NF; i++) {
+                    if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i
+                }
+            }')
         case "$magic" in
-            1f8b) is_gzip=1 ;;
+            037213) is_gzip=1 ;;
         esac
     fi
     if [ "$is_gzip" = 1 ]; then

@@ -878,6 +878,12 @@ tui_format_setting_value() {
                 TUI_SETTING_DISPLAY="$_tfsv_val MB"
             fi ;;
         MIN_THROUGHPUT_KBPS) TUI_SETTING_DISPLAY="$_tfsv_val KB/s" ;;
+        DPI_PROTECTION)
+            case "$_tfsv_val" in
+                default) ui_t dpi_default; TUI_SETTING_DISPLAY=$UI_MSG ;;
+                experimental) ui_t dpi_experimental; TUI_SETTING_DISPLAY=$UI_MSG ;;
+                *) TUI_SETTING_DISPLAY=$_tfsv_val ;;
+            esac ;;
         CHECK_INTERVAL_SEC|RETRY_INTERVAL_SEC|STARTUP_GRACE_SEC|GOOGLE_CHECK_INTERVAL_SEC|ROTATE_TIMEOUT_SEC|TUNNEL_READY_TIMEOUT_SEC|POST_ROTATE_POLL_SEC)
             TUI_SETTING_DISPLAY="$_tfsv_val s" ;;
         LOG_MAX_KB|LOG_KEEP_KB) TUI_SETTING_DISPLAY="$_tfsv_val KB" ;;
@@ -1124,7 +1130,7 @@ tui_draw_proxy_settings() {
     ui_t ssh_window; ui_card_row "$UI_MSG" "$_tdp_ssh"
     ui_card_end
     printf '\n'
-    _tdp_filter="SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW PROTOCOL_POLICY DISABLE_TACTICS"
+    _tdp_filter="SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW PROTOCOL_POLICY DISABLE_TACTICS DPI_PROTECTION"
     _tdp_i=0
     while IFS="$TUI_TAB" read -r _tdp_k _tdp_v _tdp_d _tdp_a _tdp_e _tdp_ed || [ -n "$_tdp_k" ]; do
         case " $_tdp_filter " in *" $_tdp_k "*) ;; *) continue ;; esac
@@ -2654,7 +2660,7 @@ tui_menu_settings() {
         esac
         tui_trim_input
         case "$TUI_INPUT" in
-            1) tui_settings_list_loop "SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW TUNNEL_POOL_SIZE" proxy ;;
+            1) tui_settings_list_loop "SOCKS_PORT HTTP_ENABLED HTTP_PORT SSH_CHANNEL_WINDOW TUNNEL_POOL_SIZE PROTOCOL_POLICY DISABLE_TACTICS DPI_PROTECTION" proxy ;;
             2) tui_settings_list_loop "WATCHDOG_ENABLED WATCHDOG_MODE WATCHDOG_PROFILE POOL_PROBE_SAMPLES CHECK_INTERVAL_SEC RETRY_INTERVAL_SEC STARTUP_GRACE_SEC DENY_REGIONS FAIL_THRESHOLD BULK_TEST_MB MIN_THROUGHPUT_KBPS GOOGLE_CHECK_INTERVAL_SEC ROTATE_TIMEOUT_SEC TUNNEL_READY_TIMEOUT_SEC POST_ROTATE_POLL_SEC MAX_ROTATIONS_PER_HOUR LOG_MAX_KB LOG_KEEP_KB" watchdog ;;
             3) tui_settings_list_loop "GOMEMLIMIT" memory ;;
             4) tui_menu_autostart ;;

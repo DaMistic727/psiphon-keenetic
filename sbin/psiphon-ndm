@@ -709,11 +709,10 @@ probe_capabilities() {
     NDM_FOREIGN_PROXIES=""
     if find_ndmc; then
         NDM_HAVE_NDMC=1
-        # Initialize shared work dir and timeout detection in parent shell so
-        # command-substitution subshells in check_os_version/check_proxy_component
-        # do not leak /tmp/psiphon-ndm.* directories.
+        # Initialize shared work dir in parent shell so command-substitution
+        # subshells in check_os_version/check_proxy_component do not leak
+        # /tmp/psiphon-ndm.* directories.
         ensure_work_dir || true
-        detect_timeout_mode
         check_os_version || true
         check_proxy_component || true
         scan_proxy_interfaces || true

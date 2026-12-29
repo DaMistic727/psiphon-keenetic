@@ -19,7 +19,8 @@ REL_TESTS=""
 for _at_f in "$TESTS_DIR"/*.sh; do
     _at_base=$(basename "$_at_f")
     case "$_at_base" in
-        test_static.sh|test_p3_audit.sh) continue ;;
+        # Static/gate tests intentionally contain forbidden-pattern strings.
+        test_static.sh|test_p3_audit.sh|compat_gate.sh) continue ;;
     esac
     REL_TESTS="$REL_TESTS tests/$_at_base"
 done

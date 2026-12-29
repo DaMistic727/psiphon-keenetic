@@ -18,7 +18,44 @@ func formatKV(res ProbeResult) string {
 	if res.GL != "" {
 		out += " gl=" + res.GL
 	}
+	if res.Stage != "" {
+		out += " stage=" + res.Stage
+	}
+	if res.Reason != "" {
+		out += " reason=" + res.Reason
+	}
+	if res.DeadlineMs > 0 {
+		out += fmt.Sprintf(" deadline_ms=%d", res.DeadlineMs)
+	}
+	if res.DurationMs > 0 {
+		out += fmt.Sprintf(" duration_ms=%d", res.DurationMs)
+	}
 	return out
+}
+
+func socks5CheckResultToProbeResult(r SOCKS5CheckResult) ProbeResult {
+	verdict := "failed"
+	if r.OK {
+		verdict = "ok"
+	} else if r.ExitCode == ExitInconclusive || r.ExitCode == ExitLocalError {
+		verdict = "inconclusive"
+	}
+	if r.ExitCode == ExitLocalError {
+		verdict = "local-error"
+	}
+	return ProbeResult{
+		OK:               r.OK,
+		Mode:             "socks5",
+		Verdict:          verdict,
+		Detail:           sanitizeDetail(r.Detail),
+		ExitCode:         r.ExitCode,
+		BrowserEmulation: "none",
+		Note:             "LOCAL RFC 1928 method negotiation only; no CONNECT and no WAN required",
+		Stage:            r.Stage,
+		Reason:           r.Reason,
+		DeadlineMs:       r.DeadlineMs,
+		DurationMs:       r.DurationMs,
+	}
 }
 
 func main() {
@@ -60,7 +97,7 @@ func main() {
 	flag.Parse()
 
 	if showVersion {
-		fmt.Printf("psiphon-probe %s (uTLS+HTTP/2, SOCKS5-only, tls-h2-only)\n", version)
+		fmt.Printf("psiphon-probe %s (uTLS+HTTP/2, SOCKS5-only, tls-h2-only, ops=socks5-check-v1)\n", version)
 		os.Exit(0)
 	}
 
@@ -72,6 +109,15 @@ func main() {
 			ExitCode:         ExitLocalError,
 			BrowserEmulation: "tls-h2-only",
 		}, kvMode)
+	}
+
+	if mode == "socks5" || mode == "socks5-check" {
+		// CheckSOCKS5 owns the strict absolute connect/write/read deadline.
+		// The outer context is a safety net one second later.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec+1)*time.Second)
+		res := CheckSOCKS5(ctx, socksAddr, time.Duration(timeoutSec)*time.Second)
+		cancel()
+		emitAndExit(socks5CheckResultToProbeResult(res), kvMode)
 	}
 
 	rootCAs, err := LoadRootCAs(caFile)

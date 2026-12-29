@@ -2,6 +2,86 @@
 
 All notable changes to `psiphon-keenetic` are documented in this file.
 
+## 0.4.3 — 2026-12-29
+
+Compatibility and update-transaction reliability release. Fixes the regressions
+that left Netcraze NC-1812 (BusyBox 1.38, minimal Entware) unable to update in
+`v0.4.1`/`v0.4.2`, moves SOCKS5 readiness to a single Go helper, and adds a
+minimal Keenetic compatibility CI profile. No new user features; upstream
+`psiphon-tunnel-core` remains pinned to `v2.0.44` with the downstream security
+patch. Physical NC-1812 verification is still required (documented limitation).
+
+### Fixed
+
+- **Unified SOCKS5 readiness helper (`cmd/psiphon-probe --mode socks5`):**
+  - Implemented strict RFC 1928 method negotiation in Go standard library
+    (`net` + absolute connect/write/read deadline), loopback-only target,
+    structured JSON/KV result fields (`verdict`, `detail`, `stage`, `reason`,
+    `deadline_ms`, `duration_ms`) and exit codes; no upstream `CONNECT`, no
+    WAN requirement. Capability advertised by `--version` is
+    `ops=socks5-check-v1`.
+  - Removed the shell `nc -w`/`timeout`/`dd`/`od -b` and log-fallback checks
+    from `install.sh` and `bin/psiphon`. `lib/health.sh` is the single shell
+    wrapper with an outer watchdog; `tools/sync-health.sh` keeps embedded
+    copies in sync. Missing, corrupted or incompatible helpers fail closed and
+    never count as a successful health check.
+  - Core release archives now bundle `sbin/psiphon-probe` with a
+    `PSIPHON_PROBE_SHA256` manifest entry. The installer verifies the archive
+    SHA-256, manifest helper hash, staged copy and capability before
+    activation; it snapshots a compatible helper for rollback/recovery.
+  - Legacy `<0.4.3` transactions with no installed helper recover with an
+    explicit "readiness unverified" warning; new-version recovery/rollback
+    fails closed if its helper is unavailable. Both auth/relay logic and
+    readiness remain compatible with `DPI_PROTECTION=experimental`.
+- **Detailed readiness diagnostics & slow MIPS window:** failures now report
+  `instance`, `stage`, `detail`, `supervisor_pid`, `client_pid`, `state`,
+  `identity`, `generation`, `port`, `socket_inode`, `helper`, `helper_error`,
+  `elapsed`, `samples` (no secrets/tokens); fast-fail on dead supervisor,
+  `backoff`/`error`/`stopped` or non-empty `last_exit`; default 30s readiness
+  window (`PSIPHON_READINESS_TIMEOUT_SEC` 5..300) with 3 stable samples,
+  handling slow MIPS starts without hiding real service failures.
+- **Full BusyBox/Entware compatibility audit:**
+  - Removed remaining external `timeout(1)` usage from NDM scans (`bin/psiphon`,
+    `uninstall.sh`, `sbin/psiphon-ndm`) in favor of portable background
+    wait/TERM/KILL escalation; no `nc`/`timeout`/GNU `od` calls remain in
+    production scripts.
+  - Kept only BusyBox-compatible `od -b` for MIPS ELF byte detection, verified
+    `df -Pk`, `tar -tzf/-tzvf/-xzf`, `mktemp`, `awk`, `sed`, `grep`, `tr`,
+    `readlink`, `stat`, `/proc` and staging semantics; documented the minimal
+    environment contract and full matrix in `docs/compatibility.md`.
+  - Added `psiphon-probe` link lifecycle handling to install, CLI, init, fresh
+    rollback/recovery and uninstall (including `--keep-config` pruning safety).
+- **Release/test hardening:**
+  - Added `tests/compat_gate.sh` static gate for forbidden GNU/desktop commands
+    and legacy readiness bypasses; added `tests/test_v043_keenetic_compat.sh`
+    (restricted PATH with `nc` only IP/PORT, no `timeout`, no GNU `od`/coreutils,
+    reproduces v0.4.1/v0.4.2 failures, covers fresh install, every old-version
+    upgrade, stuck `0.4.0 → 0.4.2` recovery, rollback, multi-instance, slow
+    start, hung/invalid SOCKS5, missing/corrupt/incompatible helper, data/DPI
+    preservation, no-WAN health check).
+  - CI builds a static host probe helper for shell integration tests (Alpine
+    full suite and BusyBox job) and adds a required `compat-keenetic` Alpine
+    profile without GNU coreutils/findutils/diffutils/netcat-openbsd/timeout.
+    `cmd/psiphon-probe` gains Go unit/race coverage for valid replies, EOF,
+    short reads, refused/timeout/cancel, bad version, unsupported method and
+    bounded helper execution.
+
+### Documentation
+
+- Added `docs/compatibility.md` (component/utility compatibility matrix,
+  checks, issues, fixes, limitations and tests),
+  `docs/upgrading-and-recovery.md` (upgrade/bootstrap/recovery procedures,
+  damaged transaction repair), `.github/release-notes/v0.4.3.md`, updated
+  README, DPI/hardware test docs, and v0.4.3 hardware test `T-27`.
+
+### Known limitations
+
+- Physical Netcraze NC-1812/AArch64 verification of v0.4.3 remains pending;
+  CI/emulation results do not prove hardware compatibility.
+- Keenetic/BusyBox builds that omit `tail -c` (standard Keenetic 1.38 includes
+  `FANCY_TAIL`) are outside the supported contract.
+- NDM Proxy remains experimental; physical NDM test is still required.
+
 ## 0.4.2 — 2026-12-29
 
 Update reliability and native experimental DPI-protection release. Maintains

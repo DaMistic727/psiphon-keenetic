@@ -17,21 +17,33 @@
 
 ## Требования и архитектуры
 
-- Keenetic с установленным **Entware** и `curl`.
+- KeeneticOS/NetcrazeOS с установленным **Entware** (`/opt`), штатным
+  `/bin/sh`/BusyBox `ash`, `curl` и `ca-certificates`, а также `opkg` для
+  установки предварительных пакетов (и `sha256sum` в BusyBox/Entware либо
+  `openssl`).
 - Свободное место в `/opt`: от 50 МБ, в `/tmp` (tmpfs): от 20 МБ.
+- **Не требуются:** GNU coreutils, GNU `od`/`find`/`xargs`, полноценный
+  netcat, `timeout`, `jq`, `flock`, `pgrep`, `pidof`, `ss`/`netstat`,
+  systemd или GUI. Проверка готовности SOCKS5 выполняется встроенным в
+  основной архив Go-бинарником `sbin/psiphon-probe` (RFC 1928 method
+  negotiation с жёстким deadline; без WAN и без `nc`/`timeout`/`od`/`dd`).
 - **Поддерживаемые архитектуры:**
-  - `aarch64` — проверено на реальном железе.
-  - `armv7`, `mipsel`, `mips` — собраны и проверены в QEMU (*experimental*, приветствуется обратная связь на роутерах со 128 МБ ОЗУ).
+  - `aarch64` — эмуляция/QEMU и CI; физическая проверка Netcraze NC-1812
+    выполняется отдельно (см. `docs/hardware-field-test-nc1812.md`).
+  - `armv7`, `mipsel`, `mips` — собраны и проверены в QEMU (*experimental*,
+    приветствуется обратная связь на роутерах со 128 МБ ОЗУ).
+- Полный минимальный контракт окружения и матрица совместимости:
+  [docs/compatibility.md](docs/compatibility.md).
 
 ## Установка
 
-Перед запуском загрузите `install.sh` полностью во временный каталог и проверьте его контрольную сумму SHA-256 по независимо полученному значению из релиза (`SHA256SUMS` на странице [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/tag/v0.4.2)):
+Перед запуском загрузите `install.sh` полностью во временный каталог и проверьте его контрольную сумму SHA-256 по независимо полученному значению из релиза (`SHA256SUMS` на странице [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/tag/v0.4.3)):
 
 ```sh
 (
     set -eu
     umask 077
-    ver=0.4.2
+    ver=0.4.3
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     : "${INSTALL_SHA256:?set INSTALL_SHA256 from an independently verified SHA256SUMS first}"
     dir=$(mktemp -d /tmp/psiphon-bootstrap.XXXXXX)
@@ -147,7 +159,7 @@ JSON (`psiphon status --json`, schema v1) содержит поля `state`, `st
 - **Политика протоколов (`PROTOCOL_POLICY`):** `dpi-auto` (по умолчанию, DPI-устойчивый режим с тактиками), `no-inproxy` (исключает волонтёрские `INPROXY-*`) или `direct-tcp` (только прямые TCP-протоколы).
 - **Экспериментальная DPI-защита (`DPI_PROTECTION`):** `default` (по умолчанию, штатное поведение Psiphon) или `experimental` (опциональный профиль нативной фрагментации начального участка соединения, TLS ClientHello fragmentation, TLS/Meek padding и OSSH padding). Не добавляет демонов/зависимостей и не требует WARP/Zapret; подробности, параметры и ограничения — в [docs/dpi-protection.md](docs/dpi-protection.md).
 
-> Примечание: функции Watchdog 2.0 (`v0.3.0`), Advanced Networking (`v0.4.0`, включая `experimental` NDM Proxy), стабилизационные исправления аудита (`v0.4.1`) и исправление BusyBox-совместимости обновлений/экспериментальная DPI-защита (`v0.4.2`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`/`od`, Go `-race`, `govulncheck`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом (см. [docs/hardware-field-test-nc1812.md](docs/hardware-field-test-nc1812.md) и [docs/dpi-protection.md](docs/dpi-protection.md)).
+> Примечание: функции Watchdog 2.0 (`v0.3.0`), Advanced Networking (`v0.4.0`, включая `experimental` NDM Proxy), стабилизационные исправления аудита (`v0.4.1`), исправление BusyBox-совместимости обновлений/экспериментальная DPI-защита (`v0.4.2`) и системный аудит совместимости/переход readiness на Go-helper (`v0.4.3`) прошли автоматизированную и эмулируемую проверку (`dash`, Alpine BusyBox `ash`, minimal BusyBox `tar`/`od`, Go `-race`, `govulncheck`, QEMU user-mode для `aarch64`/`armv7`/`mipsel`/`mips`); полевое тестирование на реальном роутере Keenetic/Netcraze планируется отдельным этапом (см. [docs/hardware-field-test-nc1812.md](docs/hardware-field-test-nc1812.md) и [docs/dpi-protection.md](docs/dpi-protection.md)).
 
 ### Экспериментальная DPI-защита (`DPI_PROTECTION`)
 
@@ -181,7 +193,7 @@ psiphon restart
 
 > Улучшенная фрагментация **не гарантирует** обход ТСПУ/DPI и не помогает при
 > блокировке по IP-адресу; эффективность нужно проверять на конкретной сети.
-> Новый режим — экспериментальный, сам релиз `v0.4.2` является стабильным.
+> Новый режим — экспериментальный, сам релиз `v0.4.3` является стабильным.
 
 ### Обновление, rollback и транзакции
 
@@ -191,15 +203,22 @@ psiphon restart
 - `psiphon rollback` переключает указатель и симлинки на предыдущую версию, сохраняя состояние сервиса; без предыдущей версии команда возвращает ошибку.
 - Прерванное обновление/SIGKILL восстанавливается при следующем запуске `install.sh`, `psiphon start`/`update`/`rollback` или standalone init-скрипта. Для повторной установки с явными флагами конфигурации прежний `settings.conf` заранее сохраняется в защищённый snapshot и восстанавливается при откате/после SIGKILL; ошибка восстановления backup/snapshot не маскируется под успешный recovery.
 - `psiphon update --check` только проверяет доступную версию и не скачивает установщик.
-- **Переход с `v0.4.0`/`v0.4.1`:** ошибка `od: invalid option -- 'A'` в v0.4.1
-  была вызвана GNU-опциями `od` (`-A/-t/-j/-N`), отсутствующими в штатном
-  BusyBox на Keenetic. В `v0.4.2` все проверки переведены на `dd` + `od -b`
-  (с fallback на `ListeningSocksProxyPort`), поэтому старый CLI, скачавший
-  `install.sh` v0.4.2, успешно обновляется; незавершённые транзакции
-  `v0.4.0` (`version=1`) восстанавливаются автоматически. Если старый CLI не
-  может завершить восстановление, запустите проверенный `install.sh` v0.4.2
-  напрямую с `--update --version 0.4.2` — команда и проверка SHA-256 приведены
-  в [docs/dpi-protection.md](docs/dpi-protection.md).
+- **Переход с `v0.4.0`/`v0.4.1`/`v0.4.2` и системное исправление v0.4.3:**
+  в v0.4.1 использовались GNU-опции `od` (`-A/-t/-j/-N`), а в v0.4.2
+  проверка SOCKS5 всё ещё зависела от `nc -w` и `timeout`, которых нет в
+  штатном BusyBox Keenetic 1.38 (`nc` принимает только `IPADDR PORT`,
+  `timeout` отсутствует). Из-за ложного отрицательного результата активация и
+  rollback завершались ошибкой `service did not become viable`, оставляя
+  транзакцию `activating`. В v0.4.3 handshake перенесён в единый Go-helper
+  `cmd/psiphon-probe` (`--mode socks5`, capability `ops=socks5-check-v1`);
+  helper входит в основной архив, проверяется по SHA-256 из manifest,
+  копируется в staging для активации/rollback и не требует `nc`/`timeout`/
+  `od`/`dd`. Отсутствующий/несовместимый/повреждённый helper завершает
+  проверку ошибкой (никогда не считается успешным health check). Диагностика
+  readiness содержит `stage`, `detail`, PID/state/identity/generation,
+  порт/inode и helper. Подробная процедура обновления, bootstrap для
+  зависшей транзакции `0.4.0 → 0.4.2` и восстановления повреждённых
+  транзакций: [docs/upgrading-and-recovery.md](docs/upgrading-and-recovery.md).
 
 ### Ротация сервера (ограничение)
 
@@ -221,7 +240,7 @@ psiphon restart
 (
     set -eu
     umask 077
-    ver=0.4.2
+    ver=0.4.3
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     : "${UNINSTALL_SHA256:?set UNINSTALL_SHA256 from an independently verified SHA256SUMS first}"
     dir=$(mktemp -d /tmp/psiphon-uninstall.XXXXXX)
@@ -304,9 +323,22 @@ psiphon config set GOMEMLIMIT 96MiB --apply
 
 По умолчанию используется `TUNNEL_POOL_SIZE=1`. Значения `2..8` открывают несколько параллельных upstream-туннелей на один SOCKS5-порт, увеличивая пропускную способность и расход RAM (`~16 MiB` на дополнительный туннель). Watchdog 2.0 отслеживает частичную деградацию (`pool_degraded`) и выполняет многократные trace-пробы (`POOL_PROBE_SAMPLES`) для выявления нежелательных стран в пуле.
 
-### Опциональный `psiphon-probe` (`uTLS` + HTTP/2)
+### Встроенный `psiphon-probe`: SOCKS5 readiness и опциональный `uTLS` (`uTLS` + HTTP/2)
 
-Стандартный лёгкий режим по умолчанию — `PROBE_ENGINE=curl` (нулевые дополнительные зависимости и нулевой расход места). При необходимости можно скачать отдельный статический архив `psiphon-probe-0.4.2-<arch>.tar.gz` (`aarch64`, `armv7`, `mipsel` или `mips`) со страницы [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/latest), проверить контрольную сумму по `SHA256SUMS` и установить бинарник в `/opt/sbin/psiphon-probe`:
+Начиная с `v0.4.3` основной архив содержит статический Go-бинарник
+`sbin/psiphon-probe` (симлинк `/opt/sbin/psiphon-probe` создаётся
+установщиком) — единую реализацию локальной проверки SOCKS5 readiness
+(`ops=socks5-check-v1`). Он не требует Python/Node/`nc`/`timeout` и работает
+без WAN. Для обновлений с `v0.4.0`–`v0.4.2` новый helper берётся из
+проверенного staging-архива.
+
+Стандартный лёгкий режим проверок Watchdog остаётся `PROBE_ENGINE=curl`
+(дополнительные сетевые проверки не обязательны). Для браузерного
+TLS-имперсонейта (`PROBE_ENGINE=utls`) можно отдельно скачать статический
+архив `psiphon-probe-0.4.3-<arch>.tar.gz` (`aarch64`, `armv7`, `mipsel` или
+`mips`) со страницы [релизов](https://github.com/DaMistic727/psiphon-keenetic/releases/latest),
+проверить контрольную сумму по `SHA256SUMS` и заменить `/opt/sbin/psiphon-probe`
+(бинарник обязан поддерживать capability `ops=socks5-check-v1`):
 
 ```sh
 ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
@@ -314,7 +346,7 @@ ARCH=aarch64   # aarch64 | armv7 | mipsel | mips
     set -eu
     umask 077
     case "$ARCH" in aarch64|armv7|mipsel|mips) ;; *) echo "unsupported ARCH: $ARCH" >&2; exit 2 ;; esac
-    ver=0.4.2
+    ver=0.4.3
     base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
     name="psiphon-probe-${ver}-${ARCH}"
     dir=$(mktemp -d /tmp/psiphon-probe.XXXXXX)
@@ -364,6 +396,7 @@ psiphon ndm remove --yes     # безопасно удаляет только и
 - `settings.conf` и шаблон читаются только как данные, shell-команды из них не выполняются.
 - Сообщения об уязвимостях — через GitHub Security Advisories, см. [SECURITY.md](SECURITY.md).
 - Известные ограничения и результаты аудита v0.1.3 — в [V0.1.3_REPORT.md](V0.1.3_REPORT.md).
+- Минимальный контракт окружения, compat matrix и ссылки на регрессионные тесты v0.4.3 — в [docs/compatibility.md](docs/compatibility.md); обновление и восстановление транзакций — в [docs/upgrading-and-recovery.md](docs/upgrading-and-recovery.md).
 
 ## Устранение неполадок
 
@@ -375,9 +408,16 @@ psiphon ndm remove --yes     # безопасно удаляет только и
 
 Предыдущее обновление было прервано. Команда восстановит последнюю подтверждённую версию (и перезапустит сервис, если он был запущен). Проверьте результат через `psiphon doctor` и `psiphon status`.
 
-**Обновление с `v0.4.0`/`v0.4.1` и ошибка `od: invalid option -- 'A'`**
+**Обновление с `v0.4.0`/`v0.4.1`/`v0.4.2`: `od: invalid option -- 'A'`, `nc -w`, `timeout`, `service did not become viable`**
 
-В `v0.4.1` проверка готовности SOCKS5 использовала GNU-опции `od`, которых нет в BusyBox Keenetic. Обновляйтесь на `v0.4.2`: новый `install.sh` совместим с BusyBox, восстанавливает прерванную транзакцию и сохраняет настройки/datastore. Если `psiphon update` на старом релизе не может завершить восстановление, выполните bootstrap-команду из [docs/dpi-protection.md](docs/dpi-protection.md) (`install.sh --update --version 0.4.2` после проверки SHA-256).
+В `v0.4.1` использовались GNU-опции `od`, а в `v0.4.2` — `nc -w`/`timeout` и
+разбор `od`/`dd`; в штатном BusyBox Keenetic 1.38 их нет. В `v0.4.3`
+readiness SOCKS5 выполняет встроенный Go-helper `psiphon-probe` с
+`ops=socks5-check-v1`, проверяемый по SHA-256 и используемый также при
+rollback. Обновляйтесь на `v0.4.3`; если старый CLI/транзакция не
+восстанавливаются, выполните bootstrap-команду из
+[docs/upgrading-and-recovery.md](docs/upgrading-and-recovery.md)
+(`install.sh --update --version 0.4.3` после проверки SHA-256).
 
 **`psiphon wait` завершился по таймауту**
 

@@ -244,7 +244,7 @@ assert_eq "A-36: current rolled back to 0.4.0 after non-listening core" "0.4.0" 
 # A-36 (targeted): SOCKS5 protocol readiness & foreign-listener rejection
 # ---------------------------------------------------------------------------
 printf '\n--- A-36 (targeted): real SOCKS5 greeting readiness & rollback ownership ---\n'
-if command -v nc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1; then
     _a36_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     a36_make_core_release() {
         _a36_ver=$1
@@ -371,33 +371,14 @@ EOF
     assert_rc "A-36 (targeted): update succeeds with real SOCKS5 responder 0.4.3" 0 "$WD_RC"
     assert_eq "A-36 (targeted): current advanced to 0.4.3" "0.4.3" "$(cat "$P3_CURRENT_FILE")"
     p3_stop_service
-elif command -v nc >/dev/null 2>&1 && nc --help 2>&1 | grep -q BusyBox; then
-    # Direct BusyBox nc SOCKS5 greeting unit verification when python3 is unavailable
+else
+    # Direct helper-backed SOCKS5 readiness wrapper verification when neither
+    # the full update fixtures nor python3/nc are available.
     _a36_fn="$(mktemp "${TMPDIR:-/tmp}/a36fn.XXXXXX")"
-    awk '/^socks5_greeting_ok\(\)/,/^}/ { print }' "$REPO_DIR/install.sh" > "$_a36_fn"
-    (printf '\005\000'; sleep 1) | nc -l -p 18942 >/dev/null 2>&1 &
-    _ncp=$!
-    sleep 1
+    awk '/^# >>> psiphon-health/,/^# <<< psiphon-health/' "$REPO_DIR/install.sh" > "$_a36_fn"
     # shellcheck disable=SC2016  # $1 expands inside subshell
-    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18942' sh "$_a36_fn"
-    assert_rc "A-36 (BusyBox nc): socks5_greeting_ok accepts 0500 reply" 0 "$?"
-    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
-
-    (printf 'HTTP/1.1 400\r\n'; sleep 1) | nc -l -p 18943 >/dev/null 2>&1 &
-    _ncp=$!
-    sleep 1
-    # shellcheck disable=SC2016  # $1 expands inside subshell
-    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18943' sh "$_a36_fn"
-    assert_ne "A-36 (BusyBox nc): socks5_greeting_ok rejects HTTP reply" "0" "$?"
-    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
-
-    sleep 5 | nc -l -p 18944 >/dev/null 2>&1 &
-    _ncp=$!
-    sleep 1
-    # shellcheck disable=SC2016  # $1 expands inside subshell
-    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; socks5_greeting_ok default 18944' sh "$_a36_fn"
-    assert_ne "A-36 (BusyBox nc): socks5_greeting_ok rejects hung TCP listener" "0" "$?"
-    kill -KILL "$_ncp" 2>/dev/null || true; wait "$_ncp" 2>/dev/null || true
+    PSIPHON_VERIFY_SOCKS5_HANDSHAKE=1 "$TEST_SHELL_BIN" -c '. "$1"; health_socks5_check "$2" 18942 2' sh "$_a36_fn" "$REPO_DIR/tests/mock-psiphon-probe.sh"
+    assert_rc "A-36 (helper wrapper): rejects unreachable SOCKS5 port" "$?" 1
     rm -f "$_a36_fn"
 fi
 

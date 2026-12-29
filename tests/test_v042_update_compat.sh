@@ -130,7 +130,7 @@ restore_path
 # ---------------------------------------------------------------------------
 # Fresh v0.4.2 install + updates from v0.4.0 / v0.4.1 with real SOCKS5 check
 # ---------------------------------------------------------------------------
-if command -v nc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1; then
     printf '\n--- v0.4.2 fresh install and v0.4.0/v0.4.1 -> v0.4.2 under BusyBox od ---\n'
     SPORT=$(find_free_port)
     assert_ne "free SOCKS test port allocated" "" "$SPORT"
@@ -408,7 +408,7 @@ TXN
     p3_stop_service
     restore_path
 else
-    printf '\n--- skipping real SOCKS5 update scenarios (need nc + python3) ---\n'
+    printf '\n--- skipping real SOCKS5 update scenarios (need python3) ---\n'
 fi
 
 # ---------------------------------------------------------------------------

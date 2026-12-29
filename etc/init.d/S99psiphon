@@ -1560,6 +1560,21 @@ init_link_links_for() {
             esac
         fi
     done
+    if [ -f "$_ill_base/sbin/psiphon-probe" ]; then
+        init_link_one "$SBIN_DIR/psiphon-probe" "$_ill_base/sbin/psiphon-probe" || return 1
+    elif [ -L "$SBIN_DIR/psiphon-probe" ]; then
+        _ill_old="$(readlink "$SBIN_DIR/psiphon-probe" 2>/dev/null || true)"
+        case "$_ill_old" in
+            "$LIB_DIR"/*/sbin/psiphon-probe)
+                if [ ! -f "$SBIN_DIR/psiphon-probe" ]; then
+                    rm -f "$SBIN_DIR/psiphon-probe" || return 1
+                fi
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    fi
     init_link_one "$SBIN_DIR/psiphon-tunnel-core" "$_ill_base/sbin/psiphon-tunnel-core" || return 1
     init_link_one "$INIT_DEST" "$_ill_base/etc/init.d/S99psiphon" || return 1
     init_link_one "$TEMPLATE_LINK" "$_ill_base/etc/psiphon/psiphon.config.in" || return 1
@@ -1801,6 +1816,21 @@ init_recover_transaction() {
             return 1
         fi
         if init_valid_version "$_irt_from"; then
+            if [ -r "$LIB_DIR/$_irt_from/manifest" ] && \
+               grep -q '^PSIPHON_PROBE_SHA256=' "$LIB_DIR/$_irt_from/manifest" 2>/dev/null; then
+                _irt_probe=""
+                for _irt_pc in "$SBIN_DIR/psiphon-probe" "$LIB_DIR/$_irt_from/sbin/psiphon-probe"; do
+                    if [ -f "$_irt_pc" ] && [ -x "$_irt_pc" ] && \
+                       "$_irt_pc" --version 2>/dev/null | grep -F -q 'ops=socks5-check-v1'; then
+                        _irt_probe="$_irt_pc"
+                        break
+                    fi
+                done
+                if [ -z "$_irt_probe" ]; then
+                    echo "psiphon: cannot recover transaction: compatible SOCKS5 helper unavailable" >&2
+                    return 1
+                fi
+            fi
             init_write_current "$_irt_from" || return 1
             init_link_links_for "$_irt_from" || return 1
             if ! init_remove_transaction_file; then
@@ -1839,6 +1869,7 @@ init_recover_transaction() {
         "$SBIN_DIR/psiphon-watchdog" \
         "$SBIN_DIR/psiphon-watchdogd" \
         "$SBIN_DIR/psiphon-tunnel-core" \
+        "$SBIN_DIR/psiphon-probe" \
         "$SBIN_DIR/psiphon-check-youtube" \
         "$SBIN_DIR/psiphon-check-gemini" \
         "$SBIN_DIR/psiphon-check-custom" \

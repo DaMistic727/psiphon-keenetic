@@ -5,6 +5,31 @@
 # and records every invocation under $P3_MOCK_CONF/core.log when configured.
 # shellcheck disable=SC2329  # trap handler is invoked by signal
 
+# Resolve versioned script directory even when invoked through /opt/sbin symlink.
+_fc_self=$0
+_fc_hops=0
+while [ -L "$_fc_self" ] && [ "$_fc_hops" -lt 10 ]; do
+    _fc_link=$(readlink "$_fc_self" 2>/dev/null || true)
+    [ -n "$_fc_link" ] || break
+    case "$_fc_link" in
+        /*) _fc_self=$_fc_link ;;
+        *) _fc_self="${_fc_self%/*}/$_fc_link" ;;
+    esac
+    _fc_hops=$((_fc_hops + 1))
+done
+_fc_dir=${_fc_self%/*}
+if [ -r "$_fc_dir/.start-delay" ]; then
+    IFS= read -r _fc_delay < "$_fc_dir/.start-delay" || _fc_delay=""
+    case "$_fc_delay" in ''|*[!0-9]*) ;; *) sleep "$_fc_delay" ;; esac
+fi
+if [ -r "$_fc_dir/.socks5-mode" ]; then
+    IFS= read -r _fc_mode < "$_fc_dir/.socks5-mode" || _fc_mode=""
+    if [ -n "$_fc_mode" ]; then
+        PSIPHON_FAKE_SOCKS5_MODE=$_fc_mode
+        export PSIPHON_FAKE_SOCKS5_MODE
+    fi
+fi
+
 _fc_bound_ino=""
 if [ "${1:-}" = "--fake-bound" ] && [ "$#" -ge 2 ]; then
     _fc_bound_ino=$2
@@ -43,7 +68,7 @@ fi
 if [ "${PSIPHON_FAKE_NO_LISTEN:-0}" != "1" ] && [ -z "$_fc_bound_ino" ] && [ -n "$_fc_socks" ]; then
     if [ -d /proc/self/fd ] && command -v python3 >/dev/null 2>&1; then
         exec python3 -c '
-import os, socket, sys
+import os, socket, sys, time
 
 script = sys.argv[1]
 socks_port = int(sys.argv[2])
@@ -51,7 +76,8 @@ http_port = int(sys.argv[3]) if sys.argv[3] else 0
 orig_args = sys.argv[4:]
 tcp_file = os.environ.get("PSIPHON_NET_TCP_FILE", "")
 use_mock_table = bool(tcp_file and tcp_file != "/proc/net/tcp")
-serve_socks = os.environ.get("PSIPHON_FAKE_SOCKS5", "0") == "1"
+serve_socks = os.environ.get("PSIPHON_FAKE_SOCKS5", "1") == "1"
+serve_mode = os.environ.get("PSIPHON_FAKE_SOCKS5_MODE", "ok")
 
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -94,7 +120,19 @@ if serve_socks:
             try:
                 conn.settimeout(1)
                 data = conn.recv(3)
-                if data == b"\x05\x01\x00":
+                if serve_mode == "hang":
+                    time.sleep(3)
+                elif serve_mode == "http":
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                elif serve_mode == "eof":
+                    pass
+                elif serve_mode == "short":
+                    conn.sendall(b"\x05")
+                elif serve_mode == "badversion":
+                    conn.sendall(b"\x04\x00")
+                elif serve_mode == "unsupported":
+                    conn.sendall(b"\x05\x02")
+                elif data == b"\x05\x01\x00":
                     conn.sendall(b"\x05\x00")
                     try:
                         conn.recv(1)
@@ -113,7 +151,8 @@ os.execv("/bin/sh", ["/bin/sh", script, "--fake-bound", str(ino)] + orig_args)
 ' "$0" "$_fc_socks" "${_fc_http:-}" "$@"
     elif [ -n "${PSIPHON_NET_TCP_FILE:-}" ] && [ "$PSIPHON_NET_TCP_FILE" != "/proc/net/tcp" ]; then
         _fc_socks_pid=""
-        if [ "${PSIPHON_FAKE_SOCKS5:-0}" = "1" ] && command -v python3 >/dev/null 2>&1; then
+        if [ "${PSIPHON_FAKE_NO_LISTEN:-0}" != "1" ] && \
+           [ "${PSIPHON_FAKE_SOCKS5:-1}" = "1" ] && command -v python3 >/dev/null 2>&1; then
             python3 -c '
 import os, socket, sys, time
 port = int(sys.argv[1])
@@ -123,6 +162,7 @@ s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
 s.listen(8)
 s.settimeout(0.25)
+serve_mode = os.environ.get("PSIPHON_FAKE_SOCKS5_MODE", "ok")
 while True:
     try:
         os.kill(ppid, 0)
@@ -137,7 +177,19 @@ while True:
     try:
         conn.settimeout(1)
         data = conn.recv(3)
-        if data == b"\x05\x01\x00":
+        if serve_mode == "hang":
+            time.sleep(3)
+        elif serve_mode == "http":
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        elif serve_mode == "eof":
+            pass
+        elif serve_mode == "short":
+            conn.sendall(b"\x05")
+        elif serve_mode == "badversion":
+            conn.sendall(b"\x04\x00")
+        elif serve_mode == "unsupported":
+            conn.sendall(b"\x05\x02")
+        elif data == b"\x05\x01\x00":
             conn.sendall(b"\x05\x00")
             try:
                 conn.recv(1)

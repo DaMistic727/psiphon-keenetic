@@ -2901,27 +2901,23 @@ check_live_ndm_bindings() {
         return 1
     }
     _ulnb_rc=0
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$_ulnb_to" "$UN_NDMC_BIN" -c "show running-config" > "$_ulnb_tmp" 2>/dev/null || _ulnb_rc=$?
+    "$UN_NDMC_BIN" -c "show running-config" > "$_ulnb_tmp" 2>/dev/null &
+    _ulnb_pid=$!
+    _ulnb_w=0
+    while pid_alive "$_ulnb_pid" && [ "$_ulnb_w" -lt "$_ulnb_to" ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        _ulnb_w=$((_ulnb_w + 1))
+    done
+    if pid_alive "$_ulnb_pid"; then
+        kill -TERM "$_ulnb_pid" 2>/dev/null || true
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        kill -KILL "$_ulnb_pid" 2>/dev/null || true
+        wait "$_ulnb_pid" 2>/dev/null || true
+        _ulnb_rc=124
     else
-        "$UN_NDMC_BIN" -c "show running-config" > "$_ulnb_tmp" 2>/dev/null &
-        _ulnb_pid=$!
-        _ulnb_w=0
-        while pid_alive "$_ulnb_pid" && [ "$_ulnb_w" -lt "$_ulnb_to" ]; do
-            sleep 1 &
-            wait $! 2>/dev/null || true
-            _ulnb_w=$((_ulnb_w + 1))
-        done
-        if pid_alive "$_ulnb_pid"; then
-            kill -TERM "$_ulnb_pid" 2>/dev/null || true
-            sleep 1 &
-            wait $! 2>/dev/null || true
-            kill -KILL "$_ulnb_pid" 2>/dev/null || true
-            wait "$_ulnb_pid" 2>/dev/null || true
-            _ulnb_rc=124
-        else
-            wait "$_ulnb_pid" 2>/dev/null || _ulnb_rc=$?
-        fi
+        wait "$_ulnb_pid" 2>/dev/null || _ulnb_rc=$?
     fi
     if [ "$_ulnb_rc" -ne 0 ] || [ ! -s "$_ulnb_tmp" ]; then
         rm -f "$_ulnb_tmp" 2>/dev/null || true

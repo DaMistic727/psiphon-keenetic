@@ -37,6 +37,10 @@ type ProbeResult struct {
 	ExitCode         int    `json:"exit_code"`
 	BrowserEmulation string `json:"browser_emulation"`
 	Note             string `json:"note"`
+	Stage            string `json:"stage,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	DeadlineMs       int64  `json:"deadline_ms,omitempty"`
+	DurationMs       int64  `json:"duration_ms,omitempty"`
 }
 
 // ProbeConfig controls probe behavior and endpoints (overridable in unit tests).

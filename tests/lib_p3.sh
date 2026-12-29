@@ -42,7 +42,7 @@ p3_build_sysbin() {
         env expr false find grep gzip gunzip head hostname id install ln ls \
         mkdir mktemp mv od openssl ps pwd readlink rm rmdir sed sh sha256sum \
         shasum sleep sort stat sync tail tar tee touch tr true uname uniq wc \
-        xargs yes zcat
+        xargs yes zcat python3
     do
         _p3p=$(PATH="$BASE_PATH" command -v "$_p3t" 2>/dev/null || true)
         case "$_p3p" in
@@ -220,16 +220,30 @@ p3_build_archive() {
                 printf 'exit 1\n'
             } > "$_pba_root/sbin/psiphon-tunnel-core"
             ;;
+        slow_start)
+            cp "$TESTS_DIR/fake-client-p3.sh" "$_pba_root/sbin/psiphon-tunnel-core" || return 1
+            printf '5\n' > "$_pba_root/sbin/.start-delay"
+            ;;
+        socks_hang|socks_http|socks_short|socks_eof|socks_badversion|socks_unsupported)
+            cp "$TESTS_DIR/fake-client-p3.sh" "$_pba_root/sbin/psiphon-tunnel-core" || return 1
+            printf '%s\n' "${_pba_client#socks_}" > "$_pba_root/sbin/.socks5-mode"
+            ;;
         *)
             echo "p3_build_archive: unknown client mode $_pba_client" >&2
             return 1
             ;;
     esac
+    if [ -n "${PSIPHON_TEST_PROBE_BIN:-}" ] && [ -x "$PSIPHON_TEST_PROBE_BIN" ]; then
+        cp "$PSIPHON_TEST_PROBE_BIN" "$_pba_root/sbin/psiphon-probe" || return 1
+    else
+        cp "$TESTS_DIR/mock-psiphon-probe.sh" "$_pba_root/sbin/psiphon-probe" || return 1
+    fi
     cp "$REPO_DIR/etc/init.d/S99psiphon" "$_pba_root/etc/init.d/S99psiphon" || return 1
     cp "$REPO_DIR/etc/psiphon/settings.conf" "$_pba_root/etc/psiphon/settings.conf" || return 1
     cp "$REPO_DIR/etc/psiphon/psiphon.config.in" "$_pba_root/etc/psiphon/psiphon.config.in" || return 1
     cp "$REPO_DIR/LICENSE" "$_pba_root/LICENSE" || return 1
     printf '%s\n' "$_pba_ver" > "$_pba_root/VERSION"
+    _pba_probe_sha=$(p3_sha256_file "$_pba_root/sbin/psiphon-probe") || return 1
     {
         printf 'FORMAT_VERSION=1\n'
         printf 'PACKAGE_VERSION=%s\n' "$_pba_ver"
@@ -237,6 +251,7 @@ p3_build_archive() {
         printf 'UPSTREAM_REV=0123456789\n'
         printf 'ARCH=%s\n' "$_pba_arch"
         printf 'GO_VERSION=go1.24.0\n'
+        printf 'PSIPHON_PROBE_SHA256=%s\n' "$_pba_probe_sha"
         printf 'BUILD_DATE=2026-01-01T00:00:00Z\n'
     } > "$_pba_root/manifest"
 
@@ -252,6 +267,7 @@ p3_build_archive() {
         "$_pba_root/sbin/psiphon-check-custom" \
         "$_pba_root/sbin/psiphon-ndm" \
         "$_pba_root/sbin/psiphon-tunnel-core" \
+        "$_pba_root/sbin/psiphon-probe" \
         "$_pba_root/etc/init.d/S99psiphon"
 
     mkdir -p "${_pba_out%/*}"
@@ -431,6 +447,7 @@ p3_assert_active_layout() {
         sbin/psiphon-watchdog \
         sbin/psiphon-watchdogd \
         sbin/psiphon-tunnel-core \
+        sbin/psiphon-probe \
         etc/init.d/S99psiphon
     do
         if [ -x "$_paal_dir/$_paal_rel" ]; then

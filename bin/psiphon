@@ -21,6 +21,7 @@ ROOT="${PSIPHON_ROOT:-}"
 ROOT="${ROOT%/}"
 PREFIX="$ROOT/opt"
 TMPBASE="$ROOT/tmp"
+HEALTH_TMP_DIR="$TMPBASE"
 if [ -z "${PSIPHON_ROOT:-}" ]; then
     case ":${PATH:-}:" in
         *":/opt/bin:"*) ;;
@@ -390,6 +391,270 @@ cmd_matches_name() {
     ' >/dev/null 2>&1
 }
 # <<< psiphon-proc <<<
+
+# >>> psiphon-health (generated from lib/health.sh; run tools/sync-health.sh) >>>
+# Do not edit this block by hand. Canonical source is lib/health.sh.
+# shellcheck disable=SC2034
+# Canonical helper-backed local service readiness check.
+#
+# The RFC 1928 method negotiation lives ONLY in cmd/psiphon-probe
+# (--mode socks5 / ops=socks5-check-v1). Shell callers validate the helper
+# binary/version, enforce an outer watchdog (no timeout/nc/od/dd dependency),
+# and parse its structured key=value diagnostics. Missing or incompatible
+# helpers fail closed; they never count as a successful health check.
+#
+# Expected caller globals (optional): HEALTH_TMP_DIR, PSIPHON_PROBE_BIN.
+
+HEALTH_PROBE_CAPABILITY="socks5-check-v1"
+HEALTH_PROBE_VERIFIED=""
+HEALTH_PROBE_BIN=""
+HEALTH_PROBE_ERROR=""
+HEALTH_SOCKS_VERDICT=""
+HEALTH_SOCKS_DETAIL=""
+HEALTH_SOCKS_STAGE=""
+HEALTH_SOCKS_REASON=""
+HEALTH_SOCKS_DURATION_MS=""
+
+# Bounded --version probe: a damaged/hanging helper must not block readiness.
+health_probe_version() {
+    _hpv_path=$1
+    _hpv_dir=${HEALTH_TMP_DIR:-${TMPBASE:-${TMPDIR:-/tmp}}}
+    if [ ! -d "$_hpv_dir" ]; then
+        mkdir -p "$_hpv_dir" 2>/dev/null || _hpv_dir=${TMPDIR:-/tmp}
+    fi
+    if ! _hpv_tmp="$(umask 077; mktemp "$_hpv_dir/psiphon-probe-ver.XXXXXX" 2>/dev/null)"; then
+        return 1
+    fi
+    "$_hpv_path" --version > "$_hpv_tmp" 2>&1 &
+    _hpv_pid=$!
+    (
+        sleep 3 &
+        _hpv_sleep=$!
+        trap 'kill "$_hpv_sleep" 2>/dev/null || true; exit 0' TERM INT HUP
+        wait "$_hpv_sleep" 2>/dev/null || exit 0
+        : > "${_hpv_tmp}.timeout" 2>/dev/null || true
+        kill -TERM "$_hpv_pid" 2>/dev/null || true
+        sleep 1 &
+        _hpv_sleep=$!
+        wait "$_hpv_sleep" 2>/dev/null || exit 0
+        kill -KILL "$_hpv_pid" 2>/dev/null || true
+        exit 0
+    ) &
+    _hpv_watch=$!
+    _hpv_rc=0
+    wait "$_hpv_pid" 2>/dev/null || _hpv_rc=$?
+    kill -TERM "$_hpv_watch" 2>/dev/null || true
+    wait "$_hpv_watch" 2>/dev/null || true
+    if [ -e "${_hpv_tmp}.timeout" ]; then
+        _hpv_rc=124
+    fi
+    _hpv_line=""
+    if [ -r "$_hpv_tmp" ]; then
+        IFS= read -r _hpv_line < "$_hpv_tmp" || _hpv_line=""
+    fi
+    rm -f "$_hpv_tmp" "${_hpv_tmp}.timeout" 2>/dev/null || true
+    if [ -n "$_hpv_line" ]; then
+        printf '%s\n' "$_hpv_line"
+    fi
+    return "$_hpv_rc"
+}
+
+health_probe_supports_socks5() {
+    _hps_path=${1:-}
+    [ -n "$_hps_path" ] || return 1
+    [ -f "$_hps_path" ] && [ -x "$_hps_path" ] || return 1
+    if [ "$HEALTH_PROBE_VERIFIED" = "$_hps_path" ]; then
+        return 0
+    fi
+    _hps_out="$(health_probe_version "$_hps_path")" || _hps_out=""
+    case "$_hps_out" in
+        *"ops=${HEALTH_PROBE_CAPABILITY}"*)
+            HEALTH_PROBE_VERIFIED="$_hps_path"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# health_probe_find [candidate ...]
+# Selects the first existing, executable, and socks5-check-v1 capable helper.
+health_probe_find() {
+    HEALTH_PROBE_BIN=""
+    HEALTH_PROBE_ERROR=""
+    for _hpf_c in "$@"; do
+        [ -n "$_hpf_c" ] || continue
+        if [ ! -e "$_hpf_c" ] && [ ! -L "$_hpf_c" ]; then
+            continue
+        fi
+        if [ ! -f "$_hpf_c" ] || [ ! -x "$_hpf_c" ]; then
+            HEALTH_PROBE_ERROR="helper-invalid"
+            continue
+        fi
+        if health_probe_supports_socks5 "$_hpf_c"; then
+            HEALTH_PROBE_BIN="$_hpf_c"
+            HEALTH_PROBE_ERROR=""
+            return 0
+        fi
+        HEALTH_PROBE_ERROR="helper-incompatible"
+    done
+    [ -n "$HEALTH_PROBE_ERROR" ] || HEALTH_PROBE_ERROR="helper-missing"
+    return 1
+}
+
+health_probe_sanitize_detail() {
+    _hpsd_raw=${1:-}
+    printf '%s' "$_hpsd_raw" | tr -cd 'A-Za-z0-9._:-' | cut -c1-80
+}
+
+# health_socks5_check HELPER_PATH PORT [TIMEOUT_SEC]
+# Returns 0 only for a verified RFC 1928 reply (VER=5, METHOD=00 no-auth).
+# Returns 2 for a missing/incompatible helper or local invocation failure.
+health_socks5_check() {
+    _hsc_helper=${1:-}
+    _hsc_port=${2:-}
+    _hsc_timeout=${3:-2}
+    HEALTH_SOCKS_VERDICT=""
+    HEALTH_SOCKS_DETAIL=""
+    HEALTH_SOCKS_STAGE=""
+    HEALTH_SOCKS_REASON=""
+    HEALTH_SOCKS_DURATION_MS=""
+
+    case "$_hsc_port" in
+        ''|*[!0-9]*|0*) _hsc_port_valid=0 ;;
+        *) _hsc_port_valid=1 ;;
+    esac
+    if [ "$_hsc_port_valid" = 1 ]; then
+        [ "$_hsc_port" -ge 1 ] 2>/dev/null && [ "$_hsc_port" -le 65535 ] 2>/dev/null || _hsc_port_valid=0
+    fi
+    if [ "$_hsc_port_valid" != 1 ]; then
+        HEALTH_SOCKS_VERDICT="local-error"
+        HEALTH_SOCKS_DETAIL="invalid-socks-port"
+        HEALTH_SOCKS_STAGE="config"
+        HEALTH_SOCKS_REASON="invalid-port"
+        return 2
+    fi
+
+    case "$_hsc_timeout" in
+        ''|*[!0-9]*|0*) _hsc_timeout=2 ;;
+    esac
+    [ "$_hsc_timeout" -le 30 ] 2>/dev/null || _hsc_timeout=30
+
+    if [ -z "$_hsc_helper" ] || { [ ! -e "$_hsc_helper" ] && [ ! -L "$_hsc_helper" ]; }; then
+        HEALTH_SOCKS_VERDICT="local-error"
+        HEALTH_SOCKS_DETAIL="socks5-helper-missing"
+        HEALTH_SOCKS_STAGE="helper"
+        HEALTH_SOCKS_REASON="helper-missing"
+        return 2
+    fi
+    if [ ! -f "$_hsc_helper" ] || [ ! -x "$_hsc_helper" ]; then
+        HEALTH_SOCKS_VERDICT="local-error"
+        HEALTH_SOCKS_DETAIL="socks5-helper-invalid"
+        HEALTH_SOCKS_STAGE="helper"
+        HEALTH_SOCKS_REASON="helper-invalid"
+        return 2
+    fi
+    if ! health_probe_supports_socks5 "$_hsc_helper"; then
+        HEALTH_SOCKS_VERDICT="local-error"
+        HEALTH_SOCKS_DETAIL="socks5-helper-incompatible"
+        HEALTH_SOCKS_STAGE="helper"
+        HEALTH_SOCKS_REASON="helper-incompatible"
+        return 2
+    fi
+
+    _hsc_dir=${HEALTH_TMP_DIR:-${TMPBASE:-${TMPDIR:-/tmp}}}
+    if [ ! -d "$_hsc_dir" ]; then
+        mkdir -p "$_hsc_dir" 2>/dev/null || _hsc_dir=${TMPDIR:-/tmp}
+    fi
+    if ! _hsc_out_tmp="$(umask 077; mktemp "$_hsc_dir/psiphon-health.XXXXXX" 2>/dev/null)"; then
+        HEALTH_SOCKS_VERDICT="local-error"
+        HEALTH_SOCKS_DETAIL="socks5-helper-temp-failed"
+        HEALTH_SOCKS_STAGE="helper"
+        HEALTH_SOCKS_REASON="temp-failed"
+        return 2
+    fi
+
+    "$_hsc_helper" --mode socks5 --socks "127.0.0.1:$_hsc_port" --timeout "$_hsc_timeout" --kv \
+        > "$_hsc_out_tmp" 2>&1 &
+    _hsc_pid=$!
+    _hsc_waited=0
+    _hsc_limit=$((_hsc_timeout + 2))
+    while kill -0 "$_hsc_pid" 2>/dev/null && [ "$_hsc_waited" -lt "$_hsc_limit" ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        _hsc_waited=$((_hsc_waited + 1))
+    done
+    _hsc_line=""
+    if kill -0 "$_hsc_pid" 2>/dev/null; then
+        kill -TERM "$_hsc_pid" 2>/dev/null || true
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        kill -KILL "$_hsc_pid" 2>/dev/null || true
+        wait "$_hsc_pid" 2>/dev/null || true
+        _hsc_rc=124
+        _hsc_outer_timeout=1
+    else
+        wait "$_hsc_pid" 2>/dev/null
+        _hsc_rc=$?
+        _hsc_outer_timeout=0
+        if [ -r "$_hsc_out_tmp" ]; then
+            IFS= read -r _hsc_line < "$_hsc_out_tmp" || _hsc_line=""
+        fi
+    fi
+    rm -f "$_hsc_out_tmp" 2>/dev/null || true
+
+    _hsc_verdict=""
+    _hsc_detail=""
+    _hsc_stage=""
+    _hsc_reason=""
+    _hsc_duration=""
+    for _hsc_tok in $_hsc_line; do
+        case "$_hsc_tok" in
+            verdict=*) _hsc_verdict=${_hsc_tok#verdict=} ;;
+            detail=*) _hsc_detail=${_hsc_tok#detail=} ;;
+            stage=*) _hsc_stage=${_hsc_tok#stage=} ;;
+            reason=*) _hsc_reason=${_hsc_tok#reason=} ;;
+            duration_ms=*) _hsc_duration=${_hsc_tok#duration_ms=} ;;
+            *) ;;
+        esac
+    done
+    _hsc_detail="$(health_probe_sanitize_detail "$_hsc_detail")"
+    _hsc_stage="$(health_probe_sanitize_detail "$_hsc_stage")"
+    _hsc_reason="$(health_probe_sanitize_detail "$_hsc_reason")"
+    case "$_hsc_duration" in ''|*[!0-9]*) _hsc_duration="" ;; esac
+
+    if [ "$_hsc_outer_timeout" = 1 ]; then
+        HEALTH_SOCKS_VERDICT="inconclusive"
+        HEALTH_SOCKS_DETAIL="socks5-timeout"
+        HEALTH_SOCKS_STAGE="timeout"
+        HEALTH_SOCKS_REASON="deadline-exceeded"
+        return 1
+    fi
+    if [ "$_hsc_rc" -eq 0 ] && [ "$_hsc_verdict" = "ok" ] && \
+       { [ "$_hsc_detail" = "socks5-method-noauth" ] || [ -z "$_hsc_detail" ]; }; then
+        HEALTH_SOCKS_VERDICT="ok"
+        HEALTH_SOCKS_DETAIL=${_hsc_detail:-socks5-method-noauth}
+        HEALTH_SOCKS_STAGE=${_hsc_stage:-validate}
+        HEALTH_SOCKS_REASON=${_hsc_reason:-no-auth}
+        HEALTH_SOCKS_DURATION_MS=$_hsc_duration
+        return 0
+    fi
+
+    HEALTH_SOCKS_VERDICT=${_hsc_verdict:-failed}
+    HEALTH_SOCKS_STAGE=${_hsc_stage:-helper}
+    HEALTH_SOCKS_REASON=${_hsc_reason:-helper-error}
+    HEALTH_SOCKS_DURATION_MS=$_hsc_duration
+    if [ -n "$_hsc_detail" ]; then
+        HEALTH_SOCKS_DETAIL=$_hsc_detail
+    elif [ "$_hsc_rc" -eq 0 ]; then
+        HEALTH_SOCKS_DETAIL="socks5-invalid-helper-output"
+        HEALTH_SOCKS_STAGE="helper"
+        HEALTH_SOCKS_REASON="invalid-output"
+    else
+        HEALTH_SOCKS_DETAIL="socks5-helper-rc-${_hsc_rc}"
+    fi
+    return 1
+}
+# <<< psiphon-health <<<
 
 is_client_proc() {
     _ic_pid=$1
@@ -3282,27 +3547,23 @@ cli_check_live_ndm_bindings() {
         return 1
     }
     _clnb_rc=0
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$_clnb_to" "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null || _clnb_rc=$?
+    "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null &
+    _clnb_pid=$!
+    _clnb_w=0
+    while pid_alive "$_clnb_pid" && [ "$_clnb_w" -lt "$_clnb_to" ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        _clnb_w=$((_clnb_w + 1))
+    done
+    if pid_alive "$_clnb_pid"; then
+        kill -TERM "$_clnb_pid" 2>/dev/null || true
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        kill -KILL "$_clnb_pid" 2>/dev/null || true
+        wait "$_clnb_pid" 2>/dev/null || true
+        _clnb_rc=124
     else
-        "$CLI_NDMC_BIN" -c "show running-config" > "$_clnb_tmp" 2>/dev/null &
-        _clnb_pid=$!
-        _clnb_w=0
-        while pid_alive "$_clnb_pid" && [ "$_clnb_w" -lt "$_clnb_to" ]; do
-            sleep 1 &
-            wait $! 2>/dev/null || true
-            _clnb_w=$((_clnb_w + 1))
-        done
-        if pid_alive "$_clnb_pid"; then
-            kill -TERM "$_clnb_pid" 2>/dev/null || true
-            sleep 1 &
-            wait $! 2>/dev/null || true
-            kill -KILL "$_clnb_pid" 2>/dev/null || true
-            wait "$_clnb_pid" 2>/dev/null || true
-            _clnb_rc=124
-        else
-            wait "$_clnb_pid" 2>/dev/null || _clnb_rc=$?
-        fi
+        wait "$_clnb_pid" 2>/dev/null || _clnb_rc=$?
     fi
     if [ "$_clnb_rc" -ne 0 ] || [ ! -s "$_clnb_tmp" ]; then
         rm -f "$_clnb_tmp" 2>/dev/null || true
@@ -4581,6 +4842,10 @@ cleanup_cli() {
         rm -rf "$UPDATE_TMP_DIR" 2>/dev/null || true
     fi
     UPDATE_TMP_DIR=""
+    if [ -n "${CLI_PROBE_SNAPSHOT_BIN:-}" ] && [ -f "$CLI_PROBE_SNAPSHOT_BIN" ]; then
+        rm -f "$CLI_PROBE_SNAPSHOT_BIN" 2>/dev/null || true
+    fi
+    CLI_PROBE_SNAPSHOT_BIN=""
     ops_lock_release
 }
 
@@ -4662,6 +4927,23 @@ cli_link_links_for() {
             esac
         fi
     done
+    if [ -f "$_cll_base/sbin/psiphon-probe" ]; then
+        cli_link_one "$PREFIX/sbin/psiphon-probe" "$_cll_base/sbin/psiphon-probe" || return 1
+    elif [ -L "$PREFIX/sbin/psiphon-probe" ]; then
+        _cll_old="$(readlink "$PREFIX/sbin/psiphon-probe" 2>/dev/null || true)"
+        case "$_cll_old" in
+            "$LIB_DIR"/*/sbin/psiphon-probe)
+                if [ -f "$PREFIX/sbin/psiphon-probe" ] && health_probe_supports_socks5 "$PREFIX/sbin/psiphon-probe"; then
+                    :
+                else
+                    rm -f "$PREFIX/sbin/psiphon-probe" || return 1
+                fi
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    fi
     cli_link_one "$PREFIX/sbin/psiphon-tunnel-core" "$_cll_base/sbin/psiphon-tunnel-core" || return 1
     cli_link_one "$INIT_SCRIPT" "$_cll_base/etc/init.d/S99psiphon" || return 1
     cli_link_one "$TEMPLATE_LINK" "$_cll_base/etc/psiphon/psiphon.config.in" || return 1
@@ -4811,10 +5093,100 @@ cli_own_client_owns_inode() {
     return 1
 }
 
+CLI_READINESS_PROBE=""
+CLI_READINESS_PROBE_ERROR=""
+CLI_PROBE_SNAPSHOT_BIN=""
+CLI_READINESS_UNVERIFIED=0
+CLI_READY_STAGE=""
+CLI_READY_DETAIL=""
+CLI_SV_SUP_PID=""
+CLI_SV_CLI_PID=""
+CLI_SV_CLI_ID=""
+CLI_SV_STATE=""
+CLI_SV_GEN=""
+CLI_SV_PORT=""
+CLI_SV_SOCK_INODE=""
+CLI_SV_DIAG_STAGE=""
+CLI_SV_DIAG_DETAIL=""
+CLI_SV_GENERATION_RESET=""
+
+cli_readiness_probe_select() {
+    CLI_READINESS_PROBE=""
+    CLI_READINESS_PROBE_ERROR=""
+    if [ -n "${PSIPHON_PROBE_BIN:-}" ]; then
+        if health_probe_find "$PSIPHON_PROBE_BIN"; then
+            CLI_READINESS_PROBE=$HEALTH_PROBE_BIN
+            return 0
+        fi
+        CLI_READINESS_PROBE_ERROR=$HEALTH_PROBE_ERROR
+        return 1
+    fi
+    if [ -n "${CLI_READINESS_PROBE_PREFER:-}" ] && health_probe_supports_socks5 "$CLI_READINESS_PROBE_PREFER"; then
+        CLI_READINESS_PROBE=$CLI_READINESS_PROBE_PREFER
+        return 0
+    fi
+    if [ -n "${CLI_PROBE_SNAPSHOT_BIN:-}" ] && [ -x "$CLI_PROBE_SNAPSHOT_BIN" ] && \
+       health_probe_supports_socks5 "$CLI_PROBE_SNAPSHOT_BIN"; then
+        CLI_READINESS_PROBE=$CLI_PROBE_SNAPSHOT_BIN
+        return 0
+    fi
+    set -- "$PREFIX/sbin/psiphon-probe"
+    if [ -r "$CURRENT_FILE" ]; then
+        _crps_ver=""
+        IFS= read -r _crps_ver < "$CURRENT_FILE" || _crps_ver=""
+        _crps_ver=${_crps_ver%"$CR"}
+        case "$_crps_ver" in
+            ''|*[!0-9A-Za-z._-]*) ;;
+            *) set -- "$@" "$LIB_DIR/$_crps_ver/sbin/psiphon-probe" ;;
+        esac
+    fi
+    for _crps_dir in "$LIB_DIR"/*; do
+        [ -d "$_crps_dir" ] || continue
+        _crps_ver=${_crps_dir##*/}
+        case "$_crps_ver" in .*) continue ;; esac
+        set -- "$@" "$_crps_dir/sbin/psiphon-probe"
+    done
+    if health_probe_find "$@"; then
+        CLI_READINESS_PROBE=$HEALTH_PROBE_BIN
+        return 0
+    fi
+    CLI_READINESS_PROBE_ERROR=$HEALTH_PROBE_ERROR
+    return 1
+}
+
+cli_readiness_probe_snapshot() {
+    cli_readiness_probe_select || return 1
+    _crpsn_src=$CLI_READINESS_PROBE
+    [ -n "$_crpsn_src" ] && [ -f "$_crpsn_src" ] || return 1
+    mkdir -p "$TMPBASE/psiphon" 2>/dev/null || return 1
+    _crpsn_dst="$TMPBASE/psiphon/.probe-helper.$$"
+    if [ "$_crpsn_src" = "$_crpsn_dst" ]; then
+        CLI_PROBE_SNAPSHOT_BIN=$_crpsn_dst
+        return 0
+    fi
+    rm -f "$_crpsn_dst" 2>/dev/null || true
+    if ! (umask 077; cp "$_crpsn_src" "$_crpsn_dst") 2>/dev/null; then
+        return 1
+    fi
+    chmod 700 "$_crpsn_dst" 2>/dev/null || return 1
+    if ! health_probe_supports_socks5 "$_crpsn_dst"; then
+        rm -f "$_crpsn_dst" 2>/dev/null || true
+        return 1
+    fi
+    CLI_PROBE_SNAPSHOT_BIN=$_crpsn_dst
+    CLI_READINESS_PROBE=$_crpsn_dst
+    return 0
+}
+
 cli_check_loopback_listener_owned() {
     _cclo_port=$1
     _cclo_pid=$2
-    _cclo_hex="$(printf '%04X' "$_cclo_port" 2>/dev/null)" || return 1
+    CLI_CL_DIAG="unknown"
+    CLI_CL_INODE=""
+    _cclo_hex="$(printf '%04X' "$_cclo_port" 2>/dev/null)" || {
+        CLI_CL_DIAG="invalid-port"
+        return 1
+    }
     _cclo_inos=""
     _cclo_wild=0
     _cclo_table_read=0
@@ -4867,83 +5239,153 @@ cli_check_loopback_listener_owned() {
             done
         fi
     fi
-    [ "$_cclo_wild" = 0 ] || return 1
+    if [ "$_cclo_wild" = 1 ]; then
+        CLI_CL_DIAG="wildcard-binding"
+        return 1
+    fi
     if [ "$_cclo_table_read" != 1 ]; then
         if [ -d /proc ] || [ -n "${PSIPHON_NET_TCP_FILE:-}" ]; then
+            CLI_CL_DIAG="proc-net-unavailable"
             return 1
         fi
+        CLI_CL_DIAG="ok-no-proc"
         return 0
     fi
-    [ -n "$_cclo_inos" ] || return 1
+    if [ -z "$_cclo_inos" ]; then
+        CLI_CL_DIAG="not-listening"
+        return 1
+    fi
     for _cclo_ino in $_cclo_inos; do
         _cclo_rc=0
         cli_own_client_owns_inode "$_cclo_pid" "$_cclo_ino" || _cclo_rc=$?
         if [ "$_cclo_rc" = 0 ] || [ "$_cclo_rc" = 2 ]; then
+            CLI_CL_INODE="$_cclo_ino"
+            CLI_CL_DIAG="ok"
             return 0
         fi
     done
+    CLI_CL_INODE=${_cclo_inos# }
+    CLI_CL_INODE=${CLI_CL_INODE%% *}
+    CLI_CL_DIAG="foreign-owner"
     return 1
 }
 
 cli_socks5_greeting_ok() {
     _csgo_port=$1
-    if [ "${PSIPHON_VERIFY_SOCKS5_HANDSHAKE:-0}" != "1" ]; then
-        if [ "$NET_TCP_FILE" != "/proc/net/tcp" ] || [ "$NET_TCP6_FILE" != "/proc/net/tcp6" ]; then
-            return 0
-        fi
+    if ! cli_readiness_probe_select; then
+        CLI_READY_STAGE="helper"
+        CLI_READY_DETAIL=${CLI_READINESS_PROBE_ERROR:-helper-missing}
+        return 1
     fi
-    if command -v nc >/dev/null 2>&1 && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
-        _csgo_od_ok="$(printf '\005' | od -b 2>/dev/null | awk 'NF > 1 {
-            for (i = 2; i <= NF; i++) {
-                if ($i ~ /^[0-7][0-7][0-7]$/) { print $i; exit }
-            }
-        }')"
-        if [ "$_csgo_od_ok" = "005" ]; then
-            _csgo_oct=""
-            if command -v timeout >/dev/null 2>&1; then
-                _csgo_oct="$( (printf '\005\001\000'; sleep 1) | timeout 2 nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
-            else
-                _csgo_oct="$( (printf '\005\001\000'; sleep 1) | nc -w 2 127.0.0.1 "$_csgo_port" 2>/dev/null | dd bs=1 count=2 2>/dev/null | od -b 2>/dev/null | awk 'NF > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-7][0-7][0-7]$/) printf "%s", $i }' )"
-            fi
-            [ "$_csgo_oct" = "005000" ]
-            return $?
-        fi
+    if health_socks5_check "$CLI_READINESS_PROBE" "$_csgo_port" 2; then
+        CLI_READY_STAGE="socks5"
+        CLI_READY_DETAIL=$HEALTH_SOCKS_DETAIL
+        return 0
     fi
-    if [ -r "$CLIENT_LOG" ]; then
-        awk -v port="$_csgo_port" '
-            index($0, "psiphon-run: starting ") > 0 { ok = 0; next }
-            index($0, "\"noticeType\":\"ListeningSocksProxyPort\"") > 0 && index($0, "\"port\":" port) > 0 { ok = 1; next }
-            END { exit(ok ? 0 : 1) }
-        ' "$CLIENT_LOG" 2>/dev/null
-        return $?
-    fi
-    return 0
+    CLI_READY_STAGE="socks5"
+    CLI_READY_DETAIL=${HEALTH_SOCKS_DETAIL:-socks5-failed}
+    return 1
 }
 
 cli_service_viable() {
     CLI_SV_PID=""
     CLI_SV_ID=""
     CLI_SV_GEN=""
-    pid_record_read "$SUP_PID_FILE" || return 1
+    CLI_SV_SUP_PID=""
+    CLI_SV_CLI_PID=""
+    CLI_SV_CLI_ID=""
+    CLI_SV_STATE=""
+    CLI_SV_GEN=""
+    CLI_SV_SOCK_INODE=""
+    CLI_SV_DIAG_STAGE=""
+    CLI_SV_DIAG_DETAIL=""
+    CLI_SV_PORT="${SOCKS_PORT:-10810}"
+    if [ ! -e "$SUP_PID_FILE" ]; then
+        CLI_SV_DIAG_STAGE="supervisor"
+        CLI_SV_DIAG_DETAIL="pid-file-missing"
+        return 1
+    fi
+    if ! pid_record_read "$SUP_PID_FILE"; then
+        CLI_SV_DIAG_STAGE="supervisor"
+        CLI_SV_DIAG_DETAIL="pid-dead-or-mismatch"
+        return 1
+    fi
     _csv_sup=$REC_PID
-    cmd_matches_name "$_csv_sup" "psiphon-supervisor" || return 1
-    pid_record_read "$CLIENT_PID_FILE" || return 1
+    CLI_SV_SUP_PID=$_csv_sup
+    if ! cmd_matches_name "$_csv_sup" "psiphon-supervisor"; then
+        CLI_SV_DIAG_STAGE="supervisor"
+        CLI_SV_DIAG_DETAIL="cmd-mismatch"
+        return 1
+    fi
+    if [ ! -r "$STATE_FILE" ]; then
+        CLI_SV_DIAG_STAGE="state"
+        CLI_SV_DIAG_DETAIL="file-missing"
+        return 1
+    fi
+    _csv_state="$(state_value state)"
+    CLI_SV_STATE=${_csv_state:-unknown}
+    if [ "$_csv_state" != "running" ]; then
+        CLI_SV_DIAG_STAGE="state"
+        CLI_SV_DIAG_DETAIL="state-${_csv_state:-unknown}"
+        return 1
+    fi
+    _csv_last_exit="$(state_value last_exit)"
+    if [ -n "$_csv_last_exit" ]; then
+        CLI_SV_DIAG_STAGE="state"
+        CLI_SV_DIAG_DETAIL="last-exit-${_csv_last_exit}"
+        return 1
+    fi
+    if [ ! -e "$CLIENT_PID_FILE" ]; then
+        CLI_SV_DIAG_STAGE="client"
+        CLI_SV_DIAG_DETAIL="pid-file-missing"
+        return 1
+    fi
+    if ! pid_record_read "$CLIENT_PID_FILE"; then
+        CLI_SV_DIAG_STAGE="client"
+        CLI_SV_DIAG_DETAIL="pid-dead-or-mismatch"
+        return 1
+    fi
     _csv_cli=$REC_PID
-    cmd_matches_name "$_csv_cli" "psiphon-tunnel-core" || return 1
-    [ -r "$STATE_FILE" ] || return 1
-    [ "$(state_value state)" = "running" ] || return 1
-    [ -z "$(state_value last_exit)" ] || return 1
+    CLI_SV_CLI_PID=$_csv_cli
+    if ! cmd_matches_name "$_csv_cli" "psiphon-tunnel-core"; then
+        CLI_SV_DIAG_STAGE="client"
+        CLI_SV_DIAG_DETAIL="cmd-mismatch"
+        return 1
+    fi
     _csv_id="$(proc_identity "$_csv_cli" 2>/dev/null || true)"
-    [ -n "$_csv_id" ] || return 1
+    if [ -z "$_csv_id" ]; then
+        CLI_SV_DIAG_STAGE="identity"
+        CLI_SV_DIAG_DETAIL="unavailable"
+        return 1
+    fi
+    CLI_SV_CLI_ID=$_csv_id
     _csv_gen=""
     if [ -r "$GEN_FILE" ]; then
         _csv_gen="$(tr -d ' \t\r\n' < "$GEN_FILE" 2>/dev/null || true)"
     fi
-    [ -n "$_csv_gen" ] || return 1
+    CLI_SV_GEN=$_csv_gen
+    if [ -z "$_csv_gen" ]; then
+        CLI_SV_DIAG_STAGE="generation"
+        CLI_SV_DIAG_DETAIL="missing"
+        return 1
+    fi
     load_settings 2>/dev/null || true
-    cli_check_loopback_listener_owned "${SOCKS_PORT:-10810}" "$_csv_cli" || return 1
+    CLI_SV_PORT="${SOCKS_PORT:-10810}"
+    if ! cli_check_loopback_listener_owned "${SOCKS_PORT:-10810}" "$_csv_cli"; then
+        CLI_SV_DIAG_STAGE="listener"
+        CLI_SV_DIAG_DETAIL=${CLI_CL_DIAG:-not-listening}
+        CLI_SV_SOCK_INODE=$CLI_CL_INODE
+        return 1
+    fi
+    CLI_SV_SOCK_INODE=$CLI_CL_INODE
     if [ "${HTTP_ENABLED:-0}" = "1" ] && valid_port "${HTTP_PORT:-}"; then
-        cli_check_loopback_listener_owned "$HTTP_PORT" "$_csv_cli" || return 1
+        if ! cli_check_loopback_listener_owned "$HTTP_PORT" "$_csv_cli"; then
+            CLI_SV_DIAG_STAGE="http-listener"
+            CLI_SV_DIAG_DETAIL=${CLI_CL_DIAG:-not-listening}
+            CLI_SV_SOCK_INODE=$CLI_CL_INODE
+            return 1
+        fi
+        CLI_SV_SOCK_INODE=$CLI_CL_INODE
     fi
     CLI_SV_PID="$_csv_cli"
     CLI_SV_ID="$_csv_id"
@@ -4951,21 +5393,86 @@ cli_service_viable() {
     return 0
 }
 
+cli_readiness_timeout_sec() {
+    _crts_val=${PSIPHON_READINESS_TIMEOUT_SEC:-30}
+    case "$_crts_val" in ''|*[!0-9]*|0*) _crts_val=30 ;; esac
+    [ "$_crts_val" -ge 5 ] 2>/dev/null || _crts_val=5
+    [ "$_crts_val" -le 300 ] 2>/dev/null || _crts_val=300
+    printf '%s' "$_crts_val"
+}
+
+cli_readiness_report_failure() {
+    _crrf_elapsed=${1:-0}
+    _crrf_samples=${2:-0}
+    printf 'psiphon: readiness check failed: instance=%s stage=%s detail=%s elapsed=%ss samples=%s supervisor_pid=%s client_pid=%s state=%s identity=%s generation=%s port=%s socket_inode=%s helper=%s helper_error=%s\n' \
+        "${INSTANCE:-default}" "${CLI_READY_STAGE:-unknown}" "${CLI_READY_DETAIL:-unknown}" \
+        "$_crrf_elapsed" "$_crrf_samples" "${CLI_SV_SUP_PID:-none}" "${CLI_SV_CLI_PID:-none}" \
+        "${CLI_SV_STATE:-unknown}" "${CLI_SV_CLI_ID:-none}" "${CLI_SV_GEN:-none}" \
+        "${CLI_SV_PORT:-none}" "${CLI_SV_SOCK_INODE:-none}" \
+        "${CLI_READINESS_PROBE:-none}" "${CLI_READINESS_PROBE_ERROR:-none}" >&2
+}
+
 cli_start_and_verify() {
-    [ -x "$INIT_SCRIPT" ] || return 1
+    [ -x "$INIT_SCRIPT" ] || {
+        CLI_READY_STAGE="init"
+        CLI_READY_DETAIL="missing-or-not-executable"
+        cli_readiness_report_failure 0 0
+        return 1
+    }
     if ! PSIPHON_MANUAL_START=1 "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
+        CLI_READY_STAGE="start"
+        CLI_READY_DETAIL="init-start-failed"
+        cli_readiness_report_failure 0 0
         return 1
     fi
-    _csav_i=0
+    CLI_READY_STAGE=""
+    CLI_READY_DETAIL=""
+    if [ "$CLI_READINESS_UNVERIFIED" != "1" ]; then
+        if ! cli_readiness_probe_select; then
+            CLI_READY_STAGE="helper"
+            CLI_READY_DETAIL=${CLI_READINESS_PROBE_ERROR:-helper-missing}
+            cli_readiness_report_failure 0 0
+            return 1
+        fi
+    fi
+    _csav_timeout="$(cli_readiness_timeout_sec)"
+    _csav_start="$(date +%s)"
+    _csav_deadline=$((_csav_start + _csav_timeout))
+    _csav_try=0
     _csav_ok=0
     _csav_pid=""
     _csav_id=""
     _csav_gen=""
-    while [ "$_csav_i" -lt 8 ]; do
-        sleep 1 &
-        wait $! 2>/dev/null || true
-        _csav_i=$((_csav_i + 1))
+    _csav_handshake_fails=0
+    CLI_SV_GENERATION_RESET=""
+    while :; do
+        [ "$(date +%s)" -lt "$_csav_deadline" ] || break
+        _csav_try=$((_csav_try + 1))
         if cli_service_viable; then
+            if [ "$CLI_READINESS_UNVERIFIED" != "1" ]; then
+                if ! cli_socks5_greeting_ok "${SOCKS_PORT:-10810}"; then
+                    _csav_ok=0
+                    _csav_pid=""
+                    _csav_id=""
+                    _csav_gen=""
+                    _csav_handshake_fails=$((_csav_handshake_fails + 1))
+                    CLI_READY_STAGE="socks5"
+                    CLI_READY_DETAIL=${HEALTH_SOCKS_DETAIL:-socks5-failed}
+                    if [ "$_csav_handshake_fails" -ge 3 ]; then
+                        cli_readiness_report_failure $(( $(date +%s) - _csav_start )) "$_csav_try"
+                        return 1
+                    fi
+                    sleep 1 &
+                    wait $! 2>/dev/null || true
+                    continue
+                fi
+                CLI_READY_STAGE="socks5"
+                CLI_READY_DETAIL=$HEALTH_SOCKS_DETAIL
+            else
+                CLI_READY_STAGE="legacy-unverified"
+                CLI_READY_DETAIL="process-listener-only"
+            fi
+            _csav_handshake_fails=0
             if [ "$_csav_ok" -eq 0 ]; then
                 _csav_pid="$CLI_SV_PID"
                 _csav_id="$CLI_SV_ID"
@@ -4980,7 +5487,7 @@ cli_start_and_verify() {
                 _csav_ok=1
             fi
             if [ "$_csav_ok" -ge 3 ]; then
-                if cli_socks5_greeting_ok "${SOCKS_PORT:-10810}" && cli_service_viable && \
+                if cli_service_viable && \
                    [ "$CLI_SV_PID" = "$_csav_pid" ] && [ "$CLI_SV_ID" = "$_csav_id" ] && [ "$CLI_SV_GEN" = "$_csav_gen" ]; then
                     return 0
                 fi
@@ -4991,9 +5498,139 @@ cli_start_and_verify() {
             _csav_pid=""
             _csav_id=""
             _csav_gen=""
+            CLI_READY_STAGE=$CLI_SV_DIAG_STAGE
+            CLI_READY_DETAIL=$CLI_SV_DIAG_DETAIL
+            case "$CLI_SV_DIAG_STAGE:$CLI_SV_DIAG_DETAIL" in
+                supervisor:pid-file-missing|supervisor:pid-dead-or-mismatch|supervisor:cmd-mismatch|\
+                state:state-backoff|state:state-error|state:state-stopped|state:last-exit-*)
+                    cli_readiness_report_failure $(( $(date +%s) - _csav_start )) "$_csav_try"
+                    return 1
+                    ;;
+            esac
         fi
+        if [ "$(date +%s)" -ge "$_csav_deadline" ]; then
+            break
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
     done
+    [ -n "$CLI_READY_STAGE" ] || CLI_READY_STAGE="deadline"
+    [ -n "$CLI_READY_DETAIL" ] || CLI_READY_DETAIL="deadline-exceeded"
+    cli_readiness_report_failure $(( $(date +%s) - _csav_start )) "$_csav_try"
     return 1
+}
+
+cli_verify_named_ready() {
+    _cvnr_inst=$1
+    (
+        cli_apply_instance_paths "$_cvnr_inst" || exit 1
+        CLI_READY_STAGE=""
+        CLI_READY_DETAIL=""
+        if [ "$CLI_READINESS_UNVERIFIED" != "1" ]; then
+            if ! cli_readiness_probe_select; then
+                CLI_READY_STAGE="helper"
+                CLI_READY_DETAIL=${CLI_READINESS_PROBE_ERROR:-helper-missing}
+                cli_readiness_report_failure 0 0
+                exit 1
+            fi
+        fi
+        _cvnr_timeout="$(cli_readiness_timeout_sec)"
+        _cvnr_start="$(date +%s)"
+        _cvnr_deadline=$((_cvnr_start + _cvnr_timeout))
+        _cvnr_try=0
+        _cvnr_ok=0
+        _cvnr_pid=""
+        _cvnr_id=""
+        _cvnr_gen=""
+        _cvnr_hfails=0
+        while :; do
+            [ "$(date +%s)" -lt "$_cvnr_deadline" ] || break
+            _cvnr_try=$((_cvnr_try + 1))
+            if cli_service_viable; then
+                if [ "$CLI_READINESS_UNVERIFIED" != "1" ]; then
+                    if ! cli_socks5_greeting_ok "${SOCKS_PORT:-10810}"; then
+                        _cvnr_ok=0
+                        _cvnr_pid=""
+                        _cvnr_id=""
+                        _cvnr_gen=""
+                        _cvnr_hfails=$((_cvnr_hfails + 1))
+                        CLI_READY_STAGE="socks5"
+                        CLI_READY_DETAIL=${HEALTH_SOCKS_DETAIL:-socks5-failed}
+                        if [ "$_cvnr_hfails" -ge 3 ]; then
+                            cli_readiness_report_failure $(( $(date +%s) - _cvnr_start )) "$_cvnr_try"
+                            exit 1
+                        fi
+                        sleep 1 &
+                        wait $! 2>/dev/null || true
+                        continue
+                    fi
+                    CLI_READY_STAGE="socks5"
+                    CLI_READY_DETAIL=$HEALTH_SOCKS_DETAIL
+                else
+                    CLI_READY_STAGE="legacy-unverified"
+                    CLI_READY_DETAIL="process-listener-only"
+                fi
+                _cvnr_hfails=0
+                if [ "$_cvnr_ok" -eq 0 ]; then
+                    _cvnr_pid="$CLI_SV_PID"
+                    _cvnr_id="$CLI_SV_ID"
+                    _cvnr_gen="$CLI_SV_GEN"
+                    _cvnr_ok=1
+                elif [ "$CLI_SV_PID" = "$_cvnr_pid" ] && [ "$CLI_SV_ID" = "$_cvnr_id" ] && [ "$CLI_SV_GEN" = "$_cvnr_gen" ]; then
+                    _cvnr_ok=$((_cvnr_ok + 1))
+                else
+                    _cvnr_pid="$CLI_SV_PID"
+                    _cvnr_id="$CLI_SV_ID"
+                    _cvnr_gen="$CLI_SV_GEN"
+                    _cvnr_ok=1
+                fi
+                if [ "$_cvnr_ok" -ge 3 ]; then
+                    if cli_service_viable && \
+                       [ "$CLI_SV_PID" = "$_cvnr_pid" ] && [ "$CLI_SV_ID" = "$_cvnr_id" ] && [ "$CLI_SV_GEN" = "$_cvnr_gen" ]; then
+                        exit 0
+                    fi
+                    _cvnr_ok=0
+                fi
+            else
+                _cvnr_ok=0
+                _cvnr_pid=""
+                _cvnr_id=""
+                _cvnr_gen=""
+                CLI_READY_STAGE=$CLI_SV_DIAG_STAGE
+                CLI_READY_DETAIL=$CLI_SV_DIAG_DETAIL
+                case "$CLI_SV_DIAG_STAGE:$CLI_SV_DIAG_DETAIL" in
+                    supervisor:pid-file-missing|supervisor:pid-dead-or-mismatch|supervisor:cmd-mismatch|\
+                    state:state-backoff|state:state-error|state:state-stopped|state:last-exit-*)
+                        cli_readiness_report_failure $(( $(date +%s) - _cvnr_start )) "$_cvnr_try"
+                        exit 1
+                        ;;
+                esac
+            fi
+            if [ "$(date +%s)" -ge "$_cvnr_deadline" ]; then
+                break
+            fi
+            sleep 1 &
+            wait $! 2>/dev/null || true
+        done
+        [ -n "$CLI_READY_STAGE" ] || CLI_READY_STAGE="deadline"
+        [ -n "$CLI_READY_DETAIL" ] || CLI_READY_DETAIL="deadline-exceeded"
+        cli_readiness_report_failure $(( $(date +%s) - _cvnr_start )) "$_cvnr_try"
+        exit 1
+    )
+}
+
+cli_start_named_instance_and_verify() {
+    _csni_inst=$1
+    [ -r "$PREFIX/etc/psiphon/instances/$_csni_inst/settings.conf" ] || return 1
+    if ! PSIPHON_INSTANCE="$_csni_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
+        "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1; then
+        return 1
+    fi
+    if [ "$CLI_READINESS_UNVERIFIED" = "1" ]; then
+        CLI_READY_STAGE="legacy-unverified"
+        CLI_READY_DETAIL="process-listener-only"
+    fi
+    cli_verify_named_ready "$_csni_inst"
 }
 
 cli_stop_service() {
@@ -5146,6 +5783,22 @@ cli_recover_transaction() {
         return 0
     fi
     if [ -n "$CLI_TXN_FROM" ]; then
+        CLI_READINESS_UNVERIFIED=0
+        if [ "$CLI_TXN_WAS_RUNNING" = "1" ]; then
+            if ! cli_readiness_probe_snapshot; then
+                _crt_requires_helper=0
+                if [ -r "$LIB_DIR/$CLI_TXN_FROM/manifest" ] && \
+                   grep -q '^PSIPHON_PROBE_SHA256=' "$LIB_DIR/$CLI_TXN_FROM/manifest" 2>/dev/null; then
+                    _crt_requires_helper=1
+                fi
+                if [ "$_crt_requires_helper" = "1" ]; then
+                    echo "psiphon: cannot recover transaction: compatible SOCKS5 helper unavailable (${CLI_READINESS_PROBE_ERROR:-helper-missing})" >&2
+                    return 1
+                fi
+                CLI_READINESS_UNVERIFIED=1
+                echo "psiphon: warning: legacy transaction recovery has no compatible SOCKS5 helper; SOCKS5 readiness will not be reported as verified" >&2
+            fi
+        fi
         cli_stop_service
         _crt_rb_ok=1
         if [ "$CLI_TXN_OP" = "rollback" ]; then
@@ -5178,17 +5831,26 @@ cli_recover_transaction() {
         if [ "$CLI_TXN_WAS_RUNNING" = "1" ]; then
             if cli_start_and_verify; then
                 _crt_restarted=1
+            else
+                echo "psiphon: cannot recover transaction: service did not become viable after restarting $CLI_TXN_FROM" >&2
+                return 1
             fi
         fi
         if [ -n "$CLI_TXN_RUNNING_INSTANCES" ] && [ -x "$INIT_SCRIPT" ]; then
             for _crt_inst in $CLI_TXN_RUNNING_INSTANCES; do
                 if [ -r "$PREFIX/etc/psiphon/instances/$_crt_inst/settings.conf" ]; then
-                    PSIPHON_INSTANCE="$_crt_inst" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
-                        "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || \
-                        echo "psiphon: recovered $CLI_TXN_FROM; failed to restart instance '$_crt_inst'" >&2
+                    if ! cli_start_named_instance_and_verify "$_crt_inst"; then
+                        echo "psiphon: cannot recover transaction: failed to restart instance '$_crt_inst'" >&2
+                        return 1
+                    fi
                 fi
             done
         fi
+        if [ -n "${CLI_PROBE_SNAPSHOT_BIN:-}" ] && [ -f "$CLI_PROBE_SNAPSHOT_BIN" ]; then
+            rm -f "$CLI_PROBE_SNAPSHOT_BIN" 2>/dev/null || true
+        fi
+        CLI_PROBE_SNAPSHOT_BIN=""
+        CLI_READINESS_UNVERIFIED=0
         if ! cli_remove_transaction_file; then
             echo "psiphon: cannot finalize recovered transaction: cannot remove $TRANSACTION_FILE" >&2
             return 1
@@ -5221,6 +5883,7 @@ cli_recover_transaction() {
         "$PREFIX/sbin/psiphon-watchdog" \
         "$PREFIX/sbin/psiphon-watchdogd" \
         "$PREFIX/sbin/psiphon-tunnel-core" \
+        "$PREFIX/sbin/psiphon-probe" \
         "$PREFIX/sbin/psiphon-check-youtube" \
         "$PREFIX/sbin/psiphon-check-gemini" \
         "$PREFIX/sbin/psiphon-check-custom" \
@@ -5485,8 +6148,7 @@ do_rollback() {
     fi
     if [ "$_rb_ok" = 1 ] && [ -n "$_rb_running_insts" ]; then
         for _rbi_name in $_rb_running_insts; do
-            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
-                "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || _rb_ok=0
+            cli_start_named_instance_and_verify "$_rbi_name" || _rb_ok=0
         done
     fi
     if [ "$_rb_ok" = 1 ]; then
@@ -5522,8 +6184,7 @@ do_rollback() {
     fi
     if [ "$_rb_restored" = 1 ] && [ -n "$_rb_running_insts" ]; then
         for _rbi_name in $_rb_running_insts; do
-            PSIPHON_INSTANCE="$_rbi_name" PSIPHON_LOCK_HELD=0 PSIPHON_SKIP_RECOVERY=1 PSIPHON_MANUAL_START=1 \
-                "$INIT_SCRIPT" start </dev/null >/dev/null 2>&1 || _rb_restored=0
+            cli_start_named_instance_and_verify "$_rbi_name" || _rb_restored=0
         done
     fi
     if [ "$_rb_restored" = 1 ]; then

@@ -673,6 +673,37 @@ tar -czf /opt/root/psiphon-field-backup/psiphon-opt-before.tar.gz \
 - **Признаки неисправности:** повторный `od: invalid option`, застрявший `.transaction`, потеря настроек/data, бесконечный повтор обновления, отсутствие переключения после `restart`, утечка сырых логов/IP в `status`.
 - **Ограничение:** режим экспериментальный; улучшенная фрагментация не гарантирует обход ТСПУ/DPI и не помогает при блокировке по IP. Подробная таблица параметров и процедура — в [docs/dpi-protection.md](dpi-protection.md).
 
+### T-27 · Обновление на v0.4.3, Go-helper readiness и восстановление stuck-транзакции (`v0.4.3`)
+
+- **Локально/CI проверено (эмуляция, не аппаратная проверка):**
+  `tests/test_v043_keenetic_compat.sh` (ограниченный PATH: `nc` только IP/PORT,
+  нет `timeout`, BusyBox `od` без `-A/-t/-j/-N`, без GNU coreutils;
+  воспроизведение ошибок v0.4.1/v0.4.2; чистая установка v0.4.3; переходы
+  `v0.4.0`/`v0.4.1`/`v0.4.2 → v0.4.3`; stuck `0.4.0 → 0.4.2`; откат после
+  неудачной активации; медленный старт; зависший/некорректный SOCKS5;
+  multi-instance и сохранение данных/DPI), `tests/compat_gate.sh`,
+  `tests/test_v042_update_compat.sh`, Go `-race` тесты `cmd/psiphon-probe`,
+  минимальный Alpine BusyBox CI job `compat-keenetic`.
+- **На роутере проверить:**
+  1. Текущее состояние до bootstrap: `cat /opt/lib/psiphon/.transaction`,
+     `psiphon version`, `psiphon status`.
+  2. Выполнить bootstrap-команду из `docs/upgrading-and-recovery.md` с
+     SHA-256 `install.sh` из релиза v0.4.3 (`--update --version 0.4.3`).
+     Ожидается восстановление `0.4.0` (с явным предупреждением, что legacy
+     readiness не проверен helper) и затем успешное обновление до `0.4.3`.
+  3. Проверить отсутствие `.transaction`, `current=0.4.3`, работу сервиса,
+     сохранность `settings.conf`, `data/`, `AUTOSTART_ENABLED`, а затем
+     `psiphon doctor` и `psiphon status`.
+  4. Отдельно проверить обновление с рабочего `0.4.2` (включая
+     `DPI_PROTECTION=experimental`) и при необходимости `psiphon rollback`.
+- **Признаки неисправности:** снова используются `nc -w`/`timeout`/GNU `od`,
+  остаётся `.transaction`, появляется `legacy ... readiness unverified` при
+  активации новой версии, отсутствует `/opt/sbin/psiphon-probe` или его
+  capability `socks5-check-v1`, потеряны настройки/datastore/autostart/
+  экземпляры, ложный успех при отсутствующем helper.
+- **Ограничение:** результаты CI/эмуляции не подтверждают аппаратную
+  совместимость; заполните протокол ниже после физического прогона.
+
 ---
 
 ## Шаблон протокола фиксации результата (для каждого `T-xx`)

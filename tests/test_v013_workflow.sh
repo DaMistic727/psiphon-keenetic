@@ -52,9 +52,18 @@ assert_file_not_contains "release never uses --clobber" "$WF" "--clobber"
 assert_file_contains "release refuses overwriting existing release" "$WF" \
     "refusing to overwrite immutable release assets"
 assert_file_contains "release job waits for security audit" "$WF" \
-    "needs: [resolve, build, package, tests, tests-busybox, security]"
+    "needs: [resolve, build, package, tests, tests-busybox, compat-keenetic, security]"
 assert_file_contains "release job waits for BusyBox tar compatibility" "$WF" \
-    "needs: [resolve, build, package, tests, tests-busybox, security]"
+    "needs: [resolve, build, package, tests, tests-busybox, compat-keenetic, security]"
+assert_file_contains "Keenetic minimal compatibility CI job present" "$WF" "compat-keenetic:"
+assert_file_contains "Keenetic compatibility job runs restricted-profile test" "$WF" \
+    "ash tests/test_v043_keenetic_compat.sh"
+assert_file_contains "Keenetic compatibility job requires stock BusyBox profile" "$WF" \
+    "PSIPHON_REQUIRE_KEENETIC_BUSYBOX=1"
+assert_file_contains "Keenetic compatibility job runs static gate" "$WF" \
+    "sh tests/compat_gate.sh"
+assert_file_contains "archive job validates probe manifest hash" "$WF" \
+    "PSIPHON_PROBE_SHA256=\${probe_sha256}"
 assert_file_contains "separate BusyBox tar CI job present" "$WF" "tests-busybox:"
 assert_file_contains "BusyBox tar CI job requires stock BusyBox tar" "$WF" \
     "-e PSIPHON_REQUIRE_BUSYBOX_TAR=1"
@@ -155,7 +164,7 @@ done
 assert_eq "no curl -k/--insecure in installer/CLI" "" "$_bad_tls"
 
 printf '\n--- version, docs, security and issue templates ---\n'
-assert_eq "VERSION is 0.4.2" "0.4.2" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
+assert_eq "VERSION is 0.4.3" "0.4.3" "$(tr -d '\r\n' < "$REPO_DIR/VERSION" 2>/dev/null || true)"
 for _rel in \
     CHANGELOG.md \
     SECURITY.md \
@@ -183,6 +192,12 @@ assert_file_contains "CHANGELOG records 0.3.0" "$REPO_DIR/CHANGELOG.md" "## 0.3.
 assert_file_contains "CHANGELOG records 0.4.0" "$REPO_DIR/CHANGELOG.md" "## 0.4.0"
 assert_file_contains "CHANGELOG records 0.4.1" "$REPO_DIR/CHANGELOG.md" "## 0.4.1"
 assert_file_contains "CHANGELOG records 0.4.2" "$REPO_DIR/CHANGELOG.md" "## 0.4.2"
+assert_file_contains "CHANGELOG records 0.4.3" "$REPO_DIR/CHANGELOG.md" "## 0.4.3"
+RELEASE_NOTES_V043="$REPO_DIR/.github/release-notes/v0.4.3.md"
+assert_file_exists "v0.4.3 release notes present" "$RELEASE_NOTES_V043"
+assert_file_contains "v0.4.3 release notes describe Go readiness helper" "$RELEASE_NOTES_V043" "ops=socks5-check-v1"
+assert_file_contains "compatibility matrix documented" "$REPO_DIR/docs/compatibility.md" "Compatibility matrix"
+assert_file_contains "upgrade/recovery documentation present" "$REPO_DIR/docs/upgrading-and-recovery.md" "bootstrap"
 RELEASE_NOTES_V042="$REPO_DIR/.github/release-notes/v0.4.2.md"
 assert_file_exists "v0.4.2 release notes present" "$RELEASE_NOTES_V042"
 assert_file_contains "v0.4.2 release notes describe DPI protection" "$RELEASE_NOTES_V042" "DPI_PROTECTION"

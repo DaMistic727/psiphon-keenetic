@@ -564,8 +564,14 @@ jobs:
           probe_ver="$("$qemu_bin" "$probe_out" --version)"
           printf '%s\n' "$probe_ver"
           case "$probe_ver" in
-            *"psiphon-probe "*) ;;
+            *"psiphon-probe "*"ops=socks5-check-v1"*) ;;
             *) echo "Unexpected psiphon-probe --version output for ${ARCH}" >&2; exit 1 ;;
+          esac
+          probe_check="$("$qemu_bin" "$probe_out" --mode socks5 --socks 127.0.0.1:1 --timeout 1 --kv 2>/dev/null || true)"
+          printf '%s\n' "$probe_check"
+          case "$probe_check" in
+            *"detail=socks5-"*|*"verdict=ok"*) ;;
+            *) echo "psiphon-probe socks5-check failed under QEMU for ${ARCH}" >&2; exit 1 ;;
           esac
           echo "QEMU smoke test passed for psiphon-probe (${ARCH})"
 
@@ -704,6 +710,13 @@ jobs:
             cp project/sbin/psiphon-check-custom "$root/sbin/psiphon-check-custom"
             cp project/sbin/psiphon-ndm "$root/sbin/psiphon-ndm"
             cp "$bin" "$root/sbin/psiphon-tunnel-core"
+            probe_bin="binaries/psiphon-probe-linux-${arch}"
+            cp "$probe_bin" "$root/sbin/psiphon-probe"
+            probe_sha256="$(sha256sum "$probe_bin" | awk '{print $1}')"
+            case "$probe_sha256" in
+              [0-9a-f][0-9a-f]*) ;;
+              *) echo "::error::Invalid psiphon-probe SHA-256 for ${arch}" >&2; exit 1 ;;
+            esac
             cp project/etc/init.d/S99psiphon "$root/etc/init.d/S99psiphon"
             cp project/etc/psiphon/settings.conf "$root/etc/psiphon/settings.conf"
             cp project/etc/psiphon/psiphon.config.in "$root/etc/psiphon/psiphon.config.in"
@@ -722,12 +735,13 @@ jobs:
           DOWNSTREAM_PATCH_SHA256=${DOWNSTREAM_PATCH_SHA256}
           PION_DTLS_V3=${PION_DTLS_VERSION}
           GOLANG_X_NET=${XNET_VERSION}
+          PSIPHON_PROBE_SHA256=${probe_sha256}
           BUILD_DATE=${build_date}
           SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
           EOF
 
             chmod 644 "$root/etc/psiphon/settings.conf" "$root/etc/psiphon/psiphon.config.in" "$root/LICENSE" "$root/VERSION" "$root/manifest" "$root"/lib/*.sh
-            chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-check-youtube" "$root/sbin/psiphon-check-gemini" "$root/sbin/psiphon-check-custom" "$root/sbin/psiphon-ndm" "$root/sbin/psiphon-tunnel-core" "$root/etc/init.d/S99psiphon"
+            chmod 755 "$root/bin/psiphon" "$root/sbin/psiphon-run" "$root/sbin/psiphon-supervisor" "$root/sbin/psiphon-watchdog" "$root/sbin/psiphon-watchdogd" "$root/sbin/psiphon-check-youtube" "$root/sbin/psiphon-check-gemini" "$root/sbin/psiphon-check-custom" "$root/sbin/psiphon-ndm" "$root/sbin/psiphon-tunnel-core" "$root/sbin/psiphon-probe" "$root/etc/init.d/S99psiphon"
 
             tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
               --numeric-owner -C build -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
@@ -751,6 +765,7 @@ jobs:
               sbin/psiphon-check-custom \
               sbin/psiphon-ndm \
               sbin/psiphon-tunnel-core \
+              sbin/psiphon-probe \
               etc/init.d/S99psiphon \
               etc/psiphon/settings.conf \
               etc/psiphon/psiphon.config.in \
@@ -763,6 +778,10 @@ jobs:
                 exit 1
               fi
             done
+            if ! grep -F -q "PSIPHON_PROBE_SHA256=${probe_sha256}" "$root/manifest"; then
+              echo "::error::Archive ${name}.tar.gz manifest is missing PSIPHON_PROBE_SHA256" >&2
+              exit 1
+            fi
 
             probe_bin="binaries/psiphon-probe-linux-${arch}"
             probe_name="psiphon-probe-${PACKAGE_VERSION}-${arch}"
@@ -944,6 +963,19 @@ jobs:
           go vet ./...
           go test -v -race ./...
 
+      - name: Build host probe binary for shell integration tests
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          mkdir -p .test-bin
+          (cd cmd/psiphon-probe && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags='-s -w' -o ../../.test-bin/psiphon-probe-linux-amd64 .)
+
+      - name: Run static Keenetic compatibility gate
+        run: |
+          set -eu
+          sh tests/compat_gate.sh
+
       - name: Run test suite under BusyBox ash in Alpine
         run: |
           set -eu
@@ -951,7 +983,9 @@ jobs:
             echo "::error::tests/run-all.sh is missing" >&2
             exit 1
           fi
-          docker run --rm -v "$PWD:/repo" -w /repo alpine:3.20 sh -c '
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e PSIPHON_TEST_PROBE_BIN=/repo/.test-bin/psiphon-probe-linux-amd64 \
+            alpine:3.20 sh -c '
             set -eu
             apk add --no-cache curl ca-certificates tar gzip coreutils findutils diffutils python3
             ash tests/run-all.sh
@@ -960,12 +994,26 @@ jobs:
   tests-busybox:
     name: BusyBox tar installer compatibility
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout project
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
+
+      - name: Set up Go for host probe helper
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.DOWNSTREAM_GO_VERSION }}
+          cache: false
+
+      - name: Build host probe binary for shell integration tests
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          mkdir -p .test-bin
+          (cd cmd/psiphon-probe && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags='-s -w' -o ../../.test-bin/psiphon-probe-linux-amd64 .)
 
       - name: Run BusyBox tar installer tests in minimal Alpine
         run: |
@@ -977,6 +1025,7 @@ jobs:
           docker run --rm -v "$PWD:/repo" -w /repo \
             -e PSIPHON_REQUIRE_BUSYBOX_TAR=1 \
             -e PSIPHON_REQUIRE_BUSYBOX_OD=1 \
+            -e PSIPHON_TEST_PROBE_BIN=/repo/.test-bin/psiphon-probe-linux-amd64 \
             alpine:3.20 sh -c '
               set -eu
               apk add --no-cache python3 netcat-openbsd >/dev/null
@@ -1010,9 +1059,71 @@ jobs:
               ash tests/test_v042_update_compat.sh
             '
 
+  compat-keenetic:
+    name: Keenetic minimal BusyBox compatibility gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go for host probe helper
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.DOWNSTREAM_GO_VERSION }}
+          cache: false
+
+      - name: Build host probe binary for shell integration tests
+        run: |
+          set -eu
+          export GOTOOLCHAIN=local
+          mkdir -p .test-bin
+          (cd cmd/psiphon-probe && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags='-s -w' -o ../../.test-bin/psiphon-probe-linux-amd64 .)
+
+      - name: Run minimal Keenetic-compatible BusyBox profile
+        run: |
+          set -eu
+          if [ ! -f tests/test_v043_keenetic_compat.sh ]; then
+            echo "::error::tests/test_v043_keenetic_compat.sh is missing" >&2
+            exit 1
+          fi
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e PSIPHON_REQUIRE_BUSYBOX_TAR=1 \
+            -e PSIPHON_REQUIRE_BUSYBOX_OD=1 \
+            -e PSIPHON_REQUIRE_KEENETIC_BUSYBOX=1 \
+            -e PSIPHON_TEST_PROBE_BIN=/repo/.test-bin/psiphon-probe-linux-amd64 \
+            alpine:3.20 sh -c '
+              set -eu
+              apk add --no-cache python3 ca-certificates >/dev/null
+              for pkg in coreutils findutils diffutils netcat-openbsd timeout; do
+                if apk info -e "$pkg" >/dev/null 2>&1; then
+                  echo "::error::GNU/desktop package must not be installed in Keenetic profile: $pkg" >&2
+                  exit 1
+                fi
+              done
+              tar_path="$(command -v tar)"
+              resolved_tar="$(readlink -f "$tar_path")"
+              case "$resolved_tar" in
+                */busybox) ;;
+                *) echo "::error::tar does not resolve to BusyBox: $tar_path -> $resolved_tar" >&2; exit 1 ;;
+              esac
+              echo "Using stock BusyBox tar: $tar_path -> $resolved_tar"
+              sh tests/compat_gate.sh
+              ash tests/test_v043_keenetic_compat.sh
+              ash tests/test_v042_update_compat.sh
+              ash tests/test_audit_upgrade_readiness.sh
+              ash tests/test_p3_install.sh
+              ash tests/test_p3_update.sh
+              ash tests/test_p3_arch.sh
+              ash tests/test_v021_busybox.sh
+            '
+
   release:
     name: Publish GitHub release
-    needs: [resolve, build, package, tests, tests-busybox, security]
+    needs: [resolve, build, package, tests, tests-busybox, compat-keenetic, security]
     if: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

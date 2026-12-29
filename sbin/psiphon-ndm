@@ -476,53 +476,29 @@ find_ndmc() {
     return 1
 }
 
-NDMC_TIMEOUT_MODE=""
-detect_timeout_mode() {
-    [ -z "$NDMC_TIMEOUT_MODE" ] || return 0
-    if command -v timeout >/dev/null 2>&1; then
-        if timeout -k 1 2 sh -c 'exit 0' >/dev/null 2>&1; then
-            NDMC_TIMEOUT_MODE="timeout-k"
-            return 0
-        fi
-        if timeout 2 sh -c 'exit 0' >/dev/null 2>&1; then
-            NDMC_TIMEOUT_MODE="timeout"
-            return 0
-        fi
-    fi
-    NDMC_TIMEOUT_MODE="posix"
-    return 0
-}
-
 ndmc_run_to_file() {
     _nrtf_cmd=$1
     _nrtf_out=$2
-    detect_timeout_mode
-    case "$NDMC_TIMEOUT_MODE" in
-        timeout-k)
-            timeout -k 2 "$NDMC_TIMEOUT_SEC" "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null
-            return $?
-            ;;
-        timeout)
-            timeout "$NDMC_TIMEOUT_SEC" "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null
-            return $?
-            ;;
-        *)
-            "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null &
-            _nrtf_pid=$!
-            (
-                sleep "$NDMC_TIMEOUT_SEC"
-                kill -TERM "$_nrtf_pid" 2>/dev/null || true
-                sleep 2
-                kill -KILL "$_nrtf_pid" 2>/dev/null || true
-            ) </dev/null >/dev/null 2>&1 &
-            _nrtf_killer=$!
-            _nrtf_rc=0
-            wait "$_nrtf_pid" 2>/dev/null || _nrtf_rc=$?
-            kill -TERM "$_nrtf_killer" 2>/dev/null || true
-            wait "$_nrtf_killer" 2>/dev/null || true
-            return "$_nrtf_rc"
-            ;;
-    esac
+    # Portable bounded execution without external timeout(1)/timeout -k.
+    "$NDMC_BIN" -c "$_nrtf_cmd" > "$_nrtf_out" 2>/dev/null &
+    _nrtf_pid=$!
+    _nrtf_waited=0
+    while ndm_pid_alive "$_nrtf_pid" && [ "$_nrtf_waited" -lt "$NDMC_TIMEOUT_SEC" ]; do
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        _nrtf_waited=$((_nrtf_waited + 1))
+    done
+    if ndm_pid_alive "$_nrtf_pid"; then
+        kill -TERM "$_nrtf_pid" 2>/dev/null || true
+        sleep 1 &
+        wait $! 2>/dev/null || true
+        kill -KILL "$_nrtf_pid" 2>/dev/null || true
+        wait "$_nrtf_pid" 2>/dev/null || true
+        return 124
+    fi
+    _nrtf_rc=0
+    wait "$_nrtf_pid" 2>/dev/null || _nrtf_rc=$?
+    return "$_nrtf_rc"
 }
 
 ndmc_run() {

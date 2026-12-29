@@ -182,51 +182,46 @@ psiphon doctor
 ошибок, `diagnosticID`, IP-адреса и содержимое логов в `status` не выводятся.
 `psiphon report` дополнительно маскирует IP/MAC/токены существующим механизмом.
 
-## Обновление с v0.4.0/v0.4.1 и восстановление
+## Обновление с v0.4.0/v0.4.1/v0.4.2 и восстановление
 
 Ошибка `od: invalid option -- 'A'` в v0.4.1 возникала из-за GNU-опций
 `od -An -tx1`/`od -An -tu1 -j5 -N1`, которых нет в штатном BusyBox `od`
 (Keenetic BusyBox 1.38 поддерживает только legacy-форматы, включая `-b`).
-В v0.4.2 все проверки переведены на `dd` + `od -b` с проверкой
-совместимости; дополнительно при несовместимом/отсутствующем `od` проверка
-SOCKS5 откатывается к анализу `ListeningSocksProxyPort` в `client.log`.
+В v0.4.2 проверка была переведена на `dd` + `od -b`, но всё ещё использовала
+`nc -w 2` и `timeout`, которых нет на Keenetic (`nc` принимает только
+`IPADDR PORT`, `timeout` отсутствует), что давало ложный отрицательный
+результат readiness и ломало активацию/rollback.
+
+В v0.4.3 RFC 1928 handshake выполняет единый Go-helper
+`psiphon-probe --mode socks5` (capability `ops=socks5-check-v1`) с жёстким
+deadline и структурированной диагностикой; helper входит в основной архив,
+проверяется по manifest SHA-256, копируется в staging для активации и
+rollback. Зависимость от `nc`, `timeout`, `od`, `dd` и разбора логов
+устранена; отсутствие/несовместимость helper завершает проверку ошибкой.
 
 Штатное обновление:
 
 ```sh
 psiphon update
 # или явно:
-psiphon update --version 0.4.2
+psiphon update --version 0.4.3
 psiphon status
 ```
 
-Переход `v0.4.0 → v0.4.2` и `v0.4.1 → v0.4.2`: старый CLI скачивает
-`install.sh` из целевого релиза и запускает уже исправленный установщик;
-настройки, datastore, состояние сервиса (`was_running`) и `AUTOSTART_ENABLED`
-сохраняются. `v0.4.0` с незавершённой транзакцией `version=1` также
-восстанавливается новым `install.sh` (старый формат `.transaction` читается).
+Переход `v0.4.0 → v0.4.3`, `v0.4.1 → v0.4.3`, `v0.4.2 → v0.4.3`: старый
+CLI скачивает `install.sh` из целевого релиза и запускает уже исправленный
+установщик; настройки, datastore, состояние сервиса (`was_running`),
+`AUTOSTART_ENABLED` и `DPI_PROTECTION=experimental` сохраняются. Незавершённые
+транзакции (включая `version=1` и stuck `0.4.0 → 0.4.2`) восстанавливаются
+новым `install.sh`.
 
 Если старый CLI не может завершить восстановление (например, застрявшая
-активация v0.4.1), выполните bootstrap напрямую исправленным установщиком —
-он сначала восстановит прежнюю версию, затем установит 0.4.2:
-
-```sh
-(
-    set -eu
-    umask 077
-    ver=0.4.2
-    base="https://github.com/DaMistic727/psiphon-keenetic/releases/download/v${ver}"
-    : "${INSTALL_SHA256:?set INSTALL_SHA256 from independently verified SHA256SUMS}"
-    dir=$(mktemp -d /tmp/psiphon-bootstrap.XXXXXX)
-    trap 'rm -rf "$dir"' 0
-    trap 'exit 1' HUP INT TERM
-    curl -q --proto '=https' --proto-redir '=https' -fsSL \
-        --connect-timeout 15 --max-time 120 -o "$dir/install.sh" -- "$base/install.sh"
-    got=$(sha256sum "$dir/install.sh")
-    [ "${got%% *}" = "$INSTALL_SHA256" ] || { echo "SHA-256 mismatch for install.sh" >&2; exit 1; }
-    sh "$dir/install.sh" --update --version "$ver"
-)
-```
+активация), выполните bootstrap напрямую проверенным `install.sh` v0.4.3 — он
+сначала восстановит прежнюю версию, затем установит 0.4.3. Полная команда и
+процедура восстановления повреждённых транзакций приведены в
+[docs/upgrading-and-recovery.md](upgrading-and-recovery.md); минимальный
+контракт окружения и compat matrix — в
+[docs/compatibility.md](compatibility.md).
 
 Проверка после восстановления: `psiphon version`, `psiphon status`,
 `psiphon doctor`, отсутствие `/opt/lib/psiphon/.transaction`, наличие

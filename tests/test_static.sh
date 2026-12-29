@@ -9,7 +9,7 @@
 TESTS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$TESTS_DIR/lib.sh"
 
-PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom sbin/psiphon-ndm lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh lib/proc.sh tools/sync-ui.sh tools/sync-proc.sh"
+PROD_FILES="install.sh uninstall.sh bin/psiphon etc/init.d/S99psiphon sbin/psiphon-run sbin/psiphon-supervisor sbin/psiphon-watchdog sbin/psiphon-watchdogd sbin/psiphon-check-youtube sbin/psiphon-check-gemini sbin/psiphon-check-custom sbin/psiphon-ndm lib/ui.sh lib/i18n.sh lib/countries.sh lib/tui.sh lib/report.sh lib/speedtest.sh lib/notices.sh lib/proc.sh lib/health.sh tools/sync-ui.sh tools/sync-proc.sh tools/sync-health.sh"
 
 SYNTAX_SH="$TEST_SHELL_BIN"
 pass "syntax check shell available ($SYNTAX_SH)"
@@ -214,6 +214,11 @@ if "$TEST_SHELL_BIN" "$REPO_DIR/tools/sync-proc.sh" --check > "$ROOT/sync-proc.o
     pass "tools/sync-proc.sh --check passes across all 7 entrypoints"
 else
     fail "tools/sync-proc.sh --check failed: $(head -n 3 "$ROOT/sync-proc.out" | tr '\n' ' ')"
+fi
+if "$TEST_SHELL_BIN" "$REPO_DIR/tools/sync-health.sh" --check > "$ROOT/sync-health.out" 2>&1; then
+    pass "tools/sync-health.sh --check passes across install.sh and bin/psiphon"
+else
+    fail "tools/sync-health.sh --check failed: $(head -n 3 "$ROOT/sync-health.out" | tr '\n' ' ')"
 fi
 for _fn in proc_identity cmd_matches_name; do
     awk "/^${_fn}\(\) \{/,/^\}/" "$REPO_DIR/lib/proc.sh" > "$ROOT/ref_${_fn}.sh"

@@ -114,7 +114,38 @@ p3_net_files_init() {
     } > "$ROOT/net_tcp6"
 }
 
+p3_stop_old_root_services() {
+    _p3s_old=${1:-}
+    [ -n "$_p3s_old" ] && [ -d "$_p3s_old" ] || return 0
+    # Stop default service and any remaining named-instance processes so a new
+    # isolated test root can bind the default port(s) on Linux without EADDRINUSE.
+    if [ -f "$_p3s_old/tmp/psiphon/run/supervisor.pid" ] || \
+       [ -f "$_p3s_old/tmp/psiphon/run/client.pid" ] || \
+       [ -f "$_p3s_old/tmp/psiphon/run/watchdogd.pid" ] || \
+       [ -d "$_p3s_old/tmp/psiphon/instances" ]; then
+        stop_root_processes "$_p3s_old" 2>/dev/null || true
+        for _p3s_idir in "$_p3s_old"/tmp/psiphon/instances/*; do
+            [ -d "$_p3s_idir" ] || continue
+            for _p3s_pf in "$_p3s_idir/run/supervisor.pid" \
+                           "$_p3s_idir/run/client.pid" \
+                           "$_p3s_idir/run/watchdogd.pid"; do
+                [ -r "$_p3s_pf" ] || continue
+                IFS= read -r _p3s_pid < "$_p3s_pf" || _p3s_pid=""
+                case "$_p3s_pid" in
+                    ''|*[!0-9]*) continue ;;
+                esac
+                kill -TERM "$_p3s_pid" 2>/dev/null || true
+            done
+        done
+        sleep 0.3
+    fi
+    return 0
+}
+
 p3_root_new() {
+    if [ -n "${ROOT:-}" ]; then
+        p3_stop_old_root_services "$ROOT"
+    fi
     ROOT=$(mktemp -d "$TEST_BASE/p3t.XXXXXX") || {
         echo "cannot create temp root under $TEST_BASE" >&2
         exit 1
